@@ -1,0 +1,20 @@
+[package]
+name = "rose-obfs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "100% pure-Rust async Tokio simple-obfs (HTTP & TLS) server transport for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["proxy", "obfs", "simple-obfs", "shadowsocks", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+base64ct = { version = "1", features = ["alloc"] }
+bytes = "1"
+getrandom = "0.2"
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

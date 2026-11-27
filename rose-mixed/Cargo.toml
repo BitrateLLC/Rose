@@ -1,0 +1,23 @@
+[package]
+name = "rose-mixed"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Async Tokio Mixed inbound proxy server (SOCKS4/4a + SOCKS5 + HTTP/HTTPS on one port) for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["proxy", "mixed", "socks5", "http", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["tls"]
+tls = ["rose-core/tls"]
+
+[dependencies]
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+rose-http = { version = "0.1.0", path = "../rose-http", default-features = false }
+rose-socks = { version = "0.1.0", path = "../rose-socks", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

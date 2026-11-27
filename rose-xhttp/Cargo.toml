@@ -1,0 +1,31 @@
+[package]
+name = "rose-xhttp"
+version = "0.1.0"
+edition = "2021"
+description = "An async Tokio Rust server transport library for Xray XHTTP (SplitHTTP) over HTTP/1.1, h2c, HTTP/2, and built-in TLS 1.3"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+include = ["/src/", "/tests/", "/LICENSE", "/README.md"]
+keywords = ["xhttp", "splithttp", "xray", "tls", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["tls"]
+tls = ["dep:rose-core"]
+
+[dependencies]
+bytes = "1"
+getrandom = "0.2"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "tokio"] }
+rose-core = { version = "0.1.0", path = "../rose-core", optional = true }
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+ed25519-dalek = "2"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client", "http1", "http2", "server-auto", "tokio"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }

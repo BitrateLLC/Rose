@@ -1,0 +1,24 @@
+[package]
+name = "rose-httpupgrade"
+version = "0.1.0"
+edition = "2021"
+description = "An async Tokio Rust HTTPUpgrade (101 Switching Protocols) transport server library with early data, TLS 1.3, and REALITY support"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+include = ["/src/", "/tests/", "/LICENSE", "/README.md"]
+keywords = ["httpupgrade", "transport", "proxy", "tls", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["tls"]
+tls = ["rose-core/tls"]
+
+[dependencies]
+bytes = "1"
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+ed25519-dalek = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }

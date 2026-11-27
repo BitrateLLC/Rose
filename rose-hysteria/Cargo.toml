@@ -1,0 +1,21 @@
+[package]
+name = "rose-hysteria"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "100% pure-Rust async Tokio Hysteria v1 (QUIC + XPlus obfs) inbound server for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["proxy", "hysteria", "quic", "xplus", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+bytes = "1"
+getrandom = "0.2"
+rose-core = { version = "0.1.0", path = "../rose-core", features = ["quic"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+ed25519-dalek = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

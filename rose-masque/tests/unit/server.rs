@@ -1,0 +1,185 @@
+use super::*;
+use crate::h3::{decode_varint, encode_request_headers, encode_varint, read_varint, FRAME_HEADERS};
+use bytes::Bytes;
+use tokio::net::UdpSocket;
+
+struct EchoIpHandler;
+
+impl IpTunnelHandler for EchoIpHandler {
+    fn on_tunnel<'a>(
+        &'a self,
+        session: IpTunnelSession,
+        mut rx: mpsc::Receiver<Vec<u8>>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            while let Some(pkt) = rx.recv().await {
+                if session.send_ip_packet(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
+    // Echo UDP target for connect-udp
+    let echo_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let target_addr = echo_udp.local_addr().unwrap();
+    tokio::spawn({
+        let echo_udp = Arc::clone(&echo_udp);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = echo_udp.recv_from(&mut buf).await {
+                let _ = echo_udp.send_to(&buf[..n], src).await;
+            }
+        }
+    });
+
+    let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa3; 32]);
+    let tls = TlsConfig {
+        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        signing_key: crate::ServerSigningKey::Ed25519(ed_key),
+        alpn: vec!["h3".into()],
+        server_names: vec!["localhost".into()],
+    };
+    let v4_pool = Arc::new(IpPool::new_v4(Ipv4Addr::new(10, 66, 0, 1), 24).unwrap());
+    let cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), tls)
+        .with_users(vec![MasqueUser::new("bob", "masquepass")])
+        .with_connect_ip(Some(v4_pool), None, Arc::new(EchoIpHandler));
+    let server = MasqueServer::new(cfg).unwrap();
+    let (endpoint, local_addr) = server.bind_endpoint().unwrap();
+
+    let srv_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.run_endpoint(endpoint).await;
+        }
+    });
+
+    // Connect QUIC client with datagrams enabled
+    let cli_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_sock.set_nonblocking(true).unwrap();
+    let mut cli_ep = quinn::Endpoint::new(
+        quic::build_endpoint_config(),
+        None,
+        cli_sock,
+        quinn::default_runtime().unwrap(),
+    )
+    .unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(1024 * 1024));
+    transport.datagram_send_buffer_size(1024 * 1024);
+    let cli_cfg = quic::build_insecure_client_config_for_test(&["h3"], transport).unwrap();
+    cli_ep.set_default_client_config(cli_cfg);
+
+    let conn = cli_ep
+        .connect(local_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+
+    let auth_hdr = format!("Basic {}", Base64::encode_string(b"bob:masquepass"));
+
+    // 1. RFC 9298 connect-udp test
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let qsid = send.id().index();
+        let path = format!("/.well-known/masque/udp/127.0.0.1/{}/", target_addr.port());
+        let req = encode_request_headers(&[
+            (":method", "CONNECT"),
+            (":protocol", "connect-udp"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", &path),
+            ("capsule-protocol", "?1"),
+            ("proxy-authorization", &auth_hdr),
+        ]);
+        send.write_all(&req).await.unwrap();
+
+        let ftype = read_varint(&mut recv).await.unwrap();
+        assert_eq!(ftype, FRAME_HEADERS);
+        let flen = read_varint(&mut recv).await.unwrap() as usize;
+        let mut hbuf = vec![0u8; flen];
+        recv.read_exact(&mut hbuf).await.unwrap();
+        let resp_hdrs = decode_qpack_header_block(&hbuf).unwrap();
+        assert_eq!(find_header(&resp_hdrs, ":status"), Some("200"));
+
+        // Send HTTP/3 QUIC Datagram: [qsid][context_id=0][payload]
+        let mut dg = Vec::new();
+        encode_varint(qsid, &mut dg);
+        encode_varint(0, &mut dg);
+        dg.extend_from_slice(b"hello masque udp");
+        conn.send_datagram(Bytes::from(dg)).unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (r_qsid, n1) = decode_varint(&reply).unwrap();
+        let (r_ctx, n2) = decode_varint(&reply[n1..]).unwrap();
+        assert_eq!(r_qsid, qsid);
+        assert_eq!(r_ctx, 0);
+        assert_eq!(&reply[n1 + n2..], b"hello masque udp");
+        let _ = send.finish();
+    }
+
+    // 2. RFC 9484 connect-ip test
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let qsid = send.id().index();
+        let req = encode_request_headers(&[
+            (":method", "CONNECT"),
+            (":protocol", "connect-ip"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", "/.well-known/masque/ip/"),
+            ("capsule-protocol", "?1"),
+            ("authorization", &auth_hdr),
+        ]);
+        send.write_all(&req).await.unwrap();
+
+        // Response HEADERS -> 200
+        let ftype = read_varint(&mut recv).await.unwrap();
+        assert_eq!(ftype, FRAME_HEADERS);
+        let flen = read_varint(&mut recv).await.unwrap() as usize;
+        let mut hbuf = vec![0u8; flen];
+        recv.read_exact(&mut hbuf).await.unwrap();
+        let resp_hdrs = decode_qpack_header_block(&hbuf).unwrap();
+        assert_eq!(find_header(&resp_hdrs, ":status"), Some("200"));
+
+        // Read ADDRESS_ASSIGN capsule in first DATA frame
+        let data = read_next_data_frame(&mut recv).await.unwrap().unwrap();
+        let (cap, _) = Capsule::decode(&data).unwrap();
+        match cap {
+            Capsule::AddressAssign(addrs) => {
+                assert_eq!(addrs.len(), 1);
+                assert_eq!(addrs[0].ip, IpAddr::V4(Ipv4Addr::new(10, 66, 0, 2)));
+                assert_eq!(addrs[0].prefix_len, 32);
+            }
+            other => panic!("expected AddressAssign, got {other:?}"),
+        }
+
+        // Send a fake IPv4 packet over QUIC Datagram and verify echo back
+        let fake_ip_pkt = b"\x45\x00\x00\x1cFAKE_IP_PACKET_DATA_12345678";
+        let mut dg = Vec::new();
+        encode_varint(qsid, &mut dg);
+        encode_varint(0, &mut dg);
+        dg.extend_from_slice(fake_ip_pkt);
+        conn.send_datagram(Bytes::from(dg)).unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (r_qsid, n1) = decode_varint(&reply).unwrap();
+        let (r_ctx, n2) = decode_varint(&reply[n1..]).unwrap();
+        assert_eq!(r_qsid, qsid);
+        assert_eq!(r_ctx, 0);
+        assert_eq!(&reply[n1 + n2..], fake_ip_pkt);
+        let _ = send.finish();
+    }
+
+    conn.close(0u32.into(), b"done");
+    srv_task.abort();
+}

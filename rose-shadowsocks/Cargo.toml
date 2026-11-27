@@ -1,0 +1,19 @@
+[package]
+name = "rose-shadowsocks"
+version = "0.1.0"
+edition = "2021"
+description = "An async Tokio Rust server library for Shadowsocks 2022 (SIP022) and classic Shadowsocks AEAD (SIP004) over TCP and UDP"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+include = ["/src/", "/tests/", "/LICENSE", "/README.md"]
+keywords = ["shadowsocks", "ss2022", "aead", "proxy", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

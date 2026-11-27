@@ -1,0 +1,21 @@
+[package]
+name = "rose-dokodemo"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Async Tokio Dokodemo-Door / Direct TCP & UDP forwarding inbound server for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["proxy", "dokodemo", "direct", "forward", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["tls"]
+tls = ["rose-core/tls"]
+
+[dependencies]
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

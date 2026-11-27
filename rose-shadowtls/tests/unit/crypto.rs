@@ -1,0 +1,26 @@
+use super::*;
+
+#[test]
+fn hmac_sha1_matches_rfc2202_vectors() {
+    // RFC 2202 Test Case 1: key = 0x0b * 20, data = "Hi There"
+    let mut mac = HmacSha1::new(&[0x0bu8; 20]);
+    mac.update(b"Hi There");
+    assert_eq!(
+        mac.digest(),
+        [
+            0xb6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xe2, 0x8b, 0xc0, 0xb6, 0xfb, 0x37,
+            0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00
+        ]
+    );
+
+    // RFC 2202 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let mut mac2 = HmacSha1::new(b"Jefe");
+    mac2.update(b"what do ya want for nothing?");
+    assert_eq!(
+        mac2.digest(),
+        [
+            0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1, 0x84,
+            0xdf, 0x9c, 0x25, 0x9a, 0x7c, 0x79
+        ]
+    );
+}

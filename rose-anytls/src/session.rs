@@ -1,0 +1,458 @@
+use crate::padding::PaddingScheme;
+use crate::protocol::{
+    encode_frame_into, encode_settings, is_unexpected_eof, parse_settings, read_frame, Frame,
+    CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
+    CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, CMD_WASTE,
+};
+use crate::{Error, Result};
+use bytes::{Buf, Bytes, BytesMut};
+use rose_core::address::read_socks5_destination;
+use rose_core::{with_optional_timeout, Dialer, Endpoint, SessionContext};
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{mpsc, watch};
+
+const STREAM_CHANNEL_CAPACITY: usize = 128;
+const OUTBOUND_DATA_CAPACITY: usize = 256;
+const OUTBOUND_CTRL_CAPACITY: usize = 128;
+const DOWNLOAD_CHUNK_SIZE: usize = 16 * 1024;
+const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
+
+pub(crate) struct SessionConfig<D> {
+    pub dialer: Arc<D>,
+    pub peer_addr: SocketAddr,
+    pub user_name: Option<String>,
+    pub padding_scheme: PaddingScheme,
+    pub dial_timeout: Option<Duration>,
+    pub idle_timeout: Option<Duration>,
+    pub max_streams: usize,
+}
+
+struct StreamEntry {
+    generation: u64,
+    tx: Option<mpsc::Sender<Bytes>>,
+}
+
+struct StreamReader {
+    rx: mpsc::Receiver<Bytes>,
+    pending: Bytes,
+}
+
+impl StreamReader {
+    fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self {
+            rx,
+            pending: Bytes::new(),
+        }
+    }
+}
+
+impl AsyncRead for StreamReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.pending.is_empty() {
+                let to_copy = self.pending.len().min(buf.remaining());
+                buf.put_slice(&self.pending[..to_copy]);
+                self.pending.advance(to_copy);
+                return Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.pending = chunk;
+                    }
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+pub(crate) async fn run_session<R, W, D>(
+    mut reader: R,
+    mut writer: W,
+    config: SessionConfig<D>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    D: Dialer + 'static,
+{
+    let (data_tx, mut data_rx) = mpsc::channel::<Frame>(OUTBOUND_DATA_CAPACITY);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(OUTBOUND_CTRL_CAPACITY);
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(u32, u64)>();
+
+    // Dedicated writer task: prioritizes control frames (settings, heartbeats, SYNACK, FIN)
+    // and coalesces header+payload (and batched frames) into a single write_all call so TLS
+    // does not emit deterministic 29-byte frame-header records.
+    let writer_handle = tokio::spawn(async move {
+        let mut wire_buf = BytesMut::with_capacity(WRITER_BATCH_MAX_BYTES);
+        let mut ctrl_open = true;
+        let mut data_open = true;
+
+        while ctrl_open || data_open {
+            wire_buf.clear();
+            let first = tokio::select! {
+                biased;
+                res = ctrl_rx.recv(), if ctrl_open => match res {
+                    Some(f) => f,
+                    None => {
+                        ctrl_open = false;
+                        continue;
+                    }
+                },
+                res = data_rx.recv(), if data_open => match res {
+                    Some(f) => f,
+                    None => {
+                        data_open = false;
+                        continue;
+                    }
+                },
+            };
+
+            if encode_frame_into(&first, &mut wire_buf).is_err() {
+                return;
+            }
+            while wire_buf.len() < WRITER_BATCH_MAX_BYTES {
+                if let Ok(next) = ctrl_rx.try_recv() {
+                    if encode_frame_into(&next, &mut wire_buf).is_err() {
+                        return;
+                    }
+                } else if let Ok(next) = data_rx.try_recv() {
+                    if encode_frame_into(&next, &mut wire_buf).is_err() {
+                        return;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if writer.write_all(&wire_buf).await.is_err() {
+                return;
+            }
+            if writer.flush().await.is_err() {
+                return;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    let mut streams: HashMap<u32, StreamEntry> = HashMap::new();
+    let mut next_generation: u64 = 1;
+    let mut peer_version: u8 = 1;
+    let mut session_result = Ok(());
+
+    let reap_done = |streams: &mut HashMap<u32, StreamEntry>,
+                     done_rx: &mut mpsc::UnboundedReceiver<(u32, u64)>| {
+        while let Ok((finished_id, gen)) = done_rx.try_recv() {
+            if let Some(entry) = streams.get(&finished_id) {
+                if entry.generation == gen {
+                    streams.remove(&finished_id);
+                }
+            }
+        }
+    };
+
+    loop {
+        reap_done(&mut streams, &mut done_rx);
+
+        let next_frame = match config.idle_timeout {
+            Some(dur) => match tokio::time::timeout(dur, read_frame(&mut reader)).await {
+                Ok(res) => res,
+                Err(_) => break,
+            },
+            None => read_frame(&mut reader).await,
+        };
+
+        let frame = match next_frame {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(Error::Io(ref err)) if is_unexpected_eof(err) => break,
+            Err(err) => {
+                session_result = Err(err);
+                break;
+            }
+        };
+
+        match frame.cmd {
+            CMD_WASTE => {}
+            CMD_SETTINGS => {
+                let settings = parse_settings(&frame.data);
+                if let Some(ver) = settings.get("v").and_then(|v| v.parse::<u8>().ok()) {
+                    peer_version = ver;
+                }
+                if peer_version >= 2 {
+                    let server_settings = encode_settings(&[("v", "2")]);
+                    if ctrl_tx
+                        .try_send(Frame::new(CMD_SERVER_SETTINGS, 0, server_settings))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let client_md5 = settings.get("padding-md5").map(String::as_str);
+                if client_md5 != Some(config.padding_scheme.md5_hex()) {
+                    let payload = Bytes::copy_from_slice(config.padding_scheme.as_bytes());
+                    if ctrl_tx
+                        .try_send(Frame::new(CMD_UPDATE_PADDING_SCHEME, 0, payload))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            CMD_HEART_REQUEST => {
+                if ctrl_tx
+                    .try_send(Frame::new(CMD_HEART_RESPONSE, frame.stream_id, Bytes::new()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            CMD_HEART_RESPONSE => {}
+            CMD_SYN => {
+                reap_done(&mut streams, &mut done_rx);
+                // Reject duplicate active stream_id (prevents bypassing max_streams)
+                if streams.contains_key(&frame.stream_id) {
+                    if peer_version >= 2 {
+                        let _ = ctrl_tx.try_send(Frame::new(
+                            CMD_SYNACK,
+                            frame.stream_id,
+                            Bytes::from_static(b"duplicate stream id"),
+                        ));
+                    }
+                    let _ = ctrl_tx.try_send(Frame::new(CMD_FIN, frame.stream_id, Bytes::new()));
+                    continue;
+                }
+                if streams.len() >= config.max_streams {
+                    if peer_version >= 2 {
+                        let _ = ctrl_tx.try_send(Frame::new(
+                            CMD_SYNACK,
+                            frame.stream_id,
+                            Bytes::from_static(b"stream limit exceeded"),
+                        ));
+                    }
+                    let _ = ctrl_tx.try_send(Frame::new(CMD_FIN, frame.stream_id, Bytes::new()));
+                    continue;
+                }
+
+                let (stream_tx, stream_rx) = mpsc::channel::<Bytes>(STREAM_CHANNEL_CAPACITY);
+                if !frame.data.is_empty() && stream_tx.try_send(frame.data).is_err() {
+                    continue;
+                }
+                let generation = next_generation;
+                next_generation = next_generation.wrapping_add(1);
+                streams.insert(
+                    frame.stream_id,
+                    StreamEntry {
+                        generation,
+                        tx: Some(stream_tx),
+                    },
+                );
+
+                let stream_id = frame.stream_id;
+                let dialer = Arc::clone(&config.dialer);
+                let peer_addr = config.peer_addr;
+                let user_name = config.user_name.clone();
+                let dial_timeout = config.dial_timeout;
+                let out_data_tx = data_tx.clone();
+                let out_ctrl_tx = ctrl_tx.clone();
+                let stream_done_tx = done_tx.clone();
+                let mut stream_closed_rx = closed_rx.clone();
+                let send_synack = peer_version >= 2;
+
+                tokio::spawn(async move {
+                    handle_stream(
+                        stream_id,
+                        StreamReader::new(stream_rx),
+                        dialer,
+                        peer_addr,
+                        user_name,
+                        dial_timeout,
+                        send_synack,
+                        out_data_tx,
+                        out_ctrl_tx,
+                        &mut stream_closed_rx,
+                    )
+                    .await;
+                    let _ = stream_done_tx.send((stream_id, generation));
+                });
+            }
+            CMD_PSH => {
+                // Non-blocking try_send prevents a single slow/stalled stream from
+                // head-of-line blocking or deadlocking the entire multiplexed session.
+                // Never emit CMD_FIN on ctrl_tx here (which would overtake queued data_tx
+                // CMD_PSH frames and truncate responses); dropping `entry.tx` signals EOF
+                // to handle_stream, which emits CMD_FIN in-order on data_tx when it exits.
+                if let Some(entry) = streams.get_mut(&frame.stream_id) {
+                    if let Some(tx) = entry.tx.as_ref() {
+                        if tx.try_send(frame.data).is_err() {
+                            entry.tx = None;
+                        }
+                    }
+                }
+            }
+            CMD_FIN => {
+                // Close client upload half while keeping the stream_id slot occupied until
+                // handle_stream truly exits and reports on done_rx (prevents SYN+FIN quota bypass).
+                if let Some(entry) = streams.get_mut(&frame.stream_id) {
+                    entry.tx = None;
+                }
+            }
+            CMD_ALERT => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = closed_tx.send(true);
+    streams.clear();
+    drop(ctrl_tx);
+    drop(data_tx);
+    let _ = writer_handle.await;
+
+    session_result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_stream<D: Dialer>(
+    stream_id: u32,
+    mut stream_reader: StreamReader,
+    dialer: Arc<D>,
+    peer_addr: SocketAddr,
+    user_name: Option<String>,
+    dial_timeout: Option<Duration>,
+    send_synack: bool,
+    data_tx: mpsc::Sender<Frame>,
+    ctrl_tx: mpsc::Sender<Frame>,
+    closed_rx: &mut watch::Receiver<bool>,
+) {
+    let dest = tokio::select! {
+        res = with_optional_timeout(dial_timeout, read_socks5_destination(&mut stream_reader)) => match res {
+            Ok(dest) => dest,
+            Err(err) => {
+                if send_synack {
+                    let _ = ctrl_tx
+                        .send(Frame::new(CMD_SYNACK, stream_id, Bytes::from(err.to_string())))
+                        .await;
+                }
+                let _ = ctrl_tx
+                    .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+                    .await;
+                return;
+            }
+        },
+        _ = closed_rx.changed() => return,
+    };
+
+    let ctx = SessionContext {
+        peer: Some(peer_addr),
+        user: user_name,
+    };
+    let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
+    let remote = tokio::select! {
+        res = with_optional_timeout(dial_timeout, dialer.connect_tcp(&ctx, &endpoint)) => match res {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Err(err) => {
+                if send_synack {
+                    let _ = ctrl_tx
+                        .send(Frame::new(CMD_SYNACK, stream_id, Bytes::from(err.to_string())))
+                        .await;
+                }
+                let _ = ctrl_tx
+                    .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+                    .await;
+                return;
+            }
+        },
+        _ = closed_rx.changed() => return,
+    };
+
+    if send_synack
+        && ctrl_tx
+            .send(Frame::new(CMD_SYNACK, stream_id, Bytes::new()))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let (mut remote_read, mut remote_write) = remote.into_split();
+
+    let upload = async {
+        let mut buf = [0u8; DOWNLOAD_CHUNK_SIZE];
+        loop {
+            let n = match stream_reader.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = remote_write.shutdown().await;
+                    break;
+                }
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if remote_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let download = async {
+        let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
+        loop {
+            let n = match remote_read.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let chunk = Bytes::copy_from_slice(&buf[..n]);
+            if data_tx
+                .send(Frame::new(CMD_PSH, stream_id, chunk))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        // AnyTLS CMD_FIN is unidirectional: once the server sends CMD_FIN for remote EOF,
+        // the client will NOT reply with CMD_FIN; tear down the stream immediately.
+        let _ = data_tx
+            .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+            .await;
+    };
+
+    tokio::pin!(upload);
+    tokio::pin!(download);
+
+    let mut upload_done = false;
+    loop {
+        tokio::select! {
+            _ = &mut download => {
+                // Remote closed and CMD_FIN has been sent; cancel upload so task & quota release immediately.
+                break;
+            }
+            _ = &mut upload, if !upload_done => {
+                // Client half-closed (sent CMD_FIN); keep draining remote response until download finishes.
+                upload_done = true;
+            }
+            _ = closed_rx.changed() => {
+                break;
+            }
+        }
+    }
+}

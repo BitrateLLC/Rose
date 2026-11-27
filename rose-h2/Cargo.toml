@@ -1,0 +1,29 @@
+[package]
+name = "rose-h2"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "100% pure-Rust async Tokio V2Ray HTTP/2 (h2/h2c) and HTTP streaming transport server for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["proxy", "http2", "h2", "transport", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["tls"]
+tls = ["rose-core/tls"]
+
+[dependencies]
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "tokio"] }
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+futures-core = "0.3"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

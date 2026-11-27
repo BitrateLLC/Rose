@@ -1,0 +1,325 @@
+use crate::crypto::{
+    derive_aead_subkey, increment_nonce_le, AeadCipher, Method, AEAD_TAG_LEN, NONCE_LEN,
+};
+use crate::replay::SaltReplayFilter;
+use crate::{Destination, Error, Result};
+use rose_core::address::{
+    decode_socks5_destination, encode_socks5_destination, read_socks5_destination,
+};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+
+pub(crate) const MAX_CHUNK_PAYLOAD: usize = 0x3fff;
+
+/// Reads a classic Shadowsocks AEAD (SIP004) TCP handshake:
+/// `salt + AEAD-chunked(SOCKS5_Addr + early_data)`.
+pub(crate) async fn accept_tcp<R: AsyncRead + Unpin>(
+    mut reader: R,
+    method: Method,
+    master_key: &[u8],
+    salt_filter: &SaltReplayFilter,
+) -> Result<(Destination, AeadStreamReader<R>)> {
+    let salt_len = method.salt_len();
+    let mut salt = vec![0u8; salt_len];
+    reader.read_exact(&mut salt).await?;
+    if !salt_filter.check(&salt) {
+        return Err(Error::ReplayDetected);
+    }
+
+    let subkey = derive_aead_subkey(master_key, &salt, method.key_len());
+    let cipher = AeadCipher::new(method, &subkey)?;
+    let mut stream_reader = AeadStreamReader::new(reader, cipher);
+    // Authenticate and parse the first AEAD chunk before recording the salt.
+    let destination = read_socks5_destination(&mut stream_reader).await?;
+    if !salt_filter.add_if_absent(&salt) {
+        return Err(Error::ReplayDetected);
+    }
+    Ok((destination, stream_reader))
+}
+
+enum ReadState {
+    Length { buf: [u8; 2 + AEAD_TAG_LEN], pos: usize },
+    Payload { buf: Vec<u8>, pos: usize },
+}
+
+pub(crate) struct AeadStreamReader<R: AsyncRead + Unpin> {
+    inner: R,
+    cipher: AeadCipher,
+    nonce: [u8; NONCE_LEN],
+    state: ReadState,
+    plain: Vec<u8>,
+    plain_pos: usize,
+    eof: bool,
+}
+
+impl<R: AsyncRead + Unpin> AeadStreamReader<R> {
+    pub(crate) fn new(inner: R, cipher: AeadCipher) -> Self {
+        Self {
+            inner,
+            cipher,
+            nonce: [0u8; NONCE_LEN],
+            state: ReadState::Length {
+                buf: [0u8; 2 + AEAD_TAG_LEN],
+                pos: 0,
+            },
+            plain: Vec::new(),
+            plain_pos: 0,
+            eof: false,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for AeadStreamReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            if this.plain_pos < this.plain.len() {
+                let n = (this.plain.len() - this.plain_pos).min(out.remaining());
+                out.put_slice(&this.plain[this.plain_pos..this.plain_pos + n]);
+                this.plain_pos += n;
+                if this.plain_pos == this.plain.len() {
+                    this.plain.clear();
+                    this.plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            match &mut this.state {
+                ReadState::Length { buf, pos } => {
+                    while *pos < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if *pos == 0 {
+                                        this.eof = true;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::from(
+                                        io::ErrorKind::UnexpectedEof,
+                                    )));
+                                }
+                                *pos += n;
+                            }
+                        }
+                    }
+                    let mut len_vec = buf.to_vec();
+                    this.cipher
+                        .decrypt_in_place(&this.nonce, &mut len_vec)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD length decrypt failed"))?;
+                    increment_nonce_le(&mut this.nonce);
+
+                    let raw_len = u16::from_be_bytes([len_vec[0], len_vec[1]]) as usize;
+                    if raw_len == 0 || raw_len > MAX_CHUNK_PAYLOAD {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid AEAD chunk length (must be 1..=0x3fff)",
+                        )));
+                    }
+                    let payload_len = raw_len;
+                    this.state = ReadState::Payload {
+                        buf: vec![0u8; payload_len + AEAD_TAG_LEN],
+                        pos: 0,
+                    };
+                }
+                ReadState::Payload { buf, pos } => {
+                    while *pos < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::from(
+                                        io::ErrorKind::UnexpectedEof,
+                                    )));
+                                }
+                                *pos += n;
+                            }
+                        }
+                    }
+                    let mut payload = std::mem::take(buf);
+                    this.state = ReadState::Length {
+                        buf: [0u8; 2 + AEAD_TAG_LEN],
+                        pos: 0,
+                    };
+                    this.cipher
+                        .decrypt_in_place(&this.nonce, &mut payload)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD payload decrypt failed"))?;
+                    increment_nonce_le(&mut this.nonce);
+                    this.plain = payload;
+                    this.plain_pos = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Lazily initializes server salt + AEAD cipher on first write and encrypts
+/// payload chunks (`AEAD(len) + AEAD(payload)`).
+pub(crate) struct AeadStreamWriter<W: AsyncWrite + Unpin> {
+    inner: W,
+    method: Method,
+    master_key: Vec<u8>,
+    cipher: Option<AeadCipher>,
+    nonce: [u8; NONCE_LEN],
+    pending: Vec<u8>,
+    pending_pos: usize,
+}
+
+impl<W: AsyncWrite + Unpin> AeadStreamWriter<W> {
+    pub(crate) fn new(inner: W, method: Method, master_key: Vec<u8>) -> Self {
+        Self {
+            inner,
+            method,
+            master_key,
+            cipher: None,
+            nonce: [0u8; NONCE_LEN],
+            pending: Vec::new(),
+            pending_pos: 0,
+        }
+    }
+
+    fn ensure_initialized(&mut self) -> io::Result<()> {
+        if self.cipher.is_some() {
+            return Ok(());
+        }
+        let mut salt = vec![0u8; self.method.salt_len()];
+        getrandom::getrandom(&mut salt).map_err(|_| io::Error::other("random generation failed"))?;
+        let subkey = derive_aead_subkey(&self.master_key, &salt, self.method.key_len());
+        let cipher = AeadCipher::new(self.method, &subkey)
+            .map_err(|_| io::Error::other("AEAD cipher init failed"))?;
+        self.pending.extend_from_slice(&salt);
+        self.cipher = Some(cipher);
+        Ok(())
+    }
+
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_pos < self.pending.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(n)) => self.pending_pos += n,
+            }
+        }
+        self.pending.clear();
+        self.pending_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        this.ensure_initialized()?;
+
+        let chunk = &buf[..buf.len().min(MAX_CHUNK_PAYLOAD)];
+        let cipher = this.cipher.as_ref().expect("initialized");
+
+        let mut len_buf = (chunk.len() as u16).to_be_bytes().to_vec();
+        cipher
+            .encrypt_in_place(&this.nonce, &mut len_buf)
+            .map_err(|_| io::Error::other("AEAD length encrypt failed"))?;
+        increment_nonce_le(&mut this.nonce);
+
+        let mut body_buf = chunk.to_vec();
+        cipher
+            .encrypt_in_place(&this.nonce, &mut body_buf)
+            .map_err(|_| io::Error::other("AEAD payload encrypt failed"))?;
+        increment_nonce_le(&mut this.nonce);
+
+        this.pending.extend_from_slice(&len_buf);
+        this.pending.extend_from_slice(&body_buf);
+        let _ = this.poll_drain_pending(cx)?;
+        Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+/// Decodes one classic Shadowsocks AEAD UDP packet (`salt + AEAD(SOCKS5_Addr + payload)`).
+pub(crate) fn decode_udp_packet(
+    method: Method,
+    master_key: &[u8],
+    packet: &[u8],
+) -> Result<(Destination, Vec<u8>)> {
+    let salt_len = method.salt_len();
+    if packet.len() <= salt_len + AEAD_TAG_LEN {
+        return Err(Error::InvalidPacket);
+    }
+    let salt = &packet[..salt_len];
+    let subkey = derive_aead_subkey(master_key, salt, method.key_len());
+    let cipher = AeadCipher::new(method, &subkey)?;
+    let mut body = packet[salt_len..].to_vec();
+    cipher.decrypt_in_place(&[0u8; NONCE_LEN], &mut body)?;
+    let (dest, rest) = decode_socks5_destination(&body)?;
+    Ok((dest, rest.to_vec()))
+}
+
+/// Encodes one classic Shadowsocks AEAD UDP packet (`salt + AEAD(SOCKS5_Addr + payload)`).
+pub(crate) fn encode_udp_packet(
+    method: Method,
+    master_key: &[u8],
+    source: &Destination,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let salt_len = method.salt_len();
+    let mut salt = vec![0u8; salt_len];
+    getrandom::getrandom(&mut salt).map_err(|_| Error::Crypto)?;
+    let subkey = derive_aead_subkey(master_key, &salt, method.key_len());
+    let cipher = AeadCipher::new(method, &subkey)?;
+
+    let mut plain = Vec::with_capacity(32 + payload.len());
+    encode_socks5_destination(source, &mut plain)?;
+    plain.extend_from_slice(payload);
+    cipher.encrypt_in_place(&[0u8; NONCE_LEN], &mut plain)?;
+
+    let mut out = Vec::with_capacity(salt_len + plain.len());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&plain);
+    Ok(out)
+}

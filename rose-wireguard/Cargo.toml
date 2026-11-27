@@ -1,0 +1,23 @@
+[package]
+name = "rose-wireguard"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "100% pure-Rust async Tokio WireGuard (Noise_IKpsk2) inbound server library for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["wireguard", "vpn", "noise", "proxy", "tokio"]
+categories = ["network-programming", "asynchronous", "cryptography"]
+
+[dependencies]
+base64ct = { version = "1", features = ["alloc"] }
+blake2 = "0.10"
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

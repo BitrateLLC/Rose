@@ -1,0 +1,19 @@
+[package]
+name = "rose-shadowtls"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "100% pure-Rust async Tokio ShadowTLS v1/v2/v3 inbound server library for the Rose ecosystem"
+repository = "https://github.com/example/rose"
+keywords = ["proxy", "shadowtls", "tls", "anti-censorship", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+bytes = "1"
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
