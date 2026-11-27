@@ -54,17 +54,16 @@ impl AsyncWrite for QuicWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner)
-            .poll_write(cx, buf)
-            .map_err(io::Error::other)
+        // Call the AsyncWrite trait method explicitly so io::ErrorKind is preserved.
+        <SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.inner), cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        <SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.inner), cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        <SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.inner), cx)
     }
 }
 

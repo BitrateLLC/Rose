@@ -42,7 +42,8 @@ use rustls::quic::{
     self as rquic, Algorithm as QuicAlgorithm, HeaderProtectionKey, KeyChange,
     PacketKey as RustlsPacketKey, Secrets, Suite, Tag, Version,
 };
-use rustls::sign::{CertifiedKey, Signer as RustlsSigner, SigningKey as RustlsSigningKey, SingleCertAndKey};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::{CertifiedKey, Signer as RustlsSigner, SigningKey as RustlsSigningKey};
 use rustls::{
     CipherSuite, Error as RustlsError, NamedGroup, SignatureAlgorithm, SignatureScheme,
     SupportedCipherSuite, Tls13CipherSuite,
@@ -103,13 +104,17 @@ pub fn build_server_config(
         .map(CertificateDer::from)
         .collect();
     let signing_key: Arc<dyn RustlsSigningKey> = Arc::new(RoseSigningKey(tls.signing_key.clone()));
-    let certified = CertifiedKey::new(cert_chain, signing_key);
+    let certified = Arc::new(CertifiedKey::new(cert_chain, signing_key));
+    let resolver = Arc::new(RoseCertResolver {
+        certified,
+        server_names: tls.server_names.clone(),
+    });
 
     let mut rustls_cfg = rustls::ServerConfig::builder_with_provider(pure_rust_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::TlsHandshake(e.to_string()))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+        .with_cert_resolver(resolver);
 
     rustls_cfg.max_early_data_size = u32::MAX;
     rustls_cfg.alpn_protocols = match alpn_override {
@@ -605,6 +610,35 @@ impl KeyProvider for PureKeyProvider {
         Err(RustlsError::General(
             "use rose_core::quic::build_server_config with TlsConfig".into(),
         ))
+    }
+}
+
+struct RoseCertResolver {
+    certified: Arc<CertifiedKey>,
+    server_names: Vec<String>,
+}
+
+impl fmt::Debug for RoseCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoseCertResolver")
+            .field("server_names", &self.server_names)
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for RoseCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if !self.server_names.is_empty() {
+            let sni = client_hello.server_name()?;
+            let matched = self
+                .server_names
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(sni));
+            if !matched {
+                return None;
+            }
+        }
+        Some(Arc::clone(&self.certified))
     }
 }
 

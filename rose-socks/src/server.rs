@@ -272,15 +272,32 @@ impl SocksServer {
         &self,
         peer: Option<SocketAddr>,
         local: Option<SocketAddr>,
+        reader: R,
+        writer: W,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        self.serve_stream_with_timeout(peer, local, reader, writer, self.state.handshake_timeout)
+            .await
+    }
+
+    /// Serves one SOCKS session with an explicit remaining handshake timeout override.
+    pub async fn serve_stream_with_timeout<R, W>(
+        &self,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
         mut reader: R,
         mut writer: W,
+        handshake_timeout: Option<Duration>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
         // Single overall handshake deadline covering version + auth + request + reply.
-        let deadline = self.state.handshake_timeout.map(|d| Instant::now() + d);
+        let deadline = handshake_timeout.map(|d| Instant::now() + d);
 
         let mut ver = [0u8; 1];
         with_deadline(deadline, async {

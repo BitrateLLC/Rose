@@ -11,11 +11,15 @@ use hyper_util::server::conn::auto;
 use rose_core::{with_optional_timeout, DefaultDialer};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -278,8 +282,25 @@ impl HttpProxyServer {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_io_with_permit_and_timeout(io, peer, permit, self.state.handshake_timeout)
+            .await
+    }
+
+    pub async fn serve_io_with_permit_and_timeout<IO>(
+        &self,
+        io: IO,
+        peer: Option<SocketAddr>,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
+        initial_handshake_timeout: Option<Duration>,
+    ) -> Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let state = Arc::clone(&self.state);
+        let first_request_seen = Arc::new(AtomicBool::new(false));
+        let first_req_flag = Arc::clone(&first_request_seen);
         let service = service_fn(move |req: Request<Incoming>| {
+            first_req_flag.store(true, Ordering::Release);
             let state = Arc::clone(&state);
             let p = permit.clone();
             async move {
@@ -295,6 +316,8 @@ impl HttpProxyServer {
             h1.preserve_header_case(true)
                 .title_case_headers(true)
                 .timer(TokioTimer::new());
+            // Keep full configured header_read_timeout for subsequent HTTP/1.1 keep-alive requests;
+            // the initial request's remaining deadline is enforced by VersionSniffTimeoutIo below.
             if let Some(t) = self.state.handshake_timeout {
                 h1.header_read_timeout(t);
             }
@@ -303,12 +326,82 @@ impl HttpProxyServer {
             .http2()
             .timer(TokioTimer::new())
             .adaptive_window(true)
-            .max_concurrent_streams(256);
+            .max_concurrent_streams(256)
+            .keep_alive_interval(Some(Duration::from_secs(20)))
+            .keep_alive_timeout(Duration::from_secs(10));
 
+        let wrapped =
+            VersionSniffTimeoutIo::new(io, initial_handshake_timeout, first_request_seen);
         builder
-            .serve_connection_with_upgrades(TokioIo::new(io), service)
+            .serve_connection_with_upgrades(TokioIo::new(wrapped), service)
             .await
             .map_err(|e| Error::Http(e.to_string()))
+    }
+}
+
+/// Enforces the initial `handshake_timeout` until `hyper` dispatches the very first
+/// request into `service_fn` (covering both HTTP/2 preface sniffing and the initial
+/// HTTP/1.x request headers regardless of CRLF vs bare LF or leading blank lines).
+struct VersionSniffTimeoutIo<IO> {
+    inner: IO,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    first_request_seen: Arc<AtomicBool>,
+}
+
+impl<IO> VersionSniffTimeoutIo<IO> {
+    fn new(inner: IO, timeout: Option<Duration>, first_request_seen: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            deadline: timeout.map(|d| Box::pin(tokio::time::sleep(d))),
+            first_request_seen,
+        }
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for VersionSniffTimeoutIo<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.deadline.is_some() && this.first_request_seen.load(Ordering::Acquire) {
+            this.deadline = None;
+        }
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Pending => {
+                if this.deadline.is_some() {
+                    if this.first_request_seen.load(Ordering::Acquire) {
+                        this.deadline = None;
+                    } else if let Some(sleep) = this.deadline.as_mut() {
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            this.deadline = None;
+                            return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                        }
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for VersionSniffTimeoutIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -500,7 +593,11 @@ fn parse_forward_target<B>(req: &Request<B>) -> Option<(Endpoint, Uri, HeaderVal
 
 fn parse_basic_auth(header: &str) -> Option<(String, String)> {
     let trimmed = header.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("basic ") {
+    if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_none_or(|p| !p.eq_ignore_ascii_case(b"basic "))
+    {
         return None;
     }
     let rest = trimmed[6..].trim();

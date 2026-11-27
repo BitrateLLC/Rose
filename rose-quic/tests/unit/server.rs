@@ -61,5 +61,16 @@ async fn quic_transport_accepts_bidi_stream_and_echoes() {
     assert_eq!(&echoed, b"hello rose-quic");
 
     conn.close(0u32.into(), b"done");
+
+    // Verify tls.server_names whitelist is enforced on QUIC TLS 1.3 handshakes!
+    let bad_sni = client_ep
+        .connect(local_addr, "unauthorized.example")
+        .unwrap()
+        .await;
+    assert!(
+        bad_sni.is_err(),
+        "QUIC server must reject SNI not listed in tls.server_names"
+    );
+
     srv_task.abort();
 }

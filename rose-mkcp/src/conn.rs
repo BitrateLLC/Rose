@@ -1,4 +1,4 @@
-use crate::segment::{Segment, DATA_SEGMENT_OVERHEAD, OPT_CLOSE};
+use crate::segment::{Segment, ACK_NUMBER_LIMIT, DATA_SEGMENT_OVERHEAD, OPT_CLOSE};
 use bytes::{Buf, Bytes};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -11,6 +11,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 const CHANNEL_CAP: usize = 128;
+const INITIAL_REMOTE_WINDOW: u32 = 32;
+const MAX_RTT_SAMPLE_MS: u64 = 10_000;
 
 pub(crate) struct ConnParams {
     pub(crate) conv: u16,
@@ -37,7 +39,8 @@ pub struct MkcpReader {
 }
 
 pub struct MkcpWriter {
-    tx: mpsc::Sender<Bytes>,
+    tx: Option<mpsc::Sender<Bytes>>,
+    max_write_chunk: usize,
     reserve: Option<
         Pin<
             Box<
@@ -50,7 +53,6 @@ pub struct MkcpWriter {
             >,
         >,
     >,
-    shutdown_sent: bool,
 }
 
 impl MkcpStream {
@@ -74,45 +76,60 @@ struct InFlightSeg {
     timeout_ms: u32,
 }
 
-pub(crate) fn spawn_kcp_session<F, G>(
+pub(crate) fn spawn_kcp_session<F, Fut, G>(
     params: ConnParams,
     send_packet: F,
     on_close: G,
 ) -> (MkcpStream, mpsc::Sender<Vec<Segment>>)
 where
-    F: Fn(SocketAddr, Vec<u8>) + Send + Sync + 'static,
+    F: Fn(SocketAddr, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
     G: FnOnce() + Send + 'static,
 {
     let (seg_tx, mut seg_rx) = mpsc::channel::<Vec<Segment>>(256);
-    let (app_in_tx, app_in_rx) = mpsc::channel::<Bytes>(CHANNEL_CAP);
+    let (app_in_tx_raw, app_in_rx) = mpsc::channel::<Bytes>(CHANNEL_CAP);
     let (app_out_tx, mut app_out_rx) = mpsc::channel::<Bytes>(CHANNEL_CAP);
 
     let conv = params.conv;
     let peer = params.peer;
     let mss = params.mtu.saturating_sub(DATA_SEGMENT_OVERHEAD).max(64);
+    let max_write_chunk = mss.saturating_mul(4).clamp(1024, 16 * 1024);
+    let max_rcv_bytes = (params.rcv_wnd as usize).saturating_mul(params.mtu);
+    let max_ack_per_seg = (params.mtu.saturating_sub(17) / 4).clamp(1, ACK_NUMBER_LIMIT);
 
     tokio::spawn(async move {
         let start = Instant::now();
         let mut last_incoming = Instant::now();
         let mut last_ping = Instant::now();
 
-        let mut srtt: u32 = 0;
-        let mut rtt_var: u32 = 0;
+        let mut srtt: u64 = 0;
+        let mut rtt_var: u64 = 0;
         let mut rto: u32 = 100;
-        let min_rto: u32 = params.tti.as_millis().max(20) as u32;
+        let min_rto: u64 = (params.tti.as_millis() as u64).clamp(20, MAX_RTT_SAMPLE_MS);
 
-        // Receiving state
+        // Receiving state (decoupled from app_in_tx via ready_queue so the event loop NEVER deadlocks)
+        let mut app_in_tx = Some(app_in_tx_raw);
         let mut rcv_nxt: u32 = 0;
         let mut rcv_buf: BTreeMap<u32, Bytes> = BTreeMap::new();
+        let mut rcv_buffered_bytes: usize = 0;
+        let mut ready_queue: VecDeque<Bytes> = VecDeque::new();
         let mut ack_pending: Vec<(u32, u32)> = Vec::new();
+        let mut advertised_zero_wnd = false;
         let mut peer_closed = false;
+        let mut peer_terminated = false;
 
         // Sending state
         let mut snd_nxt: u32 = 0;
         let mut snd_una: u32 = 0;
-        let mut rmt_wnd: u32 = params.rcv_wnd.max(32);
+        let mut rmt_wnd: u32 = INITIAL_REMOTE_WINDOW;
+        let mut rmt_ack_una: u32 = 0;
+        let mut rmt_wnd_seen = false;
+        let mut cwnd: u32 = INITIAL_REMOTE_WINDOW;
         let mut snd_queue: VecDeque<InFlightSeg> = VecDeque::new();
         let mut local_closed = false;
+        let mut close_sent = false;
+        let mut local_fully_dropped_at: Option<Instant> = None;
+        let mut last_zwp = Instant::now();
 
         let mut tick = tokio::time::interval(params.tti.max(Duration::from_millis(10)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -120,33 +137,181 @@ where
         let mut pkt_buf = Vec::with_capacity(params.mtu);
 
         loop {
+            // Detect if local MkcpReader was dropped without waiting for ready_queue traffic
+            if app_in_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+                ready_queue.clear();
+                rcv_buf.clear();
+                rcv_buffered_bytes = 0;
+                app_in_tx = None;
+            }
+            // Proactively detect MkcpWriter drop even when snd_queue is full (prevents zombie sessions!)
+            let writer_dropped = local_closed || app_out_rx.is_closed();
+            if !local_closed && app_out_rx.is_closed() && app_out_rx.is_empty() {
+                local_closed = true;
+            }
+            // Non-blocking drain of ready_queue into app_in_tx
+            if let Some(tx) = &app_in_tx {
+                while let Some(front) = ready_queue.front() {
+                    match tx.try_send(front.clone()) {
+                        Ok(()) => {
+                            let popped = ready_queue.pop_front().unwrap();
+                            rcv_buffered_bytes = rcv_buffered_bytes.saturating_sub(popped.len());
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            ready_queue.clear();
+                            rcv_buf.clear();
+                            rcv_buffered_bytes = 0;
+                            app_in_tx = None;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Half-close read side ONLY once peer sends authoritative Segment::Terminate
+            // (matching Xray-core's StatePeerTerminating) and all buffered data has been delivered.
+            // OPT_CLOSE on Ping/Ack only sets peer_closed without closing app_in_tx, preventing
+            // tail truncation when Xray-core sends Ack(OPT_CLOSE) or Ping(OPT_CLOSE, snd_una).
+            if peer_terminated && ready_queue.is_empty() && rcv_buf.is_empty() {
+                drop(app_in_tx);
+                break;
+            }
+            // Deferred OPT_CLOSE: only notify peer after all queued outbound Data has been ACKed
+            if local_closed && !close_sent && snd_queue.is_empty() {
+                close_sent = true;
+                pkt_buf.clear();
+                Segment::Ping {
+                    conv,
+                    opt: OPT_CLOSE,
+                    sending_next: snd_una,
+                    receiving_next: rcv_nxt,
+                    peer_rto: rto,
+                }
+                .encode(&mut pkt_buf);
+                send_packet(peer, pkt_buf.clone()).await;
+            }
+            // If BOTH local reader and writer are dropped (MkcpStream dropped), exit once snd_queue drains
+            // (and start bounded drain timer immediately even if snd_queue is full!).
+            if writer_dropped && app_in_tx.is_none() {
+                if local_closed && snd_queue.is_empty() {
+                    pkt_buf.clear();
+                    Segment::Terminate {
+                        conv,
+                        opt: OPT_CLOSE,
+                        sending_next: snd_una,
+                        receiving_next: rcv_nxt,
+                        peer_rto: rto,
+                    }
+                    .encode(&mut pkt_buf);
+                    send_packet(peer, pkt_buf.clone()).await;
+                    break;
+                }
+                local_fully_dropped_at.get_or_insert_with(Instant::now);
+            }
+
+            let effective_rcv_wnd = calc_effective_rcv_wnd(
+                params.rcv_wnd,
+                ready_queue.len(),
+                rcv_buffered_bytes,
+                max_rcv_bytes,
+            );
+            // If we previously advertised a zero receive window and now have room again, promptly notify peer
+            if advertised_zero_wnd && effective_rcv_wnd > 0 {
+                advertised_zero_wnd = false;
+                pkt_buf.clear();
+                Segment::Ack {
+                    conv,
+                    opt: if local_closed && snd_queue.is_empty() {
+                        OPT_CLOSE
+                    } else {
+                        0
+                    },
+                    receiving_window: rcv_nxt.wrapping_add(effective_rcv_wnd),
+                    receiving_next: rcv_nxt,
+                    timestamp: 0,
+                    numbers: Vec::new(),
+                }
+                .encode(&mut pkt_buf);
+                send_packet(peer, pkt_buf.clone()).await;
+            }
+
+            let can_deliver_ready = !ready_queue.is_empty() && app_in_tx.is_some();
+            let can_read_app_out =
+                !local_closed && (snd_queue.len() as u32) < params.snd_wnd;
+
             tokio::select! {
+                // Deliver backpressured ready_queue items as soon as MkcpReader consumes without blocking ARQ!
+                permit_res = async { app_in_tx.as_ref().unwrap().clone().reserve_owned().await }, if can_deliver_ready => {
+                    match permit_res {
+                        Ok(permit) => {
+                            if let Some(chunk) = ready_queue.pop_front() {
+                                rcv_buffered_bytes = rcv_buffered_bytes.saturating_sub(chunk.len());
+                                permit.send(chunk);
+                            }
+                        }
+                        Err(_) => {
+                            ready_queue.clear();
+                            rcv_buf.clear();
+                            rcv_buffered_bytes = 0;
+                            app_in_tx = None;
+                        }
+                    }
+                }
                 maybe_segs = seg_rx.recv() => {
                     let Some(segs) = maybe_segs else {
                         break;
                     };
                     last_incoming = Instant::now();
                     let now_ms = start.elapsed().as_millis() as u32;
+                    let prev_snd_una = snd_una;
+                    let mut got_loss = false;
+                    let mut send_terminate_reply = false;
+                    let mut reply_window_ack = false;
+
                     for seg in segs {
                         match seg {
                             Segment::Data { opt, timestamp, number, sending_next: _, payload, .. } => {
                                 if (opt & OPT_CLOSE) != 0 {
                                     peer_closed = true;
                                 }
+                                let cur_wnd = calc_effective_rcv_wnd(
+                                    params.rcv_wnd,
+                                    ready_queue.len(),
+                                    rcv_buffered_bytes,
+                                    max_rcv_bytes,
+                                );
                                 let offset = number.wrapping_sub(rcv_nxt);
-                                if offset < params.rcv_wnd {
-                                    if ack_pending.len() < (params.rcv_wnd as usize).saturating_mul(2) {
+                                if offset < cur_wnd {
+                                    let accepted = if rcv_buf.contains_key(&number) {
+                                        true
+                                    } else if rcv_buffered_bytes.saturating_add(payload.len()) <= max_rcv_bytes {
+                                        rcv_buffered_bytes += payload.len();
+                                        rcv_buf.insert(number, payload);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    // ONLY ACK segments actually stored in rcv_buf (never ACK dropped segments!)
+                                    if accepted
+                                        && ack_pending.len() < (params.rcv_wnd as usize).saturating_mul(2)
+                                    {
                                         ack_pending.push((number, timestamp));
                                     }
-                                    rcv_buf.entry(number).or_insert(payload);
                                     while let Some(data) = rcv_buf.remove(&rcv_nxt) {
                                         rcv_nxt = rcv_nxt.wrapping_add(1);
-                                        if !data.is_empty() && app_in_tx.send(data).await.is_err() {
-                                            local_closed = true;
+                                        if data.is_empty() {
+                                            continue;
+                                        }
+                                        if app_in_tx.is_some() {
+                                            ready_queue.push_back(data);
+                                        } else {
+                                            rcv_buffered_bytes = rcv_buffered_bytes.saturating_sub(data.len());
                                         }
                                     }
-                                } else if rcv_nxt.wrapping_sub(number) < 0x7fff_ffff {
-                                    // Duplicate old segment: still ACK it so peer advances
+                                } else if rcv_nxt.wrapping_sub(number) > 0
+                                    && rcv_nxt.wrapping_sub(number) < 0x7fff_ffff
+                                {
+                                    // Duplicate already-delivered old segment: still ACK so peer advances
                                     if ack_pending.len() < (params.rcv_wnd as usize).saturating_mul(2) {
                                         ack_pending.push((number, timestamp));
                                     }
@@ -156,34 +321,38 @@ where
                                 if (opt & OPT_CLOSE) != 0 {
                                     peer_closed = true;
                                 }
-                                if receiving_window.wrapping_sub(rmt_wnd) < 0x7fff_ffff {
+                                // Monotonic window update: reject stale out-of-order ACKs so a reopened
+                                // window cannot be overwritten back to 0 by an older reordered ACK!
+                                let rcv_adv = receiving_next.wrapping_sub(rmt_ack_una);
+                                if !rmt_wnd_seen || (rcv_adv > 0 && rcv_adv < 0x7fff_ffff) {
+                                    rmt_ack_una = receiving_next;
+                                    rmt_wnd = receiving_window;
+                                    rmt_wnd_seen = true;
+                                } else if receiving_next == rmt_ack_una
+                                    && receiving_window.wrapping_sub(rmt_wnd) < 0x7fff_ffff
+                                {
                                     rmt_wnd = receiving_window;
                                 }
-                                if timestamp > 0 && now_ms.wrapping_sub(timestamp) < 0x7fff_ffff {
-                                    let rtt = now_ms.wrapping_sub(timestamp);
-                                    if srtt == 0 {
-                                        srtt = rtt;
-                                        rtt_var = rtt / 2;
-                                    } else {
-                                        let delta = srtt.abs_diff(rtt);
-                                        rtt_var = (3 * rtt_var + delta) / 4;
-                                        srtt = ((7 * srtt + rtt) / 8).max(min_rto);
-                                    }
-                                    rto = (srtt + (4 * rtt_var).max(min_rto)).clamp(min_rto, 10_000) * 5 / 4;
-                                }
-                                // Clear all segments < receiving_next
-                                while let Some(front) = snd_queue.front() {
-                                    if receiving_next.wrapping_sub(front.number) > 0
-                                        && receiving_next.wrapping_sub(front.number) < 0x7fff_ffff
-                                    {
-                                        snd_queue.pop_front();
-                                    } else {
-                                        break;
+                                if timestamp > 0 {
+                                    let rtt = now_ms.wrapping_sub(timestamp) as u64;
+                                    if rtt < MAX_RTT_SAMPLE_MS {
+                                        if srtt == 0 {
+                                            srtt = rtt;
+                                            rtt_var = rtt / 2;
+                                        } else {
+                                            let delta = srtt.abs_diff(rtt);
+                                            rtt_var = (3 * rtt_var + delta) / 4;
+                                            srtt = ((7 * srtt + rtt) / 8).max(min_rto);
+                                        }
+                                        let base = srtt + (4 * rtt_var).max(min_rto);
+                                        rto = ((base.clamp(min_rto, MAX_RTT_SAMPLE_MS) * 5) / 4) as u32;
                                     }
                                 }
+                                clear_acked_below(&mut snd_queue, receiving_next);
                                 if !numbers.is_empty() {
                                     let mut max_ack = 0u32;
                                     let mut has_max = false;
+                                    let mut acked_count = 0u32;
                                     for num in numbers {
                                         if !has_max || num.wrapping_sub(max_ack) < 0x7fff_ffff {
                                             max_ack = num;
@@ -191,9 +360,12 @@ where
                                         }
                                         if let Some(pos) = snd_queue.iter().position(|s| s.number == num) {
                                             snd_queue.remove(pos);
+                                            acked_count += 1;
                                         }
                                     }
-                                    // Fast ACK acceleration for skipped segments
+                                    if acked_count > 0 {
+                                        cwnd = cwnd.saturating_add(acked_count).min(params.snd_wnd);
+                                    }
                                     if has_max {
                                         for seg in snd_queue.iter_mut() {
                                             if seg.transmit > 0
@@ -201,48 +373,145 @@ where
                                                 && max_ack.wrapping_sub(seg.number) < 0x7fff_ffff
                                             {
                                                 seg.timeout_ms = seg.timeout_ms.saturating_sub(rto / 3);
+                                                got_loss = true;
                                             }
                                         }
                                     }
                                 }
                                 snd_una = snd_queue.front().map_or(snd_nxt, |s| s.number);
                             }
-                            Segment::Terminate { .. } => {
-                                peer_closed = true;
-                                break;
-                            }
-                            Segment::Ping { opt, .. } => {
+                            Segment::Ping { opt, receiving_next, peer_rto, .. } => {
                                 if (opt & OPT_CLOSE) != 0 {
                                     peer_closed = true;
                                 }
+                                let rcv_adv = receiving_next.wrapping_sub(rmt_ack_una);
+                                if rcv_adv > 0 && rcv_adv < 0x7fff_ffff {
+                                    rmt_ack_una = receiving_next;
+                                }
+                                clear_acked_below(&mut snd_queue, receiving_next);
+                                snd_una = snd_queue.front().map_or(snd_nxt, |s| s.number);
+                                if peer_rto > 0 && (peer_rto as u64) < MAX_RTT_SAMPLE_MS {
+                                    rto = peer_rto.max(min_rto as u32);
+                                }
+                                // Reply with current receive window ACK so Zero-Window Probes always recover!
+                                reply_window_ack = true;
+                            }
+                            Segment::Terminate { receiving_next, .. } => {
+                                clear_acked_below(&mut snd_queue, receiving_next);
+                                snd_una = snd_queue.front().map_or(snd_nxt, |s| s.number);
+                                peer_closed = true;
+                                peer_terminated = true;
+                                send_terminate_reply = true;
+                                break;
                             }
                         }
                     }
 
-                    // Flush immediate ACKs
-                    if !ack_pending.is_empty() {
-                        flush_acks(
+                    if got_loss {
+                        cwnd = (cwnd / 2).max(8);
+                    }
+
+                    if send_terminate_reply {
+                        pkt_buf.clear();
+                        Segment::Terminate {
                             conv,
-                            peer,
-                            rcv_nxt,
+                            opt: OPT_CLOSE,
+                            sending_next: snd_una,
+                            receiving_next: rcv_nxt,
+                            peer_rto: rto,
+                        }
+                        .encode(&mut pkt_buf);
+                        send_packet(peer, pkt_buf.clone()).await;
+                    }
+
+                    // Flush immediate ACKs using freshly recomputed receive window
+                    if !ack_pending.is_empty() {
+                        let ack_wnd = calc_effective_rcv_wnd(
                             params.rcv_wnd,
-                            local_closed,
+                            ready_queue.len(),
+                            rcv_buffered_bytes,
+                            max_rcv_bytes,
+                        );
+                        if ack_wnd == 0 {
+                            advertised_zero_wnd = true;
+                        }
+                        let pkts = build_ack_packets(
+                            conv,
+                            rcv_nxt,
+                            ack_wnd,
+                            local_closed && snd_queue.is_empty(),
+                            max_ack_per_seg,
                             &mut ack_pending,
                             &mut pkt_buf,
-                            &send_packet,
                         );
+                        for p in pkts {
+                            send_packet(peer, p).await;
+                        }
+                    } else if reply_window_ack && !send_terminate_reply {
+                        let ack_wnd = calc_effective_rcv_wnd(
+                            params.rcv_wnd,
+                            ready_queue.len(),
+                            rcv_buffered_bytes,
+                            max_rcv_bytes,
+                        );
+                        if ack_wnd == 0 {
+                            advertised_zero_wnd = true;
+                        }
+                        pkt_buf.clear();
+                        Segment::Ack {
+                            conv,
+                            opt: if local_closed && snd_queue.is_empty() {
+                                OPT_CLOSE
+                            } else {
+                                0
+                            },
+                            receiving_window: rcv_nxt.wrapping_add(ack_wnd),
+                            receiving_next: rcv_nxt,
+                            timestamp: 0,
+                            numbers: Vec::new(),
+                        }
+                        .encode(&mut pkt_buf);
+                        send_packet(peer, pkt_buf.clone()).await;
                     }
-                    if peer_closed && rcv_buf.is_empty() && snd_queue.is_empty() {
-                        break;
+
+                    // Xray-core interop: when snd_una advanced and send queue is now empty,
+                    // immediately send a Ping carrying the new snd_una so Xray clears its ACK list
+                    // instead of flooding ACKs every 20ms for 5 seconds!
+                    if snd_una != prev_snd_una && snd_queue.is_empty() {
+                        let opt_close = local_closed;
+                        if opt_close {
+                            close_sent = true;
+                        }
+                        pkt_buf.clear();
+                        Segment::Ping {
+                            conv,
+                            opt: if opt_close { OPT_CLOSE } else { 0 },
+                            sending_next: snd_una,
+                            receiving_next: rcv_nxt,
+                            peer_rto: rto,
+                        }
+                        .encode(&mut pkt_buf);
+                        send_packet(peer, pkt_buf.clone()).await;
                     }
                 }
-                maybe_out = app_out_rx.recv(), if !local_closed && (snd_queue.len() as u32) < params.snd_wnd => {
+                maybe_out = app_out_rx.recv(), if can_read_app_out => {
                     match maybe_out {
                         None => {
                             local_closed = true;
-                        }
-                        Some(chunk) if chunk.is_empty() => {
-                            local_closed = true;
+                            // Defer OPT_CLOSE Ping until snd_queue drains so OPT_CLOSE cannot overtake Data!
+                            if snd_queue.is_empty() && !close_sent {
+                                close_sent = true;
+                                pkt_buf.clear();
+                                Segment::Ping {
+                                    conv,
+                                    opt: OPT_CLOSE,
+                                    sending_next: snd_una,
+                                    receiving_next: rcv_nxt,
+                                    peer_rto: rto,
+                                }
+                                .encode(&mut pkt_buf);
+                                send_packet(peer, pkt_buf.clone()).await;
+                            }
                         }
                         Some(mut chunk) => {
                             while !chunk.is_empty() {
@@ -257,59 +526,111 @@ where
                                     timeout_ms: 0,
                                 });
                             }
-                            // Flush immediately for low latency
                             let now_ms = start.elapsed().as_millis() as u32;
-                            flush_data(
+                            let (pkts, had_retransmit) = build_data_packets(
                                 conv,
-                                peer,
                                 now_ms,
                                 rto,
                                 snd_una,
                                 rmt_wnd,
-                                local_closed,
+                                cwnd,
+                                false,
                                 params.mtu,
                                 &mut snd_queue,
                                 &mut pkt_buf,
-                                &send_packet,
                             );
+                            if had_retransmit {
+                                cwnd = (cwnd / 2).max(8);
+                            }
+                            for p in pkts {
+                                send_packet(peer, p).await;
+                            }
                         }
                     }
                 }
                 _ = tick.tick() => {
                     let now = Instant::now();
-                    if now.saturating_duration_since(last_incoming) >= params.idle_timeout {
+                    if now.saturating_duration_since(last_incoming) >= params.idle_timeout
+                        || local_fully_dropped_at.is_some_and(|t| {
+                            now.saturating_duration_since(t) >= params.idle_timeout
+                        })
+                    {
                         break;
                     }
                     let now_ms = start.elapsed().as_millis() as u32;
 
                     if !ack_pending.is_empty() {
-                        flush_acks(
-                            conv,
-                            peer,
-                            rcv_nxt,
+                        let ack_wnd = calc_effective_rcv_wnd(
                             params.rcv_wnd,
-                            local_closed,
+                            ready_queue.len(),
+                            rcv_buffered_bytes,
+                            max_rcv_bytes,
+                        );
+                        if ack_wnd == 0 {
+                            advertised_zero_wnd = true;
+                        }
+                        let pkts = build_ack_packets(
+                            conv,
+                            rcv_nxt,
+                            ack_wnd,
+                            local_closed && snd_queue.is_empty(),
+                            max_ack_per_seg,
                             &mut ack_pending,
                             &mut pkt_buf,
-                            &send_packet,
                         );
+                        for p in pkts {
+                            send_packet(peer, p).await;
+                        }
                     }
 
-                    flush_data(
+                    let (pkts, had_retransmit) = build_data_packets(
                         conv,
-                        peer,
                         now_ms,
                         rto,
                         snd_una,
                         rmt_wnd,
-                        local_closed,
+                        cwnd,
+                        false,
                         params.mtu,
                         &mut snd_queue,
                         &mut pkt_buf,
-                        &send_packet,
                     );
+                    if had_retransmit {
+                        cwnd = (cwnd / 2).max(8);
+                    }
+                    for p in pkts {
+                        send_packet(peer, p).await;
+                    }
 
-                    if local_closed && snd_queue.is_empty() {
+                    // Zero-Window Probe (ZWP): if outbound Data is stalled behind a zero remote window,
+                    // periodically send a Ping to elicit a fresh window-update Ack (prevents deadlock if
+                    // a single window-reopen Ack was lost or reordered).
+                    if let Some(front) = snd_queue.front() {
+                        if front.number.wrapping_sub(rmt_wnd) < 0x7fff_ffff {
+                            let zwp_interval = Duration::from_millis((rto as u64).clamp(100, 1000));
+                            if now.saturating_duration_since(last_zwp) >= zwp_interval {
+                                last_zwp = now;
+                                pkt_buf.clear();
+                                Segment::Ping {
+                                    conv,
+                                    opt: 0,
+                                    sending_next: snd_una,
+                                    receiving_next: rcv_nxt,
+                                    peer_rto: rto,
+                                }
+                                .encode(&mut pkt_buf);
+                                send_packet(peer, pkt_buf.clone()).await;
+                            }
+                        }
+                    }
+
+                    // Only send Terminate & exit when BOTH directions are closed and completely flushed!
+                    if local_closed
+                        && peer_closed
+                        && snd_queue.is_empty()
+                        && ready_queue.is_empty()
+                        && rcv_buf.is_empty()
+                    {
                         pkt_buf.clear();
                         Segment::Terminate {
                             conv,
@@ -319,22 +640,26 @@ where
                             peer_rto: rto,
                         }
                         .encode(&mut pkt_buf);
-                        send_packet(peer, pkt_buf.clone());
+                        send_packet(peer, pkt_buf.clone()).await;
                         break;
                     }
 
                     if now.saturating_duration_since(last_ping) >= Duration::from_secs(5) {
                         last_ping = now;
+                        let opt_close = local_closed && snd_queue.is_empty();
+                        if opt_close {
+                            close_sent = true;
+                        }
                         pkt_buf.clear();
                         Segment::Ping {
                             conv,
-                            opt: if local_closed { OPT_CLOSE } else { 0 },
+                            opt: if opt_close { OPT_CLOSE } else { 0 },
                             sending_next: snd_una,
                             receiving_next: rcv_nxt,
                             peer_rto: rto,
                         }
                         .encode(&mut pkt_buf);
-                        send_packet(peer, pkt_buf.clone());
+                        send_packet(peer, pkt_buf.clone()).await;
                     }
                 }
             }
@@ -349,9 +674,9 @@ where
             eof: false,
         },
         writer: MkcpWriter {
-            tx: app_out_tx,
+            tx: Some(app_out_tx),
+            max_write_chunk,
             reserve: None,
-            shutdown_sent: false,
         },
         peer,
         conv,
@@ -359,25 +684,50 @@ where
     (stream, seg_tx)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_acks<F: Fn(SocketAddr, Vec<u8>)>(
+fn calc_effective_rcv_wnd(
+    rcv_wnd: u32,
+    ready_len: usize,
+    rcv_buffered_bytes: usize,
+    max_rcv_bytes: usize,
+) -> u32 {
+    if rcv_buffered_bytes >= max_rcv_bytes {
+        0
+    } else {
+        rcv_wnd.saturating_sub(ready_len as u32)
+    }
+}
+
+fn clear_acked_below(snd_queue: &mut VecDeque<InFlightSeg>, receiving_next: u32) {
+    while let Some(front) = snd_queue.front() {
+        let diff = receiving_next.wrapping_sub(front.number);
+        if diff > 0 && diff < 0x7fff_ffff {
+            snd_queue.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn build_ack_packets(
     conv: u16,
-    peer: SocketAddr,
     rcv_nxt: u32,
     rcv_wnd: u32,
-    local_closed: bool,
+    opt_close: bool,
+    max_ack_per_seg: usize,
     ack_pending: &mut Vec<(u32, u32)>,
     pkt_buf: &mut Vec<u8>,
-    send_packet: &F,
-) {
-    let opt = if local_closed { OPT_CLOSE } else { 0 };
-    for chunk in ack_pending.chunks(100) {
-        let mut latest_ts = 0u32;
+) -> Vec<Vec<u8>> {
+    let opt = if opt_close { OPT_CLOSE } else { 0 };
+    let mut out = Vec::new();
+    for chunk in ack_pending.chunks(max_ack_per_seg) {
+        let mut latest_ts: Option<u32> = None;
         let mut numbers = Vec::with_capacity(chunk.len());
         for &(num, ts) in chunk {
             numbers.push(num);
-            if ts.wrapping_sub(latest_ts) < 0x7fff_ffff {
-                latest_ts = ts;
+            match latest_ts {
+                None => latest_ts = Some(ts),
+                Some(cur) if ts.wrapping_sub(cur) < 0x7fff_ffff => latest_ts = Some(ts),
+                _ => {}
             }
         }
         pkt_buf.clear();
@@ -386,46 +736,67 @@ fn flush_acks<F: Fn(SocketAddr, Vec<u8>)>(
             opt,
             receiving_window: rcv_nxt.wrapping_add(rcv_wnd),
             receiving_next: rcv_nxt,
-            timestamp: latest_ts,
+            timestamp: latest_ts.unwrap_or(0),
             numbers,
         }
         .encode(pkt_buf);
-        send_packet(peer, pkt_buf.clone());
+        out.push(pkt_buf.clone());
     }
     ack_pending.clear();
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flush_data<F: Fn(SocketAddr, Vec<u8>)>(
+fn build_data_packets(
     conv: u16,
-    peer: SocketAddr,
     now_ms: u32,
     rto: u32,
     snd_una: u32,
     rmt_wnd: u32,
-    local_closed: bool,
+    cwnd: u32,
+    opt_close: bool,
     mtu: usize,
     snd_queue: &mut VecDeque<InFlightSeg>,
     pkt_buf: &mut Vec<u8>,
-    send_packet: &F,
-) {
-    let opt = if local_closed { OPT_CLOSE } else { 0 };
+) -> (Vec<Vec<u8>>, bool) {
+    let opt = if opt_close { OPT_CLOSE } else { 0 };
+    let mut out = Vec::new();
+    let mut had_retransmit = false;
+    let mut in_flight: u32 = snd_queue.iter().filter(|s| s.transmit > 0).count() as u32;
+    let mut sent_this_round = 0u32;
     pkt_buf.clear();
     for seg in snd_queue.iter_mut() {
+        if sent_this_round >= cwnd {
+            break;
+        }
         if seg.number.wrapping_sub(rmt_wnd) < 0x7fff_ffff {
             break;
         }
-        let due = seg.transmit == 0 || now_ms.wrapping_sub(seg.timeout_ms) < 0x7fff_ffff;
-        if !due {
+        let is_new = seg.transmit == 0;
+        if is_new {
+            if in_flight >= cwnd {
+                break;
+            }
+        } else if now_ms.wrapping_sub(seg.timeout_ms) >= 0x7fff_ffff {
             continue;
+        }
+        if !is_new {
+            had_retransmit = true;
         }
         let seg_size = DATA_SEGMENT_OVERHEAD + seg.payload.len();
         if !pkt_buf.is_empty() && pkt_buf.len() + seg_size > mtu {
-            send_packet(peer, pkt_buf.clone());
+            out.push(pkt_buf.clone());
             pkt_buf.clear();
         }
+        // Exponential RTO backoff on repeated retransmits (capped at 10s)
+        let backoff_shift = seg.transmit.min(4);
+        let eff_rto = ((rto as u64) << backoff_shift).min(MAX_RTT_SAMPLE_MS) as u32;
         seg.transmit = seg.transmit.saturating_add(1);
-        seg.timeout_ms = now_ms.wrapping_add(rto);
+        seg.timeout_ms = now_ms.wrapping_add(eff_rto);
+        if is_new {
+            in_flight += 1;
+        }
+        sent_this_round += 1;
         Segment::Data {
             conv,
             opt,
@@ -437,9 +808,10 @@ fn flush_data<F: Fn(SocketAddr, Vec<u8>)>(
         .encode(pkt_buf);
     }
     if !pkt_buf.is_empty() {
-        send_packet(peer, pkt_buf.clone());
+        out.push(pkt_buf.clone());
         pkt_buf.clear();
     }
+    (out, had_retransmit)
 }
 
 impl AsyncRead for MkcpReader {
@@ -481,25 +853,27 @@ impl AsyncWrite for MkcpWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown_sent {
+        let Some(tx) = self.tx.clone() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "mkcp writer shut down",
             )));
-        }
+        };
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let n = buf.len().min(self.max_write_chunk);
         if let Some(fut) = self.reserve.as_mut() {
             match fut.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(permit)) => {
                     self.reserve = None;
-                    permit.send(Bytes::copy_from_slice(buf));
-                    return Poll::Ready(Ok(buf.len()));
+                    permit.send(Bytes::copy_from_slice(&buf[..n]));
+                    return Poll::Ready(Ok(n));
                 }
                 Poll::Ready(Err(_)) => {
                     self.reserve = None;
+                    self.tx = None;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "mkcp session closed",
@@ -507,30 +881,36 @@ impl AsyncWrite for MkcpWriter {
                 }
             }
         }
-        match self.tx.clone().try_reserve_owned() {
+        match tx.clone().try_reserve_owned() {
             Ok(permit) => {
-                permit.send(Bytes::copy_from_slice(buf));
-                Poll::Ready(Ok(buf.len()))
+                permit.send(Bytes::copy_from_slice(&buf[..n]));
+                Poll::Ready(Ok(n))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "mkcp session closed",
-            ))),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.tx = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mkcp session closed",
+                )))
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                let mut fut = Box::pin(self.tx.clone().reserve_owned());
+                let mut fut = Box::pin(tx.reserve_owned());
                 match fut.as_mut().poll(cx) {
                     Poll::Pending => {
                         self.reserve = Some(fut);
                         Poll::Pending
                     }
                     Poll::Ready(Ok(permit)) => {
-                        permit.send(Bytes::copy_from_slice(buf));
-                        Poll::Ready(Ok(buf.len()))
+                        permit.send(Bytes::copy_from_slice(&buf[..n]));
+                        Poll::Ready(Ok(n))
                     }
-                    Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "mkcp session closed",
-                    ))),
+                    Poll::Ready(Err(_)) => {
+                        self.tx = None;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "mkcp session closed",
+                        )))
+                    }
                 }
             }
         }
@@ -540,55 +920,11 @@ impl AsyncWrite for MkcpWriter {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_sent {
-            return Poll::Ready(Ok(()));
-        }
-        if let Some(fut) = self.reserve.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(permit)) => {
-                    self.reserve = None;
-                    self.shutdown_sent = true;
-                    permit.send(Bytes::new());
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Err(_)) => {
-                    self.reserve = None;
-                    self.shutdown_sent = true;
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
-        match self.tx.clone().try_reserve_owned() {
-            Ok(permit) => {
-                self.shutdown_sent = true;
-                permit.send(Bytes::new());
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.shutdown_sent = true;
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let mut fut = Box::pin(self.tx.clone().reserve_owned());
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.reserve = Some(fut);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(permit)) => {
-                        self.shutdown_sent = true;
-                        permit.send(Bytes::new());
-                        Poll::Ready(Ok(()))
-                    }
-                    Poll::Ready(Err(_)) => {
-                        self.shutdown_sent = true;
-                        Poll::Ready(Ok(()))
-                    }
-                }
-            }
-        }
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Drop sender cleanly without blocking on a full channel; KCP task sends OPT_CLOSE & flushes.
+        self.reserve = None;
+        self.tx = None;
+        Poll::Ready(Ok(()))
     }
 }
 

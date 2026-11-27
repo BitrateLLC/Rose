@@ -1,5 +1,6 @@
 //! 100% pure-Rust async Tokio V2Ray QUIC stream transport server library
-//! modeled after sing-box's `v2rayquic` transport.
+//! aligned with sing-box's `v2rayquic` transport (plain QUIC + ALPN `h3`,
+//! without legacy Xray QUIC outer packet encryption/headers).
 
 mod error;
 mod server;

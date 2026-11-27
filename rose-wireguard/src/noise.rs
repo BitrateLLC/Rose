@@ -39,44 +39,67 @@ pub(crate) fn cookie_key(static_pub: &[u8; 32]) -> [u8; 32] {
     blake2s_256(&[LABEL_COOKIE, static_pub])
 }
 
-pub(crate) struct HandshakeResult {
+/// Stage 1 verified Initiation (pre-response, lock-free X25519 + precomputed `dh_ss`).
+pub(crate) struct VerifiedInitiation {
     pub(crate) peer_public: [u8; 32],
     pub(crate) peer_sender_index: u32,
+    pub(crate) peer_ephemeral: [u8; 32],
     pub(crate) timestamp: [u8; 12],
+    pub(crate) psk: [u8; 32],
+    pub(crate) ck: [u8; 32],
+    pub(crate) hash: [u8; 32],
+}
+
+impl Drop for VerifiedInitiation {
+    fn drop(&mut self) {
+        self.psk.zeroize();
+        self.ck.zeroize();
+    }
+}
+
+pub(crate) struct HandshakeResponse {
     pub(crate) response_bytes: [u8; HANDSHAKE_RESP_LEN],
-    /// Key for decrypting packets FROM the initiator (client -> server).
     pub(crate) recv_key: [u8; 32],
-    /// Key for encrypting packets TO the initiator (server -> client).
     pub(crate) send_key: [u8; 32],
 }
 
-/// Verifies a Type 1 Handshake Initiation (`148` bytes) and builds a Type 2 Handshake Response (`92` bytes).
+impl Drop for HandshakeResponse {
+    fn drop(&mut self) {
+        self.recv_key.zeroize();
+        self.send_key.zeroize();
+    }
+}
+
+/// Checks reserved bytes `[1..4] == [0, 0, 0]` and MAC1 on a Type 1 Initiation (`148` bytes).
+pub(crate) fn verify_initiation_mac1(msg: &[u8], server_mac1_key: &[u8; 32]) -> bool {
+    if msg.len() != HANDSHAKE_INIT_LEN || msg[0] != MSG_HANDSHAKE_INIT || msg[1..4] != [0, 0, 0] {
+        return false;
+    }
+    let expected = blake2s_mac_128(server_mac1_key, &msg[..116]);
+    constant_time_eq(&expected, &msg[116..132])
+}
+
+/// Verifies MAC2 on a Type 1 Initiation against the peer's current cookie.
+pub(crate) fn verify_initiation_mac2(msg: &[u8], cookie: &[u8; 16]) -> bool {
+    if msg.len() != HANDSHAKE_INIT_LEN {
+        return false;
+    }
+    let expected = blake2s_mac_128(cookie, &msg[..132]);
+    constant_time_eq(&expected, &msg[132..148])
+}
+
+/// Verifies Type 1 Handshake Initiation completely outside the device mutex.
 ///
-/// `lookup_peer` returns `Some(preshared_key)` if `peer_static_pub` is authorized, or `None`.
-/// `check_timestamp` validates strict TAI64N monotonicity before emitting the response.
-pub(crate) fn respond_to_initiation<F, G>(
+/// `lookup_peer` returns `Some((psk, precomputed_dh_ss))` for authorized peers.
+pub(crate) fn verify_initiation<F>(
     msg: &[u8],
     server_private: &[u8; 32],
     server_public: &[u8; 32],
-    server_mac1_key: &[u8; 32],
-    local_sender_index: u32,
     lookup_peer: F,
-    check_timestamp: G,
-) -> Result<HandshakeResult>
+) -> Result<VerifiedInitiation>
 where
-    F: FnOnce(&[u8; 32]) -> Option<[u8; 32]>,
-    G: FnOnce(&[u8; 32], &[u8; 12]) -> bool,
+    F: FnOnce(&[u8; 32]) -> Option<([u8; 32], [u8; 32])>,
 {
-    if msg.len() != HANDSHAKE_INIT_LEN || msg[0] != MSG_HANDSHAKE_INIT {
-        return Err(Error::Handshake("invalid initiation message length or type".into()));
-    }
-
-    // Fast MAC1 check BEFORE any Curve25519 scalar multiplication
-    let expected_mac1 = blake2s_mac_128(server_mac1_key, &msg[..116]);
-    if !constant_time_eq(&expected_mac1, &msg[116..132]) {
-        return Err(Error::Handshake("invalid MAC1".into()));
-    }
-
     let peer_sender_index = u32::from_le_bytes(msg[4..8].try_into().unwrap());
     let peer_ephemeral: [u8; 32] = msg[8..40].try_into().unwrap();
     let encrypted_static = &msg[40..88];
@@ -108,12 +131,10 @@ where
     peer_public.copy_from_slice(&static_plain);
     hash = blake2s_256(&[&hash, encrypted_static]);
 
-    let psk = lookup_peer(&peer_public)
+    // Lookup peer and use precomputed dh_ss (eliminates per-handshake DH & timing oracle)
+    let (psk, mut dh_ss) = lookup_peer(&peer_public)
         .ok_or_else(|| Error::Handshake("unknown WireGuard peer".into()))?;
 
-    // ss = DH(S_r, S_i)
-    let mut dh_ss = x25519_dh(server_private, &peer_public)
-        .ok_or_else(|| Error::Handshake("invalid peer static key".into()))?;
     let (new_ck, mut k2) = kdf2(&ck, &dh_ss);
     dh_ss.zeroize();
     ck = new_ck;
@@ -129,11 +150,25 @@ where
     timestamp.copy_from_slice(&ts_plain);
     hash = blake2s_256(&[&hash, encrypted_timestamp]);
 
-    if !check_timestamp(&peer_public, &timestamp) {
-        return Err(Error::Handshake("replayed TAI64N timestamp".into()));
-    }
+    Ok(VerifiedInitiation {
+        peer_public,
+        peer_sender_index,
+        peer_ephemeral,
+        timestamp,
+        psk,
+        ck,
+        hash,
+    })
+}
 
-    // Build Type 2 Handshake Response
+/// Builds a Type 2 Handshake Response (`92` bytes) and derives transport keys (lock-free).
+pub(crate) fn build_response(
+    init: &VerifiedInitiation,
+    local_sender_index: u32,
+) -> Result<HandshakeResponse> {
+    let mut ck = init.ck;
+    let mut hash = init.hash;
+
     let mut eph_secret = [0u8; 32];
     getrandom::getrandom(&mut eph_secret)
         .map_err(|e| Error::Handshake(format!("rng failed: {e}")))?;
@@ -144,20 +179,20 @@ where
     hash = blake2s_256(&[&hash, &eph_public]);
 
     // ee = DH(E_r, E_i)
-    let mut dh_ee = x25519_dh(&eph_secret, &peer_ephemeral)
+    let mut dh_ee = x25519_dh(&eph_secret, &init.peer_ephemeral)
         .ok_or_else(|| Error::Handshake("ee DH failed".into()))?;
     ck = kdf1(&ck, &dh_ee);
     dh_ee.zeroize();
 
     // se = DH(E_r, S_i)
-    let mut dh_se = x25519_dh(&eph_secret, &peer_public)
+    let mut dh_se = x25519_dh(&eph_secret, &init.peer_public)
         .ok_or_else(|| Error::Handshake("se DH failed".into()))?;
     ck = kdf1(&ck, &dh_se);
     dh_se.zeroize();
     eph_secret.zeroize();
 
     // psk
-    let (new_ck, tau, mut k3) = kdf3(&ck, &psk);
+    let (new_ck, tau, mut k3) = kdf3(&ck, &init.psk);
     ck = new_ck;
     hash = blake2s_256(&[&hash, &tau]);
 
@@ -165,7 +200,6 @@ where
         .ok_or_else(|| Error::Handshake("response AEAD encryption failed".into()))?;
     k3.zeroize();
 
-    // Derive transport keys: (T_send_by_initiator, T_recv_by_initiator)
     // For responder: recv_key = T1 (initiator -> responder), send_key = T2 (responder -> initiator)
     let (recv_key, send_key) = kdf2(&ck, &[]);
     ck.zeroize();
@@ -173,27 +207,22 @@ where
     let mut resp = [0u8; HANDSHAKE_RESP_LEN];
     resp[0] = MSG_HANDSHAKE_RESP;
     resp[4..8].copy_from_slice(&local_sender_index.to_le_bytes());
-    resp[8..12].copy_from_slice(&peer_sender_index.to_le_bytes());
+    resp[8..12].copy_from_slice(&init.peer_sender_index.to_le_bytes());
     resp[12..44].copy_from_slice(&eph_public);
     resp[44..60].copy_from_slice(&enc_nothing);
 
-    let peer_mac1_k = mac1_key(&peer_public);
+    let peer_mac1_k = mac1_key(&init.peer_public);
     let mac1 = blake2s_mac_128(&peer_mac1_k, &resp[..60]);
     resp[60..76].copy_from_slice(&mac1);
-    // mac2 stays zero when not under load
 
-    Ok(HandshakeResult {
-        peer_public,
-        peer_sender_index,
-        timestamp,
+    Ok(HandshakeResponse {
         response_bytes: resp,
         recv_key,
         send_key,
     })
 }
 
-/// Builds a Type 3 Cookie Reply (`64` bytes) for DoS protection.
-#[allow(dead_code)]
+/// Builds a Type 3 Cookie Reply (`64` bytes) for high-load DoS protection.
 pub(crate) fn build_cookie_reply(
     server_public: &[u8; 32],
     receiver_index: u32,
@@ -212,7 +241,6 @@ pub(crate) fn build_cookie_reply(
     Some(out)
 }
 
-/// Client-side initiator handshake helper (used in integration tests and reusable by clients).
 #[cfg(test)]
 pub(crate) struct InitiatorState {
     pub(crate) sender_index: u32,
@@ -240,18 +268,15 @@ impl InitiatorState {
         let mut hash = initial_hash(&ck);
         hash = blake2s_256(&[&hash, &server_public]);
 
-        // e
         hash = blake2s_256(&[&hash, &eph_public]);
         ck = kdf1(&ck, &eph_public);
 
-        // es
         let dh_es = x25519_dh(&eph_secret, &server_public).unwrap();
         let (new_ck, k1) = kdf2(&ck, &dh_es);
         ck = new_ck;
         let enc_static = aead_encrypt(&k1, 0, &client_public, &hash).unwrap();
         hash = blake2s_256(&[&hash, &enc_static]);
 
-        // ss
         let dh_ss = x25519_dh(&client_private, &server_public).unwrap();
         let (new_ck, k2) = kdf2(&ck, &dh_ss);
         ck = new_ck;

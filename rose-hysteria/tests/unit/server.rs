@@ -88,9 +88,9 @@ async fn hysteria_v1_tcp_and_udp_relay_with_xplus_obfs() {
         .await
         .unwrap();
 
-    // 1. Control stream ClientHello -> ServerHello
+    // 1. Control stream ClientHello (with 1B ProtocolVersion 0x03) -> ServerHello
     let (mut ctrl_s, mut ctrl_r) = conn.open_bi().await.unwrap();
-    let mut hello = Vec::new();
+    let mut hello = vec![0x03u8]; // ProtocolVersion v3
     hello.extend_from_slice(&1_000_000u64.to_be_bytes());
     hello.extend_from_slice(&1_000_000u64.to_be_bytes());
     hello.extend_from_slice(&(10u16).to_be_bytes());

@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 const CHANNEL_CAPACITY: usize = 64;
 const MAX_OUTBOUND_CHUNK: usize = 64 * 1024;
+const MAX_CONSECUTIVE_EMPTY_FRAMES: usize = 16;
 
 pub(crate) struct ChannelBody {
     rx: mpsc::Receiver<Bytes>,
@@ -29,18 +30,12 @@ impl Body for ChannelBody {
         match self.rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(chunk)) => {
-                if chunk.is_empty() {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Ready(Some(Ok(Frame::data(chunk))))
-                }
-            }
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
         }
     }
 }
 
-/// Bidirectional HTTP/2 or HTTP/1.1 streaming transport connection.
+/// Bidirectional HTTP/2 (`h2` / `h2c`) streaming transport connection.
 pub struct H2Stream {
     reader: H2Reader,
     writer: H2Writer,
@@ -56,7 +51,7 @@ pub struct H2Reader {
 }
 
 pub struct H2Writer {
-    tx: mpsc::Sender<Bytes>,
+    tx: Option<mpsc::Sender<Bytes>>,
     reserve: Option<
         Pin<
             Box<
@@ -69,7 +64,6 @@ pub struct H2Writer {
             >,
         >,
     >,
-    shutdown_sent: bool,
 }
 
 impl H2Stream {
@@ -83,18 +77,43 @@ impl H2Stream {
         let (out_tx, out_rx) = mpsc::channel::<Bytes>(CHANNEL_CAPACITY);
 
         tokio::spawn(async move {
-            while let Some(frame_res) = incoming.frame().await {
-                match frame_res {
-                    Ok(frame) => {
-                        if let Ok(data) = frame.into_data() {
-                            if !data.is_empty() && in_tx.send(Ok(data)).await.is_err() {
+            let mut empty_frames = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = in_tx.closed() => {
+                        // Reader dropped early: stop polling Incoming immediately to release H2 stream slot.
+                        break;
+                    }
+                    next = incoming.frame() => {
+                        let Some(frame_res) = next else { break };
+                        match frame_res {
+                            Ok(frame) => {
+                                if let Ok(data) = frame.into_data() {
+                                    if data.is_empty() {
+                                        empty_frames += 1;
+                                        if empty_frames > MAX_CONSECUTIVE_EMPTY_FRAMES {
+                                            let _ = in_tx
+                                                .send(Err(io::Error::new(
+                                                    io::ErrorKind::InvalidData,
+                                                    "too many consecutive empty HTTP/2 DATA frames",
+                                                )))
+                                                .await;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    empty_frames = 0;
+                                    if in_tx.send(Ok(data)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = in_tx.send(Err(io::Error::other(err.to_string()))).await;
                                 break;
                             }
                         }
-                    }
-                    Err(err) => {
-                        let _ = in_tx.send(Err(io::Error::other(err.to_string()))).await;
-                        break;
                     }
                 }
             }
@@ -107,9 +126,8 @@ impl H2Stream {
                 eof: false,
             },
             writer: H2Writer {
-                tx: out_tx,
+                tx: Some(out_tx),
                 reserve: None,
-                shutdown_sent: false,
             },
             peer,
             path,
@@ -178,12 +196,12 @@ impl AsyncWrite for H2Writer {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown_sent {
+        let Some(tx) = self.tx.clone() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "h2 writer shut down",
             )));
-        }
+        };
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -198,6 +216,7 @@ impl AsyncWrite for H2Writer {
                 }
                 Poll::Ready(Err(_)) => {
                     self.reserve = None;
+                    self.tx = None;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "h2 stream closed",
@@ -205,17 +224,20 @@ impl AsyncWrite for H2Writer {
                 }
             }
         }
-        match self.tx.clone().try_reserve_owned() {
+        match tx.clone().try_reserve_owned() {
             Ok(permit) => {
                 permit.send(Bytes::copy_from_slice(&buf[..n]));
                 Poll::Ready(Ok(n))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2 stream closed",
-            ))),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.tx = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "h2 stream closed",
+                )))
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                let mut fut = Box::pin(self.tx.clone().reserve_owned());
+                let mut fut = Box::pin(tx.reserve_owned());
                 match fut.as_mut().poll(cx) {
                     Poll::Pending => {
                         self.reserve = Some(fut);
@@ -225,10 +247,13 @@ impl AsyncWrite for H2Writer {
                         permit.send(Bytes::copy_from_slice(&buf[..n]));
                         Poll::Ready(Ok(n))
                     }
-                    Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "h2 stream closed",
-                    ))),
+                    Poll::Ready(Err(_)) => {
+                        self.tx = None;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "h2 stream closed",
+                        )))
+                    }
                 }
             }
         }
@@ -238,55 +263,11 @@ impl AsyncWrite for H2Writer {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_sent {
-            return Poll::Ready(Ok(()));
-        }
-        if let Some(fut) = self.reserve.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(permit)) => {
-                    self.reserve = None;
-                    self.shutdown_sent = true;
-                    permit.send(Bytes::new());
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Err(_)) => {
-                    self.reserve = None;
-                    self.shutdown_sent = true;
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
-        match self.tx.clone().try_reserve_owned() {
-            Ok(permit) => {
-                self.shutdown_sent = true;
-                permit.send(Bytes::new());
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.shutdown_sent = true;
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let mut fut = Box::pin(self.tx.clone().reserve_owned());
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.reserve = Some(fut);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(permit)) => {
-                        self.shutdown_sent = true;
-                        permit.send(Bytes::new());
-                        Poll::Ready(Ok(()))
-                    }
-                    Poll::Ready(Err(_)) => {
-                        self.shutdown_sent = true;
-                        Poll::Ready(Ok(()))
-                    }
-                }
-            }
-        }
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Dropping `tx` immediately closes the ChannelBody cleanly without blocking on a full channel.
+        self.reserve = None;
+        self.tx = None;
+        Poll::Ready(Ok(()))
     }
 }
 

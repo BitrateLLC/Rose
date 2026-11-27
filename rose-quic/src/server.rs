@@ -1,7 +1,7 @@
 use crate::{Endpoint, Error, QuicStream, Result, TlsConfig};
 use rose_core::quic::{self, quinn};
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -21,6 +21,7 @@ pub struct ServerConfig {
     pub tls: TlsConfig,
     /// ALPN protocols advertised on QUIC TLS handshake (default: `["h3"]` if `tls.alpn` is empty).
     pub alpn: Vec<String>,
+    /// QUIC idle timeout (must be non-zero and fit in QUIC VarInt milliseconds).
     pub max_idle_timeout: Duration,
     pub keep_alive_interval: Option<Duration>,
     pub max_concurrent_bidi_streams: u32,
@@ -47,7 +48,7 @@ struct ServerState {
     limiter: Option<Arc<Semaphore>>,
 }
 
-/// Pure-Rust V2Ray QUIC stream transport server.
+/// Pure-Rust V2Ray QUIC stream transport server (aligned with sing-box `v2rayquic`).
 #[derive(Clone)]
 pub struct QuicTransportServer {
     state: Arc<ServerState>,
@@ -57,10 +58,22 @@ impl QuicTransportServer {
     pub fn new(config: ServerConfig) -> Result<Self> {
         config.tls.validate()?;
 
-        let mut transport = quinn::TransportConfig::default();
-        if let Ok(idle) = quinn::IdleTimeout::try_from(config.max_idle_timeout) {
-            transport.max_idle_timeout(Some(idle));
+        if config.max_idle_timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "max_idle_timeout must be non-zero".into(),
+            ));
         }
+        let idle = quinn::IdleTimeout::try_from(config.max_idle_timeout).map_err(|_| {
+            Error::InvalidConfig("max_idle_timeout exceeds QUIC VarInt maximum".into())
+        })?;
+        if config.max_connections == Some(0) {
+            return Err(Error::InvalidConfig(
+                "max_connections must be at least 1 when set".into(),
+            ));
+        }
+
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(idle));
         transport.keep_alive_interval(config.keep_alive_interval);
         transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(
             config.max_concurrent_bidi_streams.max(1),
@@ -79,7 +92,7 @@ impl QuicTransportServer {
 
         let limiter = config
             .max_connections
-            .map(|limit| Arc::new(Semaphore::new(limit.max(1))));
+            .map(|limit| Arc::new(Semaphore::new(limit)));
 
         Ok(Self {
             state: Arc::new(ServerState {
@@ -90,11 +103,18 @@ impl QuicTransportServer {
         })
     }
 
-    /// Binds a pure-Rust [`quinn::Endpoint`] on the configured listen address.
+    /// Binds a pure-Rust [`quinn::Endpoint`] on the configured listen address
+    /// (supports IPv4, bare IPv6, and hostnames).
     pub fn bind_endpoint(&self) -> Result<(quinn::Endpoint, SocketAddr)> {
-        let addr: SocketAddr = format!("{}:{}", self.state.listen.host, self.state.listen.port)
-            .parse()
-            .map_err(|_| Error::InvalidConfig(format!("invalid listen address: {}", self.state.listen)))?;
+        let addr = (self.state.listen.host.as_str(), self.state.listen.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "unable to resolve listen address: {}",
+                    self.state.listen
+                ))
+            })?;
         let std_sock = std::net::UdpSocket::bind(addr)?;
         std_sock.set_nonblocking(true)?;
         let local = std_sock.local_addr()?;
@@ -129,7 +149,7 @@ impl QuicTransportServer {
         while let Some(incoming) = endpoint.accept().await {
             let permit = match &self.state.limiter {
                 Some(sem) => match sem.clone().try_acquire_owned() {
-                    Ok(p) => Some(p),
+                    Ok(p) => Some(Arc::new(p)),
                     Err(_) => {
                         incoming.refuse();
                         continue;
@@ -139,7 +159,7 @@ impl QuicTransportServer {
             };
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
-                let _permit = permit;
+                let conn_permit = permit;
                 let Ok(conn) = incoming.await else {
                     return;
                 };
@@ -147,7 +167,9 @@ impl QuicTransportServer {
                 while let Ok((send, recv)) = conn.accept_bi().await {
                     let stream = QuicStream::new(send, recv, peer);
                     let h = Arc::clone(&handler);
+                    let stream_permit = conn_permit.clone();
                     tokio::spawn(async move {
+                        let _permit = stream_permit;
                         h(stream).await;
                     });
                 }

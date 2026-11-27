@@ -7,9 +7,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 
 #[cfg(test)]
 #[path = "../tests/unit/server.rs"]
@@ -18,7 +18,8 @@ mod tests;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_UDP_SESSIONS: usize = 4096;
-const MAX_CONCURRENT_UDP_DISPATCH: usize = 64;
+const MAX_CONCURRENT_UDP_CREATES: usize = 64;
+const UDP_SESSION_QUEUE_CAP: usize = 64;
 const UDP_REAP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Configuration for [`DokodemoServer`].
@@ -44,7 +45,7 @@ pub struct ServerConfig {
     pub handshake_timeout: Option<Duration>,
     /// Optional TCP connect timeout for the default dialer.
     pub connect_timeout: Option<Duration>,
-    /// Idle timeout for UDP NAT forwarding sessions (default: 60s).
+    /// Idle timeout for UDP NAT forwarding sessions (default: 60s; must be > 0).
     pub udp_idle_timeout: Duration,
     /// Maximum active UDP NAT sessions (default: 4096).
     pub max_udp_sessions: usize,
@@ -122,9 +123,31 @@ impl DokodemoServer {
         if config.override_port == Some(0) {
             return Err(Error::InvalidPort);
         }
+        if let Some(Address::Domain(d)) = &config.override_address {
+            if !is_valid_host_domain(d) {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid override_address domain",
+                )));
+            }
+        }
+        if config.udp_idle_timeout.is_zero() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp_idle_timeout must be non-zero",
+            )));
+        }
         for dest in config.port_map.values() {
             if dest.port == 0 {
                 return Err(Error::InvalidPort);
+            }
+            if let Address::Domain(d) = &dest.address {
+                if !is_valid_host_domain(d) {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid port_map domain",
+                    )));
+                }
             }
         }
         let dialer: Arc<dyn Dialer> = config
@@ -183,6 +206,7 @@ impl DokodemoServer {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -193,6 +217,7 @@ impl DokodemoServer {
 
     /// Serves one accepted TCP connection.
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        let _ = client.set_nodelay(true);
         let peer = client.peer_addr().ok();
         let local = client.local_addr().ok();
 
@@ -219,7 +244,7 @@ impl DokodemoServer {
         self.forward_tcp(peer, dest, reader, writer).await
     }
 
-    /// Serves one TCP forwarding stream over an arbitrary async pair with an explicit destination.
+    /// Serves one TCP forwarding stream over an arbitrary async pair.
     pub async fn serve_stream<R, W>(
         &self,
         peer: Option<SocketAddr>,
@@ -254,7 +279,7 @@ impl DokodemoServer {
             .ok_or(Error::NoDestination)?;
 
         if let Some(host) = sni {
-            if !host.is_empty() {
+            if is_valid_host_domain(host) {
                 return Ok(Destination::new(Address::Domain(host.to_string()), port));
             }
         }
@@ -280,6 +305,7 @@ impl DokodemoServer {
         let ctx = SessionContext { peer, user: None };
         let endpoint = destination.to_endpoint();
         let upstream = self.state.dialer.connect_tcp(&ctx, &endpoint).await?;
+        let _ = upstream.set_nodelay(true);
         let (up_r, up_w) = upstream.into_split();
         relay_tcp(reader, writer, up_r, up_w).await;
         Ok(())
@@ -298,88 +324,148 @@ impl DokodemoServer {
         let dest = self.resolve_destination(local, None)?;
 
         let sessions: Arc<Mutex<UdpNatTable>> = Arc::new(Mutex::new(UdpNatTable {
+            closed: false,
             next_gen: 1,
             entries: HashMap::new(),
         }));
-        let dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_DISPATCH));
+        // RAII guard ensures all NAT tasks/sockets are aborted even if this Future is cancelled.
+        let _cleanup = UdpNatCleanup(Arc::clone(&sessions));
+        let create_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_CREATES));
 
-        let mut reap_interval = tokio::time::interval(UDP_REAP_INTERVAL.min(self.state.udp_idle_timeout.max(Duration::from_secs(1))));
+        let mut reap_interval = tokio::time::interval(
+            UDP_REAP_INTERVAL.min(self.state.udp_idle_timeout.max(Duration::from_secs(1))),
+        );
         reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut buf = vec![0u8; 65535];
-        let res = loop {
+        loop {
             tokio::select! {
                 _ = reap_interval.tick() => {
                     reap_idle_sessions(&sessions, self.state.udp_idle_timeout);
                 }
                 recv = socket.recv_from(&mut buf) => {
-                    let (n, client_addr) = match recv {
+                    let (n, raw_client_addr) = match recv {
                         Ok(pair) => pair,
                         Err(err) if is_transient_udp_error(&err) => continue,
-                        Err(err) => break Err(Error::Io(err)),
+                        Err(err) => return Err(Error::Io(err)),
                     };
-                    if n == 0 {
+                    let client_addr = canonicalize_socket_addr(raw_client_addr);
+                    let payload = buf[..n].to_vec();
+
+                    // Fast path: deliver in-order to existing per-client session worker without spawning
+                    let existing_tx = {
+                        let mut table = sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(entry) = table.entries.get_mut(&client_addr) {
+                            entry.last_active = Instant::now();
+                            Some(entry.tx.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tx) = existing_tx {
+                        let _ = tx.try_send(payload);
                         continue;
                     }
-                    let Ok(permit) = dispatch_sem.clone().try_acquire_owned() else {
+
+                    // Check capacity BEFORE spawning DNS/socket creation
+                    {
+                        let table = sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if table.closed || table.entries.len() >= self.state.max_udp_sessions {
+                            continue;
+                        }
+                    }
+                    let Ok(permit) = create_sem.clone().try_acquire_owned() else {
                         continue;
                     };
-                    let payload = buf[..n].to_vec();
-                    let state = Arc::clone(&self.state);
-                    let inbound_sock = Arc::clone(&socket);
-                    let sessions_ref = Arc::clone(&sessions);
-                    let dest_clone = dest.clone();
 
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = dispatch_udp_packet(
-                            state,
-                            inbound_sock,
-                            sessions_ref,
+                    // Reserve session slot immediately so concurrent packets for the same client reuse one worker
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(UDP_SESSION_QUEUE_CAP);
+                    let _ = tx.try_send(payload);
+                    let generation = {
+                        let mut table = sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if table.closed {
+                            continue;
+                        }
+                        if let Some(existing) = table.entries.get_mut(&client_addr) {
+                            existing.last_active = Instant::now();
+                            if let Ok(first) = rx.try_recv() {
+                                let _ = existing.tx.try_send(first);
+                            }
+                            continue;
+                        }
+                        if table.entries.len() >= self.state.max_udp_sessions {
+                            continue;
+                        }
+                        let g = table.next_gen;
+                        table.next_gen = table.next_gen.wrapping_add(1).max(1);
+                        let state = Arc::clone(&self.state);
+                        let inbound_sock = Arc::clone(&socket);
+                        let sessions_ref = Arc::clone(&sessions);
+                        let dest_clone = dest.clone();
+                        let task = tokio::spawn(async move {
+                            run_udp_nat_session(
+                                state,
+                                inbound_sock,
+                                sessions_ref,
+                                client_addr,
+                                raw_client_addr,
+                                g,
+                                dest_clone,
+                                rx,
+                                permit,
+                            )
+                            .await;
+                        });
+                        table.entries.insert(
                             client_addr,
-                            dest_clone,
-                            payload,
-                        )
-                        .await;
-                    });
+                            UdpNatSession {
+                                generation: g,
+                                tx,
+                                task,
+                                last_active: Instant::now(),
+                            },
+                        );
+                        g
+                    };
+                    let _ = generation;
                 }
             }
-        };
-        {
-            let mut table = sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (_, mut entry) in table.entries.drain() {
-                entry.abort_tasks();
-            }
         }
-        res
     }
 }
 
 struct UdpNatSession {
     generation: u64,
-    v4: Option<Arc<UdpSocket>>,
-    v6: Option<Arc<UdpSocket>>,
-    v4_task: Option<tokio::task::JoinHandle<()>>,
-    v6_task: Option<tokio::task::JoinHandle<()>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
     last_active: Instant,
 }
 
-impl UdpNatSession {
-    fn abort_tasks(&mut self) {
-        if let Some(h) = self.v4_task.take() {
-            h.abort();
-        }
-        if let Some(h) = self.v6_task.take() {
-            h.abort();
-        }
-    }
-}
-
 struct UdpNatTable {
+    closed: bool,
     next_gen: u64,
     entries: HashMap<SocketAddr, UdpNatSession>,
+}
+
+struct UdpNatCleanup(Arc<Mutex<UdpNatTable>>);
+
+impl Drop for UdpNatCleanup {
+    fn drop(&mut self) {
+        let mut table = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.closed = true;
+        for (_, session) in table.entries.drain() {
+            session.task.abort();
+        }
+    }
 }
 
 fn reap_idle_sessions(sessions: &Arc<Mutex<UdpNatTable>>, idle_timeout: Duration) {
@@ -394,145 +480,115 @@ fn reap_idle_sessions(sessions: &Arc<Mutex<UdpNatTable>>, idle_timeout: Duration
         .map(|(&addr, _)| addr)
         .collect();
     for addr in expired {
-        if let Some(mut s) = table.entries.remove(&addr) {
-            s.abort_tasks();
+        if let Some(s) = table.entries.remove(&addr) {
+            s.task.abort();
         }
     }
 }
 
-async fn dispatch_udp_packet(
+#[allow(clippy::too_many_arguments)]
+async fn run_udp_nat_session(
     state: Arc<ServerState>,
     inbound_sock: Arc<UdpSocket>,
     sessions: Arc<Mutex<UdpNatTable>>,
-    client_addr: SocketAddr,
+    client_key: SocketAddr,
+    reply_addr: SocketAddr,
+    generation: u64,
     dest: Destination,
-    payload: Vec<u8>,
-) -> Result<()> {
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    create_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let ctx = SessionContext {
-        peer: Some(client_addr),
+        peer: Some(client_key),
         user: None,
     };
     let endpoint = dest.to_endpoint();
-    let addrs = state.dialer.resolve_udp(&ctx, &endpoint).await?;
-    let resolved = *addrs.first().ok_or(Error::NoDestination)?;
-    let is_v6 = resolved.is_ipv6();
-
-    let existing = {
-        let mut table = sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = table.entries.get_mut(&client_addr) {
-            entry.last_active = Instant::now();
-            if is_v6 {
-                entry.v6.clone()
+    let connected_sock = async {
+        let addrs = state.dialer.resolve_udp(&ctx, &endpoint).await.ok()?;
+        for raw_addr in addrs {
+            let target = canonicalize_socket_addr(raw_addr);
+            let bind_addr = if target.is_ipv6() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             } else {
-                entry.v4.clone()
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            if let Ok(sock) = UdpSocket::bind(bind_addr).await {
+                // Connect restricts inbound datagrams strictly to `target` (prevents spoofed replies).
+                if sock.connect(target).await.is_ok() {
+                    return Some(sock);
+                }
             }
-        } else {
-            None
         }
-    };
+        None
+    }
+    .await;
+    drop(create_permit);
 
-    let out_sock = if let Some(sock) = existing {
-        sock
-    } else {
-        let bind_addr = if is_v6 {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        };
-        let new_sock = Arc::new(UdpSocket::bind(bind_addr).await?);
+    if let Some(out_sock) = connected_sock {
+        let mut rbuf = vec![0u8; 65535];
+        let mut last_active = Instant::now();
+        let mut check_interval = tokio::time::interval(
+            state.udp_idle_timeout.min(Duration::from_secs(5)).max(Duration::from_millis(50)),
+        );
+        check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        let mut table = sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !table.entries.contains_key(&client_addr)
-            && table.entries.len() >= state.max_udp_sessions
-        {
-            return Ok(());
-        }
-
-        let generation = if let Some(entry) = table.entries.get(&client_addr) {
-            entry.generation
-        } else {
-            let g = table.next_gen;
-            table.next_gen = table.next_gen.wrapping_add(1).max(1);
-            table.entries.insert(
-                client_addr,
-                UdpNatSession {
-                    generation: g,
-                    v4: None,
-                    v6: None,
-                    v4_task: None,
-                    v6_task: None,
-                    last_active: Instant::now(),
-                },
-            );
-            g
-        };
-
-        let entry = table.entries.get_mut(&client_addr).unwrap();
-        entry.last_active = Instant::now();
-        let slot = if is_v6 { &mut entry.v6 } else { &mut entry.v4 };
-        if let Some(already) = slot {
-            Arc::clone(already)
-        } else {
-            *slot = Some(Arc::clone(&new_sock));
-            let recv_sock = Arc::clone(&new_sock);
-            let inbound_clone = Arc::clone(&inbound_sock);
-            let sessions_clone = Arc::clone(&sessions);
-            let idle_timeout = state.udp_idle_timeout;
-            let handle = tokio::spawn(async move {
-                let mut rbuf = vec![0u8; 65535];
-                loop {
-                    let res = tokio::time::timeout(idle_timeout, recv_sock.recv_from(&mut rbuf)).await;
-                    match res {
-                        Ok(Ok((n, _))) => {
+        loop {
+            tokio::select! {
+                maybe_pkt = rx.recv() => {
+                    let Some(pkt) = maybe_pkt else { break };
+                    last_active = Instant::now();
+                    let _ = out_sock.send(&pkt).await;
+                }
+                recv_res = out_sock.recv(&mut rbuf) => {
+                    match recv_res {
+                        Ok(n) => {
+                            last_active = Instant::now();
                             {
-                                let mut t = sessions_clone
+                                let mut t = sessions
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if let Some(e) = t.entries.get_mut(&client_addr) {
+                                if let Some(e) = t.entries.get_mut(&client_key) {
                                     if e.generation == generation {
-                                        e.last_active = Instant::now();
+                                        e.last_active = last_active;
                                     }
                                 }
                             }
-                            let _ = inbound_clone.send_to(&rbuf[..n], client_addr).await;
+                            let _ = inbound_sock.send_to(&rbuf[..n], reply_addr).await;
                         }
-                        Ok(Err(err)) if is_transient_udp_error(&err) => continue,
-                        _ => break,
+                        Err(err) if is_transient_udp_error(&err) => continue,
+                        Err(_) => break,
                     }
                 }
-                let mut t = sessions_clone
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(e) = t.entries.get_mut(&client_addr) {
-                    if e.generation == generation {
-                        if is_v6 {
-                            e.v6 = None;
-                            e.v6_task = None;
-                        } else {
-                            e.v4 = None;
-                            e.v4_task = None;
-                        }
-                        if e.v4.is_none() && e.v6.is_none() {
-                            t.entries.remove(&client_addr);
-                        }
+                _ = check_interval.tick() => {
+                    if last_active.elapsed() >= state.udp_idle_timeout {
+                        break;
                     }
                 }
-            });
-            if is_v6 {
-                entry.v6_task = Some(handle);
-            } else {
-                entry.v4_task = Some(handle);
             }
-            new_sock
         }
-    };
+    }
 
-    let _ = out_sock.send_to(&payload, resolved).await;
-    Ok(())
+    let mut t = sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if t.entries
+        .get(&client_key)
+        .is_some_and(|e| e.generation == generation)
+    {
+        t.entries.remove(&client_key);
+    }
+}
+
+fn is_valid_host_domain(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
+
+fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 async fn relay_tcp<CR, CW, UR, UW>(
@@ -547,26 +603,14 @@ async fn relay_tcp<CR, CW, UR, UW>(
     UW: AsyncWrite + Unpin,
 {
     let c2u = async {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            let n = client_r.read(&mut buf).await?;
-            if n == 0 {
-                let _ = upstream_w.shutdown().await;
-                return Ok::<(), io::Error>(());
-            }
-            upstream_w.write_all(&buf[..n]).await?;
-        }
+        tokio::io::copy(&mut client_r, &mut upstream_w).await?;
+        let _ = upstream_w.shutdown().await;
+        Ok::<(), io::Error>(())
     };
     let u2c = async {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            let n = upstream_r.read(&mut buf).await?;
-            if n == 0 {
-                let _ = client_w.shutdown().await;
-                return Ok::<(), io::Error>(());
-            }
-            client_w.write_all(&buf[..n]).await?;
-        }
+        tokio::io::copy(&mut upstream_r, &mut client_w).await?;
+        let _ = client_w.shutdown().await;
+        Ok::<(), io::Error>(())
     };
     let _ = tokio::try_join!(c2u, u2c);
 }

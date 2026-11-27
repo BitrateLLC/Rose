@@ -4,6 +4,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
@@ -44,31 +45,38 @@ pub(crate) fn hmac_blake2s(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     for p in parts {
         Update::update(&mut inner, p);
     }
-    let inner_hash: [u8; 32] = inner.finalize().into();
+    let mut inner_hash: [u8; 32] = inner.finalize().into();
 
     let mut outer = Blake2s256::new();
     Update::update(&mut outer, &opad);
     Update::update(&mut outer, &inner_hash);
+    ipad.zeroize();
+    opad.zeroize();
+    inner_hash.zeroize();
     outer.finalize().into()
 }
 
 pub(crate) fn kdf1(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
-    let t0 = hmac_blake2s(key, &[input]);
-    hmac_blake2s(&t0, &[&[0x01]])
+    let mut t0 = hmac_blake2s(key, &[input]);
+    let t1 = hmac_blake2s(&t0, &[&[0x01]]);
+    t0.zeroize();
+    t1
 }
 
 pub(crate) fn kdf2(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let t0 = hmac_blake2s(key, &[input]);
+    let mut t0 = hmac_blake2s(key, &[input]);
     let t1 = hmac_blake2s(&t0, &[&[0x01]]);
     let t2 = hmac_blake2s(&t0, &[&t1, &[0x02]]);
+    t0.zeroize();
     (t1, t2)
 }
 
 pub(crate) fn kdf3(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
-    let t0 = hmac_blake2s(key, &[input]);
+    let mut t0 = hmac_blake2s(key, &[input]);
     let t1 = hmac_blake2s(&t0, &[&[0x01]]);
     let t2 = hmac_blake2s(&t0, &[&t1, &[0x02]]);
     let t3 = hmac_blake2s(&t0, &[&t2, &[0x03]]);
+    t0.zeroize();
     (t1, t2, t3)
 }
 
@@ -115,12 +123,11 @@ pub(crate) fn xaead_encrypt(
 pub(crate) fn x25519_dh(secret: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
     let sk = StaticSecret::from(*secret);
     let pk = PublicKey::from(*peer_public);
-    let shared = sk.diffie_hellman(&pk).to_bytes();
-    // Reject all-zero low-order point result per RFC 7748
-    if shared.iter().all(|&b| b == 0) {
+    let shared = sk.diffie_hellman(&pk);
+    if !shared.was_contributory() {
         return None;
     }
-    Some(shared)
+    Some(shared.to_bytes())
 }
 
 pub(crate) fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
@@ -142,12 +149,5 @@ pub(crate) fn tai64n_now() -> [u8; 12] {
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }

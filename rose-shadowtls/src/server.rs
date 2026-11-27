@@ -1,18 +1,18 @@
-use crate::crypto::{apply_xor_mask, constant_time_eq, v2_record_tag, v3_xor_key, HmacSha1};
+use crate::crypto::{apply_xor_mask, constant_time_eq, v3_xor_key, HmacSha1};
 use crate::protocol::{
-    is_valid_sni_domain, parse_client_hello, parse_server_hello, read_tls_record,
-    verify_v3_client_hello, write_tls_record, CONTENT_TYPE_APPLICATION_DATA,
-    CONTENT_TYPE_HANDSHAKE,
+    finish_handshake_records, is_valid_sni_domain, parse_client_hello, parse_server_hello,
+    read_handshake_records, verify_v3_client_hello, write_tls_record, RecordBuffer, TlsRecord,
+    CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC, CONTENT_TYPE_HANDSHAKE,
 };
 use crate::stream::FrameMode;
 use crate::{Address, Destination, Dialer, Endpoint, Error, Result, SessionContext, ShadowTlsStream};
-use rose_core::{with_optional_timeout, DefaultDialer};
-use std::collections::{HashMap, VecDeque};
+use rose_core::DefaultDialer;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -21,8 +21,8 @@ use tokio::sync::Semaphore;
 mod tests;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const REPLAY_TTL: Duration = Duration::from_secs(120);
-const REPLAY_MAX_ENTRIES: usize = 16384;
+const DEFAULT_FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const REPLAY_MAX_ENTRIES: usize = 65_536;
 
 /// ShadowTLS protocol version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,9 +76,9 @@ impl ShadowTlsUser {
 }
 
 /// Result of [`ShadowTlsServer::accept_stream`].
-pub enum AcceptOutcome {
+pub enum AcceptOutcome<IO = TcpStream> {
     /// Client authenticated as a genuine ShadowTLS session; carry inner protocol over this stream.
-    Authenticated(ShadowTlsStream),
+    Authenticated(ShadowTlsStream<IO>),
     /// Unauthenticated client / probe was transparently relayed to the handshake server until close.
     FallbackHandled,
 }
@@ -94,7 +94,7 @@ pub struct ServerConfig {
     pub users: Vec<ShadowTlsUser>,
     /// Default upstream TLS handshake server (e.g. `www.microsoft.com:443`).
     pub handshake: HandshakeTarget,
-    /// Per-SNI handshake server overrides (v2 & v3).
+    /// Per-SNI handshake server overrides (v2 & v3; matched case-insensitively).
     pub handshake_for_server_name: HashMap<String, HandshakeTarget>,
     /// Require TLS 1.3 handshake in v3 (default: true).
     pub strict_mode: bool,
@@ -104,6 +104,8 @@ pub struct ServerConfig {
     pub dialer: Option<Arc<dyn Dialer>>,
     /// Timeout for TLS handshake completion (default: 15s).
     pub handshake_timeout: Option<Duration>,
+    /// Idle timeout for transparent fallback relay (default: 60s).
+    pub fallback_idle_timeout: Duration,
     /// Optional TCP connect timeout for the default dialer.
     pub connect_timeout: Option<Duration>,
     /// Optional concurrent connection cap.
@@ -123,6 +125,7 @@ impl ServerConfig {
             wildcard_sni: WildcardSni::Off,
             dialer: None,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            fallback_idle_timeout: DEFAULT_FALLBACK_IDLE_TIMEOUT,
             connect_timeout: None,
             max_connections: None,
         }
@@ -139,38 +142,34 @@ impl ServerConfig {
     }
 }
 
+/// Capacity-bounded SessionID replay cache (no short expiry TTL so recorded ClientHellos
+/// cannot be replayed minutes later to trigger v3 XOR probing).
 struct SessionReplayFilter {
-    seen: HashMap<[u8; 32], Instant>,
-    order: VecDeque<([u8; 32], Instant)>,
+    seen: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
 }
 
 impl SessionReplayFilter {
     fn new() -> Self {
         Self {
-            seen: HashMap::new(),
+            seen: HashSet::new(),
             order: VecDeque::new(),
         }
     }
 
-    /// Returns `true` if `sid` is fresh and records it; `false` if replayed.
     fn check_and_insert(&mut self, sid: [u8; 32]) -> bool {
-        let now = Instant::now();
-        while let Some(&(old_sid, ts)) = self.order.front() {
-            if now.saturating_duration_since(ts) >= REPLAY_TTL || self.seen.len() >= REPLAY_MAX_ENTRIES
-            {
-                self.order.pop_front();
-                if self.seen.get(&old_sid) == Some(&ts) {
-                    self.seen.remove(&old_sid);
-                }
+        if self.seen.contains(&sid) {
+            return false;
+        }
+        while self.seen.len() >= REPLAY_MAX_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
             } else {
                 break;
             }
         }
-        if self.seen.contains_key(&sid) {
-            return false;
-        }
-        self.seen.insert(sid, now);
-        self.order.push_back((sid, now));
+        self.seen.insert(sid);
+        self.order.push_back(sid);
         true
     }
 }
@@ -186,6 +185,7 @@ struct ServerState {
     wildcard_sni: WildcardSni,
     dialer: Arc<dyn Dialer>,
     handshake_timeout: Option<Duration>,
+    fallback_idle_timeout: Duration,
     limiter: Option<Arc<Semaphore>>,
     replay: Mutex<SessionReplayFilter>,
 }
@@ -203,13 +203,17 @@ impl ShadowTlsServer {
                 "handshake target port must be non-zero".into(),
             ));
         }
-        for (sni, target) in &config.handshake_for_server_name {
-            if sni.is_empty() || target.destination.port == 0 {
+        let mut sni_map = HashMap::with_capacity(config.handshake_for_server_name.len());
+        for (sni, target) in config.handshake_for_server_name {
+            let lower = sni.trim().to_ascii_lowercase();
+            if lower.is_empty() || target.destination.port == 0 {
                 return Err(Error::InvalidConfig(
                     "invalid handshake_for_server_name entry".into(),
                 ));
             }
+            sni_map.insert(lower, target);
         }
+
         let v2_password = match config.version {
             ShadowTlsVersion::V1 => None,
             ShadowTlsVersion::V2 => {
@@ -256,11 +260,12 @@ impl ShadowTlsServer {
                 v2_password,
                 v3_users,
                 handshake: config.handshake,
-                handshake_for_server_name: config.handshake_for_server_name,
+                handshake_for_server_name: sni_map,
                 strict_mode: config.strict_mode,
                 wildcard_sni: config.wildcard_sni,
                 dialer,
                 handshake_timeout: config.handshake_timeout,
+                fallback_idle_timeout: config.fallback_idle_timeout.max(Duration::from_secs(1)),
                 limiter,
                 replay: Mutex::new(SessionReplayFilter::new()),
             }),
@@ -299,18 +304,21 @@ impl ShadowTlsServer {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let server = self.clone();
             let target = detour.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok(AcceptOutcome::Authenticated(mut stls)) = server.accept_connection(stream).await
+                if let Ok(AcceptOutcome::Authenticated(mut stls)) =
+                    server.accept_connection(stream).await
                 {
                     let ctx = SessionContext {
                         peer: stls.peer_addr(),
                         user: stls.user().map(ToOwned::to_owned),
                     };
                     let endpoint = target.to_endpoint();
-                    if let Ok(mut upstream) = server.state.dialer.connect_tcp(&ctx, &endpoint).await {
+                    if let Ok(mut upstream) = server.state.dialer.connect_tcp(&ctx, &endpoint).await
+                    {
                         let _ = tokio::io::copy_bidirectional(&mut stls, &mut upstream).await;
                     }
                 }
@@ -319,7 +327,8 @@ impl ShadowTlsServer {
     }
 
     /// Performs the ShadowTLS handshake on an accepted [`TcpStream`].
-    pub async fn accept_connection(&self, client: TcpStream) -> Result<AcceptOutcome> {
+    pub async fn accept_connection(&self, client: TcpStream) -> Result<AcceptOutcome<TcpStream>> {
+        let _ = client.set_nodelay(true);
         let peer = client.peer_addr().ok();
         self.accept_stream(client, peer).await
     }
@@ -329,30 +338,76 @@ impl ShadowTlsServer {
         &self,
         mut client: IO,
         peer: Option<SocketAddr>,
-    ) -> Result<AcceptOutcome>
+    ) -> Result<AcceptOutcome<IO>>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin,
     {
-        // Step 1: Read initial ClientHello record
-        let first_rec = with_optional_timeout(self.state.handshake_timeout, async {
-            read_tls_record(&mut client).await
-        })
-        .await?;
+        let mut client_rb = RecordBuffer::new();
+        // Single unified handshake deadline shared across all phases of accept_stream
+        // (ClientHello read, wildcard DNS, upstream connect, prefix forward, and TLS handshake).
+        let deadline = self.state.handshake_timeout.map(|d| Instant::now() + d);
 
-        let parsed_ch = if first_rec.content_type == CONTENT_TYPE_HANDSHAKE {
-            parse_client_hello(&first_rec.payload)
+        // Step 1: Read initial ClientHello (handling fragmented post-quantum ClientHellos AND non-TLS probes!)
+        let ch_attempt = with_deadline(deadline, async {
+            read_handshake_records(&mut client, &mut client_rb).await
+        })
+        .await;
+
+        let (ch_records, ch_assembled) = match ch_attempt {
+            Ok(pair) => pair,
+            Err(Error::InvalidTlsRecord(_)) => {
+                // Non-TLS probe bytes: transparently forward verbatim to default handshake server
+                // rather than abruptly closing (prevents active probing fingerprint!).
+                let raw_prefix = client_rb.take_remaining();
+                let hs_endpoint = self.state.handshake.destination.to_endpoint();
+                let ctx = SessionContext { peer, user: None };
+                if let Ok(mut hs_conn) = with_deadline(deadline, async {
+                    self.state
+                        .dialer
+                        .connect_tcp(&ctx, &hs_endpoint)
+                        .await
+                        .map_err(Error::from)
+                })
+                .await
+                {
+                    if with_deadline(deadline, async {
+                        hs_conn.write_all(&raw_prefix).await.map_err(Error::from)
+                    })
+                    .await
+                    .is_ok()
+                    {
+                        relay_fallback(
+                            &mut client,
+                            &mut hs_conn,
+                            &[],
+                            &[],
+                            self.state.fallback_idle_timeout,
+                        )
+                        .await;
+                    }
+                }
+                return Ok(AcceptOutcome::FallbackHandled);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let parsed_ch = if ch_records
+            .first()
+            .is_some_and(|r| r.content_type == CONTENT_TYPE_HANDSHAKE)
+        {
+            parse_client_hello(&ch_assembled)
         } else {
             None
         };
         let sni = parsed_ch.as_ref().and_then(|c| c.server_name.clone());
 
-        // Step 2: For v3, authenticate ClientHello SessionID before choosing handshake target
+        // Step 2: For v3, authenticate ClientHello SessionID BEFORE choosing handshake target
         let v3_matched = if self.state.version == ShadowTlsVersion::V3 {
             let mut matched: Option<ShadowTlsUser> = None;
             if let Some(ch) = &parsed_ch {
                 if let (Some(sid), Some(sid_off)) = (ch.session_id, ch.session_id_offset) {
                     for u in &self.state.v3_users {
-                        if verify_v3_client_hello(&first_rec.payload, sid_off, u.password.as_bytes()) {
+                        if verify_v3_client_hello(&ch_assembled, sid_off, u.password.as_bytes()) {
                             let fresh = self
                                 .state
                                 .replay
@@ -372,15 +427,37 @@ impl ShadowTlsServer {
             None
         };
 
-        // Determine handshake server destination
+        // WildcardSni::Authed is ONLY authorized when client has ALREADY proven identity (v3 only; NOT v2!).
         let authed_for_sni = match self.state.version {
             ShadowTlsVersion::V3 => v3_matched.is_some(),
-            ShadowTlsVersion::V1 | ShadowTlsVersion::V2 => true,
+            ShadowTlsVersion::V1 | ShadowTlsVersion::V2 => false,
         };
-        let hs_dest = self.select_handshake_target(sni.as_deref(), authed_for_sni);
-        let hs_endpoint = hs_dest.to_endpoint();
+        let (hs_dest, is_wildcard) = self.select_handshake_target(sni.as_deref(), authed_for_sni);
         let ctx = SessionContext { peer, user: None };
-        let mut hs_conn = with_optional_timeout(self.state.handshake_timeout, async {
+        let hs_endpoint = if is_wildcard {
+            // Defense-in-depth SSRF check: resolve wildcard SNI first and reject private/loopback/
+            // link-local/metadata IPs (e.g., 127.0.0.1.nip.io, 169.254.169.254.nip.io), dialing the
+            // validated public IP directly to prevent DNS rebinding.
+            let candidate = hs_dest.to_endpoint();
+            let resolved = with_deadline(deadline, async {
+                self.state
+                    .dialer
+                    .resolve_udp(&ctx, &candidate)
+                    .await
+                    .map_err(Error::from)
+            })
+            .await;
+            match resolved
+                .ok()
+                .and_then(|addrs| addrs.into_iter().find(|a| !is_forbidden_wildcard_ip(a.ip())))
+            {
+                Some(public_addr) => Endpoint::new(public_addr.ip().to_string(), public_addr.port()),
+                None => self.state.handshake.destination.to_endpoint(),
+            }
+        } else {
+            hs_dest.to_endpoint()
+        };
+        let mut hs_conn = with_deadline(deadline, async {
             self.state
                 .dialer
                 .connect_tcp(&ctx, &hs_endpoint)
@@ -388,186 +465,348 @@ impl ShadowTlsServer {
                 .map_err(Error::from)
         })
         .await?;
+        let _ = hs_conn.set_nodelay(true);
 
-        // Forward initial ClientHello verbatim to the real handshake server
-        write_tls_record(&mut hs_conn, &first_rec).await?;
+        // Forward initial ClientHello record(s) verbatim to the real handshake server (with shared deadline)
+        with_deadline(deadline, async {
+            for rec in &ch_records {
+                write_tls_record(&mut hs_conn, rec).await?;
+            }
+            Ok::<(), Error>(())
+        })
+        .await?;
 
         // If v3 and ClientHello did NOT authenticate -> pure transparent fallback relay
         if self.state.version == ShadowTlsVersion::V3 && v3_matched.is_none() {
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut hs_conn).await;
+            let rem = client_rb.take_remaining();
+            relay_fallback(
+                &mut client,
+                &mut hs_conn,
+                &rem,
+                &[],
+                self.state.fallback_idle_timeout,
+            )
+            .await;
             return Ok(AcceptOutcome::FallbackHandled);
         }
 
         match self.state.version {
             ShadowTlsVersion::V1 => {
-                self.handshake_v1(client, hs_conn, peer, sni).await
+                self.handshake_v1(client, client_rb, hs_conn, peer, sni, deadline)
+                    .await
             }
             ShadowTlsVersion::V2 => {
                 let password = self.state.v2_password.clone().unwrap_or_default();
-                self.handshake_v2(client, hs_conn, peer, sni, password).await
+                self.handshake_v2(client, client_rb, hs_conn, peer, sni, password, deadline)
+                    .await
             }
             ShadowTlsVersion::V3 => {
                 let user = v3_matched.unwrap();
-                self.handshake_v3(client, hs_conn, peer, sni, user).await
+                self.handshake_v3(client, client_rb, hs_conn, peer, sni, user, deadline)
+                    .await
             }
         }
     }
 
-    fn select_handshake_target(&self, sni: Option<&str>, authed: bool) -> Destination {
+    fn select_handshake_target(&self, sni: Option<&str>, authed: bool) -> (Destination, bool) {
         if self.state.version != ShadowTlsVersion::V1 {
             if let Some(name) = sni {
-                if let Some(target) = self.state.handshake_for_server_name.get(name) {
-                    return target.destination.clone();
+                let lower = name.to_ascii_lowercase();
+                if let Some(target) = self.state.handshake_for_server_name.get(&lower) {
+                    return (target.destination.clone(), false);
                 }
                 let use_wildcard = match self.state.wildcard_sni {
                     WildcardSni::Off => false,
                     WildcardSni::Authed => authed,
                     WildcardSni::All => true,
                 };
-                if use_wildcard && is_valid_sni_domain(name) {
-                    return Destination::new(
-                        Address::Domain(name.to_string()),
-                        self.state.handshake.destination.port,
+                if use_wildcard && is_valid_sni_domain(&lower) {
+                    return (
+                        Destination::new(
+                            Address::Domain(lower),
+                            self.state.handshake.destination.port,
+                        ),
+                        true,
                     );
                 }
             }
         }
-        self.state.handshake.destination.clone()
+        (self.state.handshake.destination.clone(), false)
     }
 
+    /// ShadowTLS v1 (TLS 1.2): relays handshake records with cancel-safe `RecordBuffer`
+    /// until BOTH client and server have exchanged `ChangeCipherSpec` + encrypted `Finished`,
+    /// then switches immediately to raw plaintext TCP passthrough (`FrameMode::V1Raw`).
     async fn handshake_v1<IO>(
         &self,
         mut client: IO,
+        mut client_rb: RecordBuffer,
         mut hs_conn: TcpStream,
         peer: Option<SocketAddr>,
         sni: Option<String>,
-    ) -> Result<AcceptOutcome>
+        deadline: Option<Instant>,
+    ) -> Result<AcceptOutcome<IO>>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin,
     {
-        let mut hs_done_from_server = false;
-        let result = with_optional_timeout(self.state.handshake_timeout, async {
-            loop {
+        let mut server_rb = RecordBuffer::new();
+        let mut client_ccs = false;
+        let mut client_finished = false;
+        let mut server_ccs = false;
+        let mut server_finished = false;
+
+        with_deadline(deadline, async {
+            while !(client_finished && server_finished) {
                 tokio::select! {
-                    c_rec = read_tls_record(&mut client) => {
+                    c_rec = client_rb.read_record(&mut client), if !client_finished => {
                         let rec = c_rec?;
-                        if rec.content_type == CONTENT_TYPE_APPLICATION_DATA && hs_done_from_server {
-                            return Ok::<Vec<u8>, Error>(rec.payload);
+                        if rec.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                            client_ccs = true;
+                        } else if client_ccs && rec.content_type == CONTENT_TYPE_HANDSHAKE {
+                            client_finished = true;
                         }
                         write_tls_record(&mut hs_conn, &rec).await?;
                     }
-                    s_rec = read_tls_record(&mut hs_conn) => {
+                    s_rec = server_rb.read_record(&mut hs_conn), if !server_finished => {
                         let rec = s_rec?;
-                        if rec.content_type == CONTENT_TYPE_APPLICATION_DATA || rec.content_type == CONTENT_TYPE_HANDSHAKE {
-                            hs_done_from_server = true;
+                        if rec.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                            server_ccs = true;
+                        } else if server_ccs && rec.content_type == CONTENT_TYPE_HANDSHAKE {
+                            server_finished = true;
                         }
                         write_tls_record(&mut client, &rec).await?;
                     }
                 }
             }
+            Ok::<(), Error>(())
         })
         .await?;
 
         drop(hs_conn);
+        let leftover = client_rb.take_remaining();
         Ok(AcceptOutcome::Authenticated(ShadowTlsStream::new(
             client,
             FrameMode::V1Raw,
-            result,
+            Vec::new(),
+            leftover,
             peer,
             None,
             sni,
         )))
     }
 
+    /// ShadowTLS v2 (`ihciah/shadow-tls` / `sing-shadowtls`):
+    /// - Feeds EVERY raw wire byte sent by `hs_conn` into `server_hmac = HmacSha1::new(password)`.
+    /// - On each client `ApplicationData` record, checks if `payload[..8] == server_hmac.digest8()`.
+    /// - If it does NOT match (e.g. TLS 1.3 Finished or unauthenticated probe), forwards verbatim
+    ///   to `hs_conn` and keeps relaying transparently (never prematurely kicks TLS 1.3 clients!).
+    /// - Once it matches, switches to pure TLS ApplicationData framing (`FrameMode::V2PlainAppData`)
+    ///   with NO per-frame HMAC on subsequent records.
+    #[allow(clippy::too_many_arguments)]
     async fn handshake_v2<IO>(
         &self,
         mut client: IO,
+        mut client_rb: RecordBuffer,
         mut hs_conn: TcpStream,
         peer: Option<SocketAddr>,
         sni: Option<String>,
         password: Vec<u8>,
-    ) -> Result<AcceptOutcome>
+        deadline: Option<Instant>,
+    ) -> Result<AcceptOutcome<IO>>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin,
     {
-        let auth_result = with_optional_timeout(self.state.handshake_timeout, async {
+        let mut server_rb = RecordBuffer::new();
+        let mut server_hmac = HmacSha1::new(&password);
+        let mut server_sent_any = false;
+
+        let authed_initial = with_deadline(deadline, async {
             loop {
                 tokio::select! {
-                    c_rec = read_tls_record(&mut client) => {
-                        let rec = c_rec?;
-                        if rec.content_type == CONTENT_TYPE_APPLICATION_DATA {
-                            if rec.payload.len() >= 8 {
-                                let expected = v2_record_tag(&password, &rec.payload[8..]);
-                                if constant_time_eq(&expected, &rec.payload[..8]) {
-                                    return Ok::<Option<Vec<u8>>, Error>(Some(rec.payload[8..].to_vec()));
-                                }
+                    c_rec = client_rb.read_record(&mut client) => {
+                        let rec = match c_rec {
+                            Ok(r) => r,
+                            Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                return Ok::<Option<Vec<u8>>, Error>(None);
                             }
-                            // Unauthenticated ApplicationData -> forward and switch to fallback relay
-                            write_tls_record(&mut hs_conn, &rec).await?;
-                            return Ok(None);
+                            Err(e) => return Err(e),
+                        };
+                        if server_sent_any
+                            && rec.content_type == CONTENT_TYPE_APPLICATION_DATA
+                            && rec.payload.len() >= 8
+                        {
+                            let expected = server_hmac.digest8();
+                            if constant_time_eq(&expected, &rec.payload[..8]) {
+                                return Ok(Some(rec.payload[8..].to_vec()));
+                            }
                         }
+                        // Either TLS 1.3 Finished or unauthenticated probe traffic -> forward verbatim
                         write_tls_record(&mut hs_conn, &rec).await?;
                     }
-                    s_rec = read_tls_record(&mut hs_conn) => {
-                        let rec = s_rec?;
-                        write_tls_record(&mut client, &rec).await?;
+                    s_rec = server_rb.read_record(&mut hs_conn) => {
+                        let rec = match s_rec {
+                            Ok(r) => r,
+                            Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                return Ok(None);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let encoded = rec.encode();
+                        server_hmac.update(&encoded);
+                        server_sent_any = true;
+                        client.write_all(&encoded).await?;
+                        client.flush().await?;
                     }
                 }
             }
         })
-        .await?;
+        .await;
 
-        match auth_result {
-            Some(initial_data) => {
+        match authed_initial {
+            Ok(Some(initial_data)) => {
                 drop(hs_conn);
+                let leftover = client_rb.take_remaining();
                 Ok(AcceptOutcome::Authenticated(ShadowTlsStream::new(
                     client,
-                    FrameMode::V2 { password },
+                    FrameMode::V2PlainAppData,
                     initial_data,
+                    leftover,
                     peer,
                     None,
                     sni,
                 )))
             }
-            None => {
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut hs_conn).await;
+            Ok(None) => Ok(AcceptOutcome::FallbackHandled),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                // Handshake auth window elapsed without authenticating -> continue transparent fallback
+                let c_rem = client_rb.take_remaining();
+                let s_rem = server_rb.take_remaining();
+                relay_fallback(
+                    &mut client,
+                    &mut hs_conn,
+                    &c_rem,
+                    &s_rem,
+                    self.state.fallback_idle_timeout,
+                )
+                .await;
                 Ok(AcceptOutcome::FallbackHandled)
             }
+            Err(e) => Err(e),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handshake_v3<IO>(
         &self,
         mut client: IO,
+        mut client_rb: RecordBuffer,
         mut hs_conn: TcpStream,
         peer: Option<SocketAddr>,
         sni: Option<String>,
         user: ShadowTlsUser,
-    ) -> Result<AcceptOutcome>
+        deadline: Option<Instant>,
+    ) -> Result<AcceptOutcome<IO>>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin,
     {
         let pwd = user.password.as_bytes();
         let strict_mode = self.state.strict_mode;
+        let mut server_rb = RecordBuffer::new();
 
         let (hmac_c, hmac_s, initial_data) =
-            with_optional_timeout(self.state.handshake_timeout, async {
-                // Read ServerHello from handshake server first
-                let sh_rec = read_tls_record(&mut hs_conn).await?;
-                if sh_rec.content_type != CONTENT_TYPE_HANDSHAKE {
-                    return Err(Error::InvalidTlsRecord(
-                        "expected ServerHello handshake record".into(),
-                    ));
-                }
-                let parsed_sh = parse_server_hello(&sh_rec.payload).ok_or_else(|| {
-                    Error::InvalidTlsRecord("malformed ServerHello from handshake server".into())
-                })?;
+            with_deadline(deadline, async {
+                // Read ServerHello (handling fragmented ServerHello, TLS 1.3 middlebox CCS 0x14,
+                // AND at most one HelloRetryRequest with possibly fragmented retried ClientHello!)
+                let mut seen_hrr = false;
+                let mut server_ccs_count = 0usize;
+                let parsed_sh = loop {
+                    let first = server_rb.read_record(&mut hs_conn).await?;
+                    if first.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                        server_ccs_count += 1;
+                        if server_ccs_count > 4 {
+                            return Err(Error::InvalidTlsRecord(
+                                "too many ChangeCipherSpec records from handshake server".into(),
+                            ));
+                        }
+                        write_tls_record(&mut client, &first).await?;
+                        continue;
+                    }
+                    if first.content_type != CONTENT_TYPE_HANDSHAKE {
+                        return Err(Error::InvalidTlsRecord(
+                            "expected ServerHello handshake record".into(),
+                        ));
+                    }
+                    let (sh_records, sh_assembled) =
+                        finish_handshake_records(&mut hs_conn, &mut server_rb, first).await?;
+                    let parsed = parse_server_hello(&sh_assembled).ok_or_else(|| {
+                        Error::InvalidTlsRecord(
+                            "malformed ServerHello from handshake server".into(),
+                        )
+                    })?;
+                    for rec in &sh_records {
+                        write_tls_record(&mut client, rec).await?;
+                    }
+                    if !parsed.is_hello_retry_request {
+                        break parsed;
+                    }
+                    if seen_hrr {
+                        return Err(Error::InvalidTlsRecord(
+                            "duplicate HelloRetryRequest from handshake server".into(),
+                        ));
+                    }
+                    seen_hrr = true;
+                    // Relay optional server/client middlebox CCS (0x14) concurrently while awaiting
+                    // the client's complete (possibly fragmented) retried ClientHello.
+                    let mut client_ccs_count = 0usize;
+                    loop {
+                        tokio::select! {
+                            s_rec = server_rb.read_record(&mut hs_conn) => {
+                                let rec = s_rec?;
+                                if rec.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                                    server_ccs_count += 1;
+                                    if server_ccs_count > 4 {
+                                        return Err(Error::InvalidTlsRecord(
+                                            "too many ChangeCipherSpec records from handshake server".into(),
+                                        ));
+                                    }
+                                    write_tls_record(&mut client, &rec).await?;
+                                } else {
+                                    return Err(Error::InvalidTlsRecord(
+                                        "unexpected record from handshake server after HelloRetryRequest".into(),
+                                    ));
+                                }
+                            }
+                            c_rec = client_rb.read_record(&mut client) => {
+                                let c_first = c_rec?;
+                                if c_first.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                                    client_ccs_count += 1;
+                                    if client_ccs_count > 4 {
+                                        return Err(Error::InvalidTlsRecord(
+                                            "too many client ChangeCipherSpec records".into(),
+                                        ));
+                                    }
+                                    write_tls_record(&mut hs_conn, &c_first).await?;
+                                    continue;
+                                }
+                                if c_first.content_type != CONTENT_TYPE_HANDSHAKE {
+                                    return Err(Error::InvalidTlsRecord(
+                                        "expected retried ClientHello after HelloRetryRequest".into(),
+                                    ));
+                                }
+                                let (retry_records, _) =
+                                    finish_handshake_records(&mut client, &mut client_rb, c_first).await?;
+                                for rec in &retry_records {
+                                    write_tls_record(&mut hs_conn, rec).await?;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                };
+
                 if strict_mode && !parsed_sh.is_tls13 {
                     return Err(Error::StrictModeViolation);
                 }
-
-                // Forward ServerHello verbatim to client
-                write_tls_record(&mut client, &sh_rec).await?;
 
                 let xor_key = v3_xor_key(pwd, &parsed_sh.server_random);
                 let mut hmac_sr = HmacSha1::new(pwd);
@@ -581,10 +820,10 @@ impl ShadowTlsServer {
                 hmac_s.update(&parsed_sh.server_random);
                 hmac_s.update(b"S");
 
-                // Relay remaining TLS 1.3 handshake records until client sends an `hmac_c`-authenticated ApplicationData frame
+                // Relay remaining TLS 1.3 handshake records using cancel-safe RecordBuffer
                 loop {
                     tokio::select! {
-                        c_rec = read_tls_record(&mut client) => {
+                        c_rec = client_rb.read_record(&mut client) => {
                             let rec = c_rec?;
                             if rec.content_type == CONTENT_TYPE_APPLICATION_DATA && rec.payload.len() >= 4 {
                                 let tag = [rec.payload[0], rec.payload[1], rec.payload[2], rec.payload[3]];
@@ -598,19 +837,29 @@ impl ShadowTlsServer {
                             }
                             write_tls_record(&mut hs_conn, &rec).await?;
                         }
-                        s_rec = read_tls_record(&mut hs_conn) => {
-                            let mut rec = s_rec?;
+                        s_rec = server_rb.read_record(&mut hs_conn) => {
+                            let rec = s_rec?;
                             if rec.content_type == CONTENT_TYPE_APPLICATION_DATA {
-                                // ShadowTLS v3 modifies handshake server's ApplicationData records:
-                                // XOR payload with SHA256(password || server_random) and prepend 4-byte hmac_sr tag.
-                                apply_xor_mask(&mut rec.payload, &xor_key);
-                                let tag = hmac_sr.sign_v3_frame(&rec.payload);
-                                let mut wrapped = Vec::with_capacity(4 + rec.payload.len());
+                                // Keep every TLS 1.3 encrypted handshake record intact (never split AEAD
+                                // ciphertext across records!). rec.payload.len() <= 16640, so +4 <= 16644 <= u16::MAX.
+                                let mut masked = rec.payload;
+                                apply_xor_mask(&mut masked, &xor_key);
+                                let tag = hmac_sr.sign_v3_frame(&masked);
+                                let mut wrapped = Vec::with_capacity(4 + masked.len());
                                 wrapped.extend_from_slice(&tag);
-                                wrapped.extend_from_slice(&rec.payload);
-                                rec.payload = wrapped;
+                                wrapped.extend_from_slice(&masked);
+                                write_tls_record(
+                                    &mut client,
+                                    &TlsRecord {
+                                        content_type: CONTENT_TYPE_APPLICATION_DATA,
+                                        version: rec.version,
+                                        payload: wrapped,
+                                    },
+                                )
+                                .await?;
+                            } else {
+                                write_tls_record(&mut client, &rec).await?;
                             }
-                            write_tls_record(&mut client, &rec).await?;
                         }
                     }
                 }
@@ -618,13 +867,130 @@ impl ShadowTlsServer {
             .await?;
 
         drop(hs_conn);
+        let leftover = client_rb.take_remaining();
         Ok(AcceptOutcome::Authenticated(ShadowTlsStream::new(
             client,
             FrameMode::V3 { hmac_c, hmac_s },
             initial_data,
+            leftover,
             peer,
             Some(user.name),
             sni,
         )))
+    }
+}
+
+async fn with_deadline<T, F>(deadline: Option<Instant>, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let Some(dl) = deadline else {
+        return fut.await;
+    };
+    let rem = dl.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(Error::Io(io::Error::from(io::ErrorKind::TimedOut)));
+    }
+    match tokio::time::timeout(rem, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(Error::Io(io::Error::from(io::ErrorKind::TimedOut))),
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || oct[0] == 0
+        || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        || oct[0] >= 240
+}
+
+fn is_forbidden_wildcard_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 == 0x2001 && v6.segments()[1] == 0x0db8)
+        }
+    }
+}
+
+async fn relay_fallback<IO>(
+    client: &mut IO,
+    hs_conn: &mut TcpStream,
+    client_prefix: &[u8],
+    server_prefix: &[u8],
+    idle_timeout: Duration,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    if !client_prefix.is_empty()
+        && !matches!(
+            tokio::time::timeout(idle_timeout, hs_conn.write_all(client_prefix)).await,
+            Ok(Ok(()))
+        )
+    {
+        return;
+    }
+    if !server_prefix.is_empty()
+        && !matches!(
+            tokio::time::timeout(idle_timeout, client.write_all(server_prefix)).await,
+            Ok(Ok(()))
+        )
+    {
+        return;
+    }
+    let mut cbuf = [0u8; 8192];
+    let mut sbuf = [0u8; 8192];
+    let mut client_eof = false;
+    let mut server_eof = false;
+
+    while !(client_eof && server_eof) {
+        let step = tokio::time::timeout(idle_timeout, async {
+            tokio::select! {
+                cr = client.read(&mut cbuf), if !client_eof => {
+                    match cr {
+                        Ok(0) => {
+                            client_eof = true;
+                            let _ = hs_conn.shutdown().await;
+                            true
+                        }
+                        Err(_) => false,
+                        Ok(n) => hs_conn.write_all(&cbuf[..n]).await.is_ok(),
+                    }
+                }
+                sr = hs_conn.read(&mut sbuf), if !server_eof => {
+                    match sr {
+                        Ok(0) => {
+                            server_eof = true;
+                            let _ = client.shutdown().await;
+                            true
+                        }
+                        Err(_) => false,
+                        Ok(n) => client.write_all(&sbuf[..n]).await.is_ok(),
+                    }
+                }
+            }
+        })
+        .await;
+        if !matches!(step, Ok(true)) {
+            break;
+        }
     }
 }

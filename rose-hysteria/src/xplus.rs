@@ -134,7 +134,6 @@ fn is_transient_udp_recv_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::Interrupted
-            | io::ErrorKind::WouldBlock
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
     ) || matches!(err.raw_os_error(), Some(10040 | 10052 | 10054))
@@ -170,6 +169,9 @@ impl AsyncUdpSocket for XPlusUdpSocket {
             let mut rb = ReadBuf::new(&mut scratch[..needed]);
             match self.socket.poll_recv_from(cx, &mut rb) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(err)) if is_transient_udp_recv_error(&err) => continue,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok(addr)) => {

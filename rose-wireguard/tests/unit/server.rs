@@ -108,3 +108,17 @@ async fn wireguard_noise_ikpsk2_handshake_transport_and_anti_replay() {
 
     srv_task.abort();
 }
+
+#[test]
+fn replay_window_prevents_wraparound_replay_at_2049() {
+    let mut win = ReplayWindow::new();
+    assert!(win.check(2));
+    assert!(win.mark(2));
+    assert!(win.check(2049));
+    assert!(win.mark(2049));
+    // RFC 6479 regression: counter 2 is within window (2049 - 2 = 2047 < 2048) and MUST remain rejected!
+    assert!(!win.check(2));
+    assert!(!win.mark(2));
+    // Counter 1 is outside 2048-bit window (2049 - 1 = 2048 >= 2048) and MUST be rejected.
+    assert!(!win.check(1));
+}

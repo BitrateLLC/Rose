@@ -2,22 +2,23 @@ use crate::stream::ChannelBody;
 use crate::{Endpoint, Error, H2Stream, Result};
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, HOST};
-use http::{Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto;
-#[cfg(feature = "tls")]
 use rose_core::with_optional_timeout;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -26,8 +27,16 @@ use tokio::sync::Semaphore;
 mod tests;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const FORBIDDEN_H2_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+];
 
-/// Configuration for [`H2TransportServer`].
+/// Configuration for [`H2TransportServer`] (HTTP/2 `h2` & `h2c` transport).
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: Endpoint,
@@ -35,7 +44,7 @@ pub struct ServerConfig {
     pub path: String,
     /// Allowed Host / `:authority` values (empty allows any host).
     pub hosts: Vec<String>,
-    /// Required HTTP method (e.g. `Some("PUT")`, `None` allows any method).
+    /// Required HTTP method (e.g. `Some("PUT")`, `None` allows any non-HEAD method).
     pub method: Option<String>,
     /// Extra response headers sent on accepted streams.
     pub headers: Vec<(String, String)>,
@@ -90,8 +99,9 @@ struct ServerState {
     listen: Endpoint,
     path: String,
     hosts: Vec<String>,
-    method: Option<String>,
+    method: Option<Method>,
     headers: Vec<(HeaderName, HeaderValue)>,
+    has_custom_cache_control: bool,
     #[cfg(feature = "tls")]
     tls: Option<rose_core::TlsConfig>,
     #[cfg(feature = "tls")]
@@ -100,7 +110,7 @@ struct ServerState {
     limiter: Option<Arc<Semaphore>>,
 }
 
-/// Pure-Rust V2Ray HTTP/2 (`h2` / `h2c`) and HTTP streaming transport server.
+/// Pure-Rust V2Ray HTTP/2 (`h2` / `h2c`) streaming transport server.
 #[derive(Clone)]
 pub struct H2TransportServer {
     state: Arc<ServerState>,
@@ -139,10 +149,33 @@ impl H2TransportServer {
             hosts.push(norm);
         }
 
+        let method = match config.method {
+            Some(m) => {
+                let parsed = Method::from_bytes(m.trim().as_bytes())
+                    .map_err(|_| Error::InvalidConfig(format!("invalid HTTP method: {m}")))?;
+                if parsed == Method::HEAD {
+                    return Err(Error::InvalidConfig(
+                        "HEAD cannot be used for bidirectional H2 streams".into(),
+                    ));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let mut headers = Vec::with_capacity(config.headers.len());
+        let mut has_custom_cache_control = false;
         for (k, v) in &config.headers {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| Error::InvalidConfig(format!("invalid header name: {k}")))?;
+            if FORBIDDEN_H2_HEADERS.contains(&name.as_str()) {
+                return Err(Error::InvalidConfig(format!(
+                    "RFC 9113 forbidden HTTP/2 response header: {k}"
+                )));
+            }
+            if name == CACHE_CONTROL {
+                has_custom_cache_control = true;
+            }
             let val = HeaderValue::from_str(v)
                 .map_err(|_| Error::InvalidConfig(format!("invalid header value for {k}")))?;
             headers.push((name, val));
@@ -151,9 +184,16 @@ impl H2TransportServer {
         #[cfg(feature = "tls")]
         let tls = config.tls.map(|mut t| {
             if t.alpn.is_empty() {
-                t.alpn = vec!["h2".into(), "http/1.1".into()];
+                t.alpn = vec!["h2".into()];
             }
             t
+        });
+        #[cfg(feature = "tls")]
+        let reality = config.reality.map(|mut r| {
+            if r.alpn.is_empty() {
+                r.alpn = vec!["h2".into()];
+            }
+            r
         });
 
         let limiter = config
@@ -165,12 +205,13 @@ impl H2TransportServer {
                 listen: config.listen,
                 path,
                 hosts,
-                method: config.method,
+                method,
                 headers,
+                has_custom_cache_control,
                 #[cfg(feature = "tls")]
                 tls,
                 #[cfg(feature = "tls")]
-                reality: config.reality,
+                reality,
                 handshake_timeout: config.handshake_timeout,
                 limiter,
             }),
@@ -211,6 +252,7 @@ impl H2TransportServer {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let server = self.clone();
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
@@ -225,6 +267,7 @@ impl H2TransportServer {
         F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let _ = client.set_nodelay(true);
         let peer = client.peer_addr().ok();
         #[cfg(feature = "tls")]
         if let Some(reality_cfg) = &self.state.reality {
@@ -256,7 +299,7 @@ impl H2TransportServer {
 
     pub async fn serve_io<IO, F, Fut>(
         &self,
-        io: IO,
+        mut io: IO,
         peer: Option<SocketAddr>,
         handler: Arc<F>,
     ) -> Result<()>
@@ -265,6 +308,22 @@ impl H2TransportServer {
         F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        // Pre-read the 24-byte HTTP/2 client connection preface under handshake_timeout
+        // to block Slowloris stalls on both plain h2c and TLS/REALITY h2.
+        let mut preface = [0u8; 24];
+        with_optional_timeout(self.state.handshake_timeout, async {
+            io.read_exact(&mut preface).await.map_err(Error::from)
+        })
+        .await?;
+        if &preface != H2_PREFACE {
+            return Err(Error::Http("invalid HTTP/2 connection preface".into()));
+        }
+        let prefixed = PrefixedIo {
+            prefix: preface,
+            pos: 0,
+            inner: io,
+        };
+
         let state = Arc::clone(&self.state);
         let service = service_fn(move |req: Request<Incoming>| {
             let state = Arc::clone(&state);
@@ -276,16 +335,8 @@ impl H2TransportServer {
             }
         });
 
-        let mut builder = auto::Builder::new(TokioExecutor::new());
-        {
-            let mut h1 = builder.http1();
-            h1.timer(TokioTimer::new());
-            if let Some(t) = self.state.handshake_timeout {
-                h1.header_read_timeout(t);
-            }
-        }
+        let mut builder = http2::Builder::new(TokioExecutor::new());
         builder
-            .http2()
             .timer(TokioTimer::new())
             .adaptive_window(true)
             .max_concurrent_streams(256)
@@ -293,9 +344,50 @@ impl H2TransportServer {
             .keep_alive_timeout(Duration::from_secs(10));
 
         builder
-            .serve_connection(TokioIo::new(io), service)
+            .serve_connection(TokioIo::new(prefixed), service)
             .await
             .map_err(|e| Error::Http(e.to_string()))
+    }
+}
+
+struct PrefixedIo<IO> {
+    prefix: [u8; 24],
+    pos: usize,
+    inner: IO,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for PrefixedIo<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let take = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..take]);
+            self.pos += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -309,6 +401,10 @@ where
     F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    if req.method() == Method::HEAD {
+        return plain_response(StatusCode::METHOD_NOT_ALLOWED);
+    }
+
     let raw_host = req
         .uri()
         .authority()
@@ -331,7 +427,7 @@ where
     }
 
     if let Some(expected_method) = &state.method {
-        if !req.method().as_str().eq_ignore_ascii_case(expected_method) {
+        if req.method() != expected_method {
             return plain_response(StatusCode::NOT_FOUND);
         }
     }
@@ -343,9 +439,10 @@ where
         handler(stream).await;
     });
 
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(CACHE_CONTROL, "no-store");
+    let mut resp = Response::builder().status(StatusCode::OK);
+    if !state.has_custom_cache_control {
+        resp = resp.header(CACHE_CONTROL, "no-store");
+    }
     for (k, v) in &state.headers {
         resp = resp.header(k.clone(), v.clone());
     }
@@ -362,12 +459,18 @@ fn plain_response(status: StatusCode) -> Response<BoxBody<Bytes, Infallible>> {
 
 fn normalize_host(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() || s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if s.is_empty()
+        || s.contains('@')
+        || s.bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
+    // Bracketed IPv6 with optional :port (strictly IPv6 per RFC 3986 §3.2.2)
     if let Some(rest) = s.strip_prefix('[') {
         let close = rest.find(']')?;
         let ip_part = &rest[..close];
+        let ip: Ipv6Addr = ip_part.parse().ok()?;
         let after = &rest[close + 1..];
         if !after.is_empty() {
             let port_str = after.strip_prefix(':')?;
@@ -376,14 +479,19 @@ fn normalize_host(raw: &str) -> Option<String> {
                 return None;
             }
         }
-        return Some(format!("[{}]", ip_part.to_ascii_lowercase()));
+        return Some(format!("[{ip}]"));
     }
+    // Bare IPv6 address (e.g. "::1" or "2001:db8::1")
+    if let Ok(IpAddr::V6(v6)) = s.parse::<IpAddr>() {
+        return Some(format!("[{v6}]"));
+    }
+    // Host:port
     if let Some((host, port_str)) = s.rsplit_once(':') {
-        if host.contains(':') {
+        if host.contains(':') || host.is_empty() {
             return None;
         }
         let port: u16 = port_str.parse().ok()?;
-        if port == 0 || host.is_empty() {
+        if port == 0 {
             return None;
         }
         return Some(host.to_ascii_lowercase());

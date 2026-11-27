@@ -1,6 +1,7 @@
 use crate::{Error, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub(crate) const HYSTERIA_V1_PROTOCOL_VERSION: u8 = 0x03;
 pub(crate) const MAX_AUTH_LEN: usize = 4096;
 pub(crate) const MAX_HOST_LEN: usize = 1024;
 pub(crate) const MAX_UDP_DATA_LEN: usize = 65535;
@@ -45,14 +46,24 @@ pub(crate) struct UdpMessage {
     pub(crate) data: Vec<u8>,
 }
 
+/// Reads Hysteria v1 (protocol v3) `ClientHello`:
+/// `[1B Version (0x03)][8B SendBPS][8B RecvBPS][2B AuthLen][Auth bytes]`.
 pub(crate) async fn read_client_hello<R: AsyncRead + Unpin>(reader: &mut R) -> Result<ClientHello> {
-    let mut fixed = [0u8; 18];
+    let mut fixed = [0u8; 19];
     reader.read_exact(&mut fixed).await?;
-    let send_bps = u64::from_be_bytes(fixed[0..8].try_into().unwrap());
-    let recv_bps = u64::from_be_bytes(fixed[8..16].try_into().unwrap());
-    let auth_len = u16::from_be_bytes([fixed[16], fixed[17]]) as usize;
+    if fixed[0] != HYSTERIA_V1_PROTOCOL_VERSION {
+        return Err(Error::Protocol(format!(
+            "unsupported Hysteria v1 protocol version: 0x{:02x} (expected 0x03)",
+            fixed[0]
+        )));
+    }
+    let send_bps = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
+    let recv_bps = u64::from_be_bytes(fixed[9..17].try_into().unwrap());
+    let auth_len = u16::from_be_bytes([fixed[17], fixed[18]]) as usize;
     if auth_len > MAX_AUTH_LEN {
-        return Err(Error::Protocol("ClientHello auth exceeds maximum length".into()));
+        return Err(Error::Protocol(
+            "ClientHello auth exceeds maximum length".into(),
+        ));
     }
     let mut auth = vec![0u8; auth_len];
     reader.read_exact(&mut auth).await?;

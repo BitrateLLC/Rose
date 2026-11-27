@@ -9,7 +9,8 @@ async fn http_obfs_roundtrip() {
     let server = ObfsServer::new(ServerConfig::new(
         Endpoint::new("127.0.0.1", addr.port()),
         ObfsMode::Http,
-    ));
+    ))
+    .unwrap();
 
     let srv_task = tokio::spawn({
         let server = server.clone();
@@ -57,7 +58,8 @@ async fn tls_obfs_roundtrip_matches_singbox_105_byte_prefix() {
     let server = ObfsServer::new(ServerConfig::new(
         Endpoint::new("127.0.0.1", addr.port()),
         ObfsMode::Tls,
-    ));
+    ))
+    .unwrap();
 
     let srv_task = tokio::spawn({
         let server = server.clone();
@@ -111,4 +113,74 @@ async fn tls_obfs_roundtrip_matches_singbox_105_byte_prefix() {
     assert_eq!(&data, initial);
 
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn tls_obfs_poll_read_with_prefilled_read_buf_has_no_ub_or_panic() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = ObfsServer::new(ServerConfig::new(
+        Endpoint::new("127.0.0.1", addr.port()),
+        ObfsMode::Tls,
+    ))
+    .unwrap();
+
+    let srv_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut obfs = server.accept_connection(conn).await.unwrap();
+            // Drain initial ClientHello session ticket payload
+            let mut init_buf = [0u8; 4];
+            obfs.read_exact(&mut init_buf).await.unwrap();
+            assert_eq!(&init_buf, b"INIT");
+
+            // Now read subsequent ApplicationData record into a PRE-FILLED ReadBuf (before > 0)!
+            let mut raw = [0u8; 32];
+            let mut rb = tokio::io::ReadBuf::new(&mut raw);
+            rb.put_slice(b"PREFIX_"); // before = 7 > 0
+            // Loop poll_read until we get all 10 bytes of "0123456789"
+            while rb.filled().len() < 7 + 10 {
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut obfs).poll_read(cx, &mut rb))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(rb.filled(), b"PREFIX_0123456789");
+        }
+    });
+
+    let initial = b"INIT";
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(32);
+    body.extend_from_slice(&[0x22; 32]);
+    body.extend_from_slice(&[0x00, 0x02, 0xc0, 0x2f]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    let ext_len = (4 + initial.len()) as u16;
+    body.extend_from_slice(&ext_len.to_be_bytes());
+    body.extend_from_slice(&0x0023u16.to_be_bytes());
+    body.extend_from_slice(&(initial.len() as u16).to_be_bytes());
+    body.extend_from_slice(initial);
+    let mut hs = vec![0x01, 0x00];
+    hs.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    hs.extend_from_slice(&body);
+    let mut rec = vec![0x16, 0x03, 0x01];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+
+    // Append an ApplicationData record with "0123456789"
+    rec.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x0a]);
+    rec.extend_from_slice(b"0123456789");
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&rec).await.unwrap();
+    srv_task.await.unwrap();
+}
+
+#[test]
+fn obfs_server_rejects_zero_max_connections() {
+    let mut cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), ObfsMode::Tls);
+    cfg.max_connections = Some(0);
+    assert!(ObfsServer::new(cfg).is_err());
 }

@@ -1,272 +1,113 @@
-use crate::crypto::{constant_time_eq, v2_record_tag, HmacSha1};
+use crate::crypto::HmacSha1;
 use crate::protocol::{
-    CONTENT_TYPE_APPLICATION_DATA, MAX_TLS_RECORD_LEN, TLS_RECORD_HEADER_LEN,
+    CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC, MAX_TLS_RECORD_LEN,
+    TLS_RECORD_HEADER_LEN,
 };
-use bytes::{Buf, Bytes, BytesMut};
-use std::future::Future;
+use bytes::{Buf, BytesMut};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
 
-const MAX_V2_CHUNK: usize = 16384 - 8;
-const MAX_V3_CHUNK: usize = 16384 - 4;
-const STREAM_CHANNEL_CAPACITY: usize = 64;
+const MAX_V2_DATA_CHUNK: usize = 16384;
+const MAX_V3_DATA_CHUNK: usize = 16384 - 4;
+const MAX_CONSECUTIVE_CCS: usize = 4;
 
 pub(crate) enum FrameMode {
+    /// ShadowTLS v1: raw plaintext TCP passthrough after TLS 1.2 handshake completes.
     V1Raw,
-    V2 { password: Vec<u8> },
+    /// ShadowTLS v2: pure TLS ApplicationData record framing after initial 8B HMAC auth frame.
+    V2PlainAppData,
+    /// ShadowTLS v3: per-frame 4-byte chained HMAC-SHA1 (`hmac_c` inbound, `hmac_s` outbound).
     V3 { hmac_c: HmacSha1, hmac_s: HmacSha1 },
 }
 
-/// Authenticated ShadowTLS bidirectional byte stream carrying the inner proxy protocol.
-pub struct ShadowTlsStream {
-    reader: ShadowTlsReader,
-    writer: ShadowTlsWriter,
+/// Authenticated ShadowTLS bidirectional byte stream implemented directly as an
+/// inline poll state machine with ZERO detached background tasks.
+///
+/// Dropping `ShadowTlsStream` immediately releases the underlying TCP FD, and
+/// `poll_flush` / `poll_shutdown` faithfully flush frames and propagate I/O errors.
+pub struct ShadowTlsStream<IO = TcpStream> {
+    reader: ShadowTlsReader<ReadHalf<IO>>,
+    writer: ShadowTlsWriter<WriteHalf<IO>>,
     peer: Option<SocketAddr>,
     user: Option<String>,
     server_name: Option<String>,
 }
 
-pub struct ShadowTlsReader {
-    rx: mpsc::Receiver<io::Result<Bytes>>,
-    buf: Bytes,
+enum ReadMode {
+    V1Raw,
+    V2PlainAppData,
+    V3 { hmac_c: HmacSha1 },
+}
+
+enum WriteMode {
+    V1Raw,
+    V2PlainAppData,
+    V3 { hmac_s: HmacSha1 },
+}
+
+pub struct ShadowTlsReader<R = ReadHalf<TcpStream>> {
+    inner: R,
+    mode: ReadMode,
+    /// Raw unread wire bytes carried over from the cancel-safe handshake RecordBuffer.
+    wire_buf: BytesMut,
+    /// Decoded plaintext ready to return to callers.
+    plain_buf: BytesMut,
+    ccs_streak: usize,
     eof: bool,
 }
 
-pub struct ShadowTlsWriter {
-    tx: mpsc::Sender<Bytes>,
-    reserve: Option<
-        Pin<
-            Box<
-                dyn Future<Output = std::result::Result<mpsc::OwnedPermit<Bytes>, mpsc::error::SendError<()>>>
-                    + Send,
-            >,
-        >,
-    >,
-    shutdown_sent: bool,
+pub struct ShadowTlsWriter<W = WriteHalf<TcpStream>> {
+    inner: W,
+    mode: WriteMode,
+    write_buf: BytesMut,
+    write_pos: usize,
 }
 
-impl ShadowTlsStream {
-    pub(crate) fn new<IO>(
+impl<IO> ShadowTlsStream<IO>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    pub(crate) fn new(
         io: IO,
         mode: FrameMode,
         initial_plaintext: Vec<u8>,
+        leftover_wire: Vec<u8>,
         peer: Option<SocketAddr>,
         user: Option<String>,
         server_name: Option<String>,
-    ) -> Self
-    where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let (mut io_r, mut io_w) = tokio::io::split(io);
-        let (in_tx, in_rx) = mpsc::channel::<io::Result<Bytes>>(STREAM_CHANNEL_CAPACITY);
-        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(STREAM_CHANNEL_CAPACITY);
-
+    ) -> Self {
+        let (r, w) = tokio::io::split(io);
         let (read_mode, write_mode) = match mode {
-            FrameMode::V1Raw => (ReadFrameMode::V1Raw, WriteFrameMode::V1Raw),
-            FrameMode::V2 { password } => (
-                ReadFrameMode::V2 {
-                    password: password.clone(),
-                },
-                WriteFrameMode::V2 { password },
-            ),
-            FrameMode::V3 { hmac_c, hmac_s } => (
-                ReadFrameMode::V3 { hmac_c },
-                WriteFrameMode::V3 { hmac_s },
-            ),
+            FrameMode::V1Raw => (ReadMode::V1Raw, WriteMode::V1Raw),
+            FrameMode::V2PlainAppData => (ReadMode::V2PlainAppData, WriteMode::V2PlainAppData),
+            FrameMode::V3 { hmac_c, hmac_s } => {
+                (ReadMode::V3 { hmac_c }, WriteMode::V3 { hmac_s })
+            }
         };
-
-        // Inbound reader task
-        tokio::spawn(async move {
-            match read_mode {
-                ReadFrameMode::V1Raw => {
-                    let mut buf = vec![0u8; 16 * 1024];
-                    loop {
-                        match io_r.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if in_tx
-                                    .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = in_tx.send(Err(err)).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-                ReadFrameMode::V2 { password } => {
-                    loop {
-                        match read_appdata_record(&mut io_r).await {
-                            Ok(None) => break,
-                            Ok(Some(payload)) => {
-                                if payload.len() < 8 {
-                                    let _ = in_tx
-                                        .send(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "shadowtls v2 record shorter than 8-byte HMAC",
-                                        )))
-                                        .await;
-                                    break;
-                                }
-                                let expected = v2_record_tag(&password, &payload[8..]);
-                                if !constant_time_eq(&expected, &payload[..8]) {
-                                    let _ = in_tx
-                                        .send(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "shadowtls v2 HMAC verification failed",
-                                        )))
-                                        .await;
-                                    break;
-                                }
-                                if payload.len() > 8
-                                    && in_tx
-                                        .send(Ok(Bytes::copy_from_slice(&payload[8..])))
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = in_tx.send(Err(err)).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-                ReadFrameMode::V3 { mut hmac_c } => {
-                    loop {
-                        match read_appdata_record(&mut io_r).await {
-                            Ok(None) => break,
-                            Ok(Some(payload)) => {
-                                if payload.len() < 4 {
-                                    let _ = in_tx
-                                        .send(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "shadowtls v3 record shorter than 4-byte HMAC",
-                                        )))
-                                        .await;
-                                    break;
-                                }
-                                let tag = [payload[0], payload[1], payload[2], payload[3]];
-                                if !hmac_c.verify_v3_frame(&tag, &payload[4..]) {
-                                    let _ = in_tx
-                                        .send(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "shadowtls v3 HMAC verification failed",
-                                        )))
-                                        .await;
-                                    break;
-                                }
-                                if payload.len() > 4
-                                    && in_tx
-                                        .send(Ok(Bytes::copy_from_slice(&payload[4..])))
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = in_tx.send(Err(err)).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        // Outbound writer task
-        tokio::spawn(async move {
-            match write_mode {
-                WriteFrameMode::V1Raw => {
-                    while let Some(chunk) = out_rx.recv().await {
-                        if chunk.is_empty() {
-                            let _ = io_w.shutdown().await;
-                            break;
-                        }
-                        if io_w.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                WriteFrameMode::V2 { password } => {
-                    let mut frame = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + 8 + MAX_V2_CHUNK);
-                    while let Some(chunk) = out_rx.recv().await {
-                        if chunk.is_empty() {
-                            let _ = io_w.shutdown().await;
-                            break;
-                        }
-                        for slice in chunk.chunks(MAX_V2_CHUNK) {
-                            let tag = v2_record_tag(&password, slice);
-                            let total = (8 + slice.len()) as u16;
-                            frame.clear();
-                            frame.extend_from_slice(&[
-                                CONTENT_TYPE_APPLICATION_DATA,
-                                0x03,
-                                0x03,
-                                (total >> 8) as u8,
-                                total as u8,
-                            ]);
-                            frame.extend_from_slice(&tag);
-                            frame.extend_from_slice(slice);
-                            if io_w.write_all(&frame).await.is_err() {
-                                return;
-                            }
-                        }
-                        let _ = io_w.flush().await;
-                    }
-                }
-                WriteFrameMode::V3 { mut hmac_s } => {
-                    let mut frame = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + 4 + MAX_V3_CHUNK);
-                    while let Some(chunk) = out_rx.recv().await {
-                        if chunk.is_empty() {
-                            let _ = io_w.shutdown().await;
-                            break;
-                        }
-                        for slice in chunk.chunks(MAX_V3_CHUNK) {
-                            let tag = hmac_s.sign_v3_frame(slice);
-                            let total = (4 + slice.len()) as u16;
-                            frame.clear();
-                            frame.extend_from_slice(&[
-                                CONTENT_TYPE_APPLICATION_DATA,
-                                0x03,
-                                0x03,
-                                (total >> 8) as u8,
-                                total as u8,
-                            ]);
-                            frame.extend_from_slice(&tag);
-                            frame.extend_from_slice(slice);
-                            if io_w.write_all(&frame).await.is_err() {
-                                return;
-                            }
-                        }
-                        let _ = io_w.flush().await;
-                    }
-                }
-            }
-        });
-
+        let mut plain_buf = BytesMut::from(initial_plaintext.as_slice());
+        let mut wire_buf = BytesMut::from(leftover_wire.as_slice());
+        if matches!(read_mode, ReadMode::V1Raw) && !wire_buf.is_empty() {
+            plain_buf.extend_from_slice(&wire_buf);
+            wire_buf.clear();
+        }
         Self {
             reader: ShadowTlsReader {
-                rx: in_rx,
-                buf: Bytes::from(initial_plaintext),
+                inner: r,
+                mode: read_mode,
+                wire_buf,
+                plain_buf,
+                ccs_streak: 0,
                 eof: false,
             },
             writer: ShadowTlsWriter {
-                tx: out_tx,
-                reserve: None,
-                shutdown_sent: false,
+                inner: w,
+                mode: write_mode,
+                write_buf: BytesMut::new(),
+                write_pos: 0,
             },
             peer,
             user,
@@ -286,209 +127,214 @@ impl ShadowTlsStream {
         self.server_name.as_deref()
     }
 
-    pub fn into_split(self) -> (ShadowTlsReader, ShadowTlsWriter) {
+    pub fn into_split(self) -> (ShadowTlsReader<ReadHalf<IO>>, ShadowTlsWriter<WriteHalf<IO>>) {
         (self.reader, self.writer)
     }
 }
 
-enum ReadFrameMode {
-    V1Raw,
-    V2 { password: Vec<u8> },
-    V3 { hmac_c: HmacSha1 },
-}
-
-enum WriteFrameMode {
-    V1Raw,
-    V2 { password: Vec<u8> },
-    V3 { hmac_s: HmacSha1 },
-}
-
-async fn read_appdata_record<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    loop {
-        let mut header = [0u8; TLS_RECORD_HEADER_LEN];
-        match reader.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => return Err(err),
-        }
-        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if len > MAX_TLS_RECORD_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "shadowtls record exceeds maximum TLS record length",
-            ));
-        }
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await?;
-        match header[0] {
-            CONTENT_TYPE_APPLICATION_DATA => return Ok(Some(payload)),
-            0x14 => continue, // ignore ChangeCipherSpec compatibility records
-            0x15 => return Ok(None), // TLS alert -> clean EOF
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected TLS record type 0x{other:02x} in ShadowTLS data mode"),
-                ));
-            }
-        }
-    }
-}
-
-impl AsyncRead for ShadowTlsReader {
+impl<R: AsyncRead + Unpin> AsyncRead for ShadowTlsReader<R> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.buf.is_empty() {
-            let take = self.buf.len().min(buf.remaining());
-            buf.put_slice(&self.buf[..take]);
-            self.buf.advance(take);
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if self.eof {
-            return Poll::Ready(Ok(()));
-        }
-        match self.rx.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                self.eof = true;
-                Poll::Ready(Ok(()))
+        let this = self.get_mut();
+        loop {
+            if !this.plain_buf.is_empty() {
+                let take = this.plain_buf.len().min(buf.remaining());
+                buf.put_slice(&this.plain_buf[..take]);
+                this.plain_buf.advance(take);
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Some(Err(err))) => {
-                self.eof = true;
-                Poll::Ready(Err(err))
+            if this.eof {
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Some(Ok(bytes))) => {
-                let take = bytes.len().min(buf.remaining());
-                buf.put_slice(&bytes[..take]);
-                if take < bytes.len() {
-                    self.buf = bytes.slice(take..);
+            if matches!(this.mode, ReadMode::V1Raw) {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+
+            // Try decoding a complete TLS ApplicationData record from `wire_buf`
+            if this.wire_buf.len() >= TLS_RECORD_HEADER_LEN {
+                let ctype = this.wire_buf[0];
+                let ver_maj = this.wire_buf[1];
+                let len = u16::from_be_bytes([this.wire_buf[3], this.wire_buf[4]]) as usize;
+                if ver_maj != 0x03 || len > MAX_TLS_RECORD_LEN {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid TLS record header in ShadowTLS data stream",
+                    )));
                 }
-                Poll::Ready(Ok(()))
+                if this.wire_buf.len() >= TLS_RECORD_HEADER_LEN + len {
+                    this.wire_buf.advance(TLS_RECORD_HEADER_LEN);
+                    let payload = this.wire_buf.split_to(len);
+                    match ctype {
+                        CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
+                            this.ccs_streak += 1;
+                            if this.ccs_streak > MAX_CONSECUTIVE_CCS {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "excessive ChangeCipherSpec records",
+                                )));
+                            }
+                            continue;
+                        }
+                        CONTENT_TYPE_APPLICATION_DATA => {
+                            this.ccs_streak = 0;
+                            match &mut this.mode {
+                                ReadMode::V1Raw => unreachable!(),
+                                ReadMode::V2PlainAppData => {
+                                    if !payload.is_empty() {
+                                        this.plain_buf.extend_from_slice(&payload);
+                                    }
+                                    continue;
+                                }
+                                ReadMode::V3 { hmac_c } => {
+                                    if payload.len() < 4 {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "shadowtls v3 record shorter than 4-byte HMAC",
+                                        )));
+                                    }
+                                    let tag = [payload[0], payload[1], payload[2], payload[3]];
+                                    if !hmac_c.verify_v3_frame(&tag, &payload[4..]) {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "shadowtls v3 HMAC verification failed",
+                                        )));
+                                    }
+                                    if payload.len() > 4 {
+                                        this.plain_buf.extend_from_slice(&payload[4..]);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        // Unauthenticated plaintext Alert (0x15) or unexpected type MUST fail loudly
+                        // so a MITM cannot silently truncate a ShadowTLS stream!
+                        other => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("unexpected TLS record type 0x{other:02x} in ShadowTLS data mode"),
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // Need more wire bytes from `inner`
+            let mut tmp = [0u8; 4096];
+            let mut rb = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        if this.wire_buf.is_empty() {
+                            this.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated TLS record at EOF",
+                        )));
+                    }
+                    this.wire_buf.extend_from_slice(rb.filled());
+                }
             }
         }
     }
 }
 
-impl AsyncWrite for ShadowTlsWriter {
+impl<W: AsyncWrite + Unpin> ShadowTlsWriter<W> {
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on ShadowTLS stream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_pos += n;
+                }
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsWriter<W> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown_sent {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "shadowtls writer shut down",
-            )));
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain(cx)? {
+            return Poll::Pending;
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(fut) = self.reserve.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(permit)) => {
-                    self.reserve = None;
-                    permit.send(Bytes::copy_from_slice(buf));
-                    return Poll::Ready(Ok(buf.len()));
-                }
-                Poll::Ready(Err(_)) => {
-                    self.reserve = None;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "shadowtls connection closed",
-                    )));
-                }
+        match &mut this.mode {
+            WriteMode::V1Raw => Pin::new(&mut this.inner).poll_write(cx, buf),
+            WriteMode::V2PlainAppData => {
+                let chunk_len = buf.len().min(MAX_V2_DATA_CHUNK);
+                this.write_buf.clear();
+                this.write_pos = 0;
+                this.write_buf
+                    .extend_from_slice(&[CONTENT_TYPE_APPLICATION_DATA, 0x03, 0x03]);
+                this.write_buf
+                    .extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                this.write_buf.extend_from_slice(&buf[..chunk_len]);
+                let _ = this.poll_drain(cx)?;
+                Poll::Ready(Ok(chunk_len))
             }
-        }
-        match self.tx.clone().try_reserve_owned() {
-            Ok(permit) => {
-                permit.send(Bytes::copy_from_slice(buf));
-                Poll::Ready(Ok(buf.len()))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "shadowtls connection closed",
-            ))),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let mut fut = Box::pin(self.tx.clone().reserve_owned());
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.reserve = Some(fut);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(permit)) => {
-                        permit.send(Bytes::copy_from_slice(buf));
-                        Poll::Ready(Ok(buf.len()))
-                    }
-                    Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "shadowtls connection closed",
-                    ))),
-                }
+            WriteMode::V3 { hmac_s } => {
+                let chunk_len = buf.len().min(MAX_V3_DATA_CHUNK);
+                let slice = &buf[..chunk_len];
+                let tag = hmac_s.sign_v3_frame(slice);
+                let total = (4 + chunk_len) as u16;
+                this.write_buf.clear();
+                this.write_pos = 0;
+                this.write_buf
+                    .extend_from_slice(&[CONTENT_TYPE_APPLICATION_DATA, 0x03, 0x03]);
+                this.write_buf.extend_from_slice(&total.to_be_bytes());
+                this.write_buf.extend_from_slice(&tag);
+                this.write_buf.extend_from_slice(slice);
+                let _ = this.poll_drain(cx)?;
+                Poll::Ready(Ok(chunk_len))
             }
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_sent {
-            return Poll::Ready(Ok(()));
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain(cx)? {
+            return Poll::Pending;
         }
-        if let Some(fut) = self.reserve.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(permit)) => {
-                    self.reserve = None;
-                    self.shutdown_sent = true;
-                    permit.send(Bytes::new());
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Err(_)) => {
-                    self.reserve = None;
-                    self.shutdown_sent = true;
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
-        match self.tx.clone().try_reserve_owned() {
-            Ok(permit) => {
-                self.shutdown_sent = true;
-                permit.send(Bytes::new());
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.shutdown_sent = true;
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let mut fut = Box::pin(self.tx.clone().reserve_owned());
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.reserve = Some(fut);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(permit)) => {
-                        self.shutdown_sent = true;
-                        permit.send(Bytes::new());
-                        Poll::Ready(Ok(()))
-                    }
-                    Poll::Ready(Err(_)) => {
-                        self.shutdown_sent = true;
-                        Poll::Ready(Ok(()))
-                    }
-                }
-            }
-        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
-impl AsyncRead for ShadowTlsStream {
+impl<IO: AsyncRead + Unpin> AsyncRead for ShadowTlsStream<IO> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -498,7 +344,7 @@ impl AsyncRead for ShadowTlsStream {
     }
 }
 
-impl AsyncWrite for ShadowTlsStream {
+impl<IO: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<IO> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

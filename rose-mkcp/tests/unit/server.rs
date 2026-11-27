@@ -74,7 +74,9 @@ async fn mkcp_end_to_end_reliable_stream_over_udp_with_aes_gcm_and_srtp() {
     let cipher = Arc::new(PacketCipher::from_security(&security));
     let hdr_codec = Arc::new(HeaderCodec::from_config(&header).unwrap());
 
-    let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(128);
+    let send_sock = Arc::clone(&cli_sock);
+    let send_cipher = Arc::clone(&cipher);
+    let send_hdr = Arc::clone(&hdr_codec);
     let (mut cli_stream, cli_seg_tx) = spawn_kcp_session(
         ConnParams {
             conv: 0x1234,
@@ -85,25 +87,19 @@ async fn mkcp_end_to_end_reliable_stream_over_udp_with_aes_gcm_and_srtp() {
             snd_wnd: 64,
             idle_timeout: Duration::from_secs(5),
         },
-        move |dst, payload| {
-            let _ = out_tx.try_send((dst, payload));
+        move |dst, raw| {
+            let s = Arc::clone(&send_sock);
+            let c = Arc::clone(&send_cipher);
+            let h = Arc::clone(&send_hdr);
+            async move {
+                if let Some(sealed) = c.seal(&raw) {
+                    let wire = h.prepend(&sealed);
+                    let _ = s.send_to(&wire, dst).await;
+                }
+            }
         },
         || {},
     );
-
-    let send_task = tokio::spawn({
-        let cli_sock = Arc::clone(&cli_sock);
-        let cipher = Arc::clone(&cipher);
-        let hdr_codec = Arc::clone(&hdr_codec);
-        async move {
-            while let Some((dst, raw)) = out_rx.recv().await {
-                if let Some(sealed) = cipher.seal(&raw) {
-                    let wire = hdr_codec.prepend(&sealed);
-                    let _ = cli_sock.send_to(&wire, dst).await;
-                }
-            }
-        }
-    });
 
     let recv_task = tokio::spawn({
         let cli_sock = Arc::clone(&cli_sock);
@@ -114,7 +110,7 @@ async fn mkcp_end_to_end_reliable_stream_over_udp_with_aes_gcm_and_srtp() {
             while let Ok((n, _)) = cli_sock.recv_from(&mut buf).await {
                 if let Some(stripped) = hdr_codec.strip(&buf[..n]) {
                     if let Some(plain) = cipher.open(stripped) {
-                        let segs = parse_segments(&plain);
+                        let segs = parse_segments(&plain, 1200);
                         if !segs.is_empty() {
                             let _ = cli_seg_tx.send(segs).await;
                         }
@@ -134,7 +130,236 @@ async fn mkcp_end_to_end_reliable_stream_over_udp_with_aes_gcm_and_srtp() {
     assert_eq!(&echoed, payload);
 
     let _ = cli_stream.shutdown().await;
-    send_task.abort();
     recv_task.abort();
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn mkcp_zero_window_recovers_via_zwp_and_out_of_order_opt_close_preserves_data() {
+    use crate::segment::{Segment, OPT_CLOSE};
+    use bytes::Bytes;
+
+    let dummy_peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+    // 1. Out-of-order Ack(OPT_CLOSE) AND Xray-style Ping(OPT_CLOSE, sending_next = snd_una = 0)
+    //    arriving BEFORE Data #0 must NOT close app_in_tx or drop Data #0; only Segment::Terminate emits EOF!
+    {
+        let (tx_out, _rx_out) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let (mut stream, seg_tx) = spawn_kcp_session(
+            ConnParams {
+                conv: 1,
+                peer: dummy_peer,
+                mtu: 1200,
+                tti: Duration::from_millis(10),
+                rcv_wnd: 16,
+                snd_wnd: 16,
+                idle_timeout: Duration::from_secs(2),
+            },
+            move |_dst, raw| {
+                let tx = tx_out.clone();
+                async move {
+                    let _ = tx.send(raw).await;
+                }
+            },
+            || {},
+        );
+
+        // Send both Ack(OPT_CLOSE) and Xray-core style Ping(OPT_CLOSE, sending_next=0) BEFORE Data #0 arrives
+        seg_tx
+            .send(vec![
+                Segment::Ack {
+                    conv: 1,
+                    opt: OPT_CLOSE,
+                    receiving_window: 16,
+                    receiving_next: 0,
+                    timestamp: 0,
+                    numbers: vec![],
+                },
+                Segment::Ping {
+                    conv: 1,
+                    opt: OPT_CLOSE,
+                    sending_next: 0,
+                    receiving_next: 0,
+                    peer_rto: 50,
+                },
+            ])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Now deliver the late Data #0, followed by authoritative Segment::Terminate
+        seg_tx
+            .send(vec![Segment::Data {
+                conv: 1,
+                opt: OPT_CLOSE,
+                timestamp: 10,
+                number: 0,
+                sending_next: 0,
+                payload: Bytes::from_static(b"late-in-flight-data"),
+            }])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        seg_tx
+            .send(vec![Segment::Terminate {
+                conv: 1,
+                opt: OPT_CLOSE,
+                sending_next: 1,
+                receiving_next: 0,
+                peer_rto: 50,
+            }])
+            .await
+            .unwrap();
+
+        let mut all = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut all))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&all, b"late-in-flight-data");
+    }
+
+    // 2. Zero-window stall recovers via ZWP Ping -> receiver Ack, even if initial reopen Ack was dropped
+    {
+        let (tx_out, mut rx_out) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (mut stream, seg_tx) = spawn_kcp_session(
+            ConnParams {
+                conv: 2,
+                peer: dummy_peer,
+                mtu: 1200,
+                tti: Duration::from_millis(10),
+                rcv_wnd: 16,
+                snd_wnd: 16,
+                idle_timeout: Duration::from_secs(3),
+            },
+            move |_dst, raw| {
+                let tx = tx_out.clone();
+                async move {
+                    let _ = tx.send(raw).await;
+                }
+            },
+            || {},
+        );
+
+        // Peer advertises rcv_wnd = 0 (receiving_window = 0, receiving_next = 0)
+        seg_tx
+            .send(vec![Segment::Ack {
+                conv: 2,
+                opt: 0,
+                receiving_window: 0,
+                receiving_next: 0,
+                timestamp: 0,
+                numbers: vec![],
+            }])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        stream.write_all(b"blocked-by-zero-wnd").await.unwrap();
+
+        // Wait for sender's ZWP Ping
+        let got_ping = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(raw) = rx_out.recv().await {
+                let segs = parse_segments(&raw, 1200);
+                if segs.iter().any(|s| matches!(s, Segment::Ping { .. })) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(got_ping, "sender must emit Zero-Window Probe Ping when blocked by rmt_wnd == 0");
+
+        // Reply with opened window Ack, followed by a STALE reordered zero-window Ack (must NOT revert!)
+        seg_tx
+            .send(vec![
+                Segment::Ack {
+                    conv: 2,
+                    opt: 0,
+                    receiving_window: 16,
+                    receiving_next: 0,
+                    timestamp: 0,
+                    numbers: vec![],
+                },
+                Segment::Ack {
+                    conv: 2,
+                    opt: 0,
+                    receiving_window: 0,
+                    receiving_next: 0,
+                    timestamp: 0,
+                    numbers: vec![],
+                },
+            ])
+            .await
+            .unwrap();
+
+        let got_data = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(raw) = rx_out.recv().await {
+                let segs = parse_segments(&raw, 1200);
+                if segs.iter().any(|s| {
+                    matches!(s, Segment::Data { payload, .. } if payload.as_ref() == b"blocked-by-zero-wnd")
+                }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(got_data, "sender must transmit Data after ZWP reopens window despite stale Ack");
+    }
+
+    // 3. Dropping MkcpStream while snd_queue is full & malicious peer spams Ping without ACK exits cleanly!
+    {
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (mut stream, seg_tx) = spawn_kcp_session(
+            ConnParams {
+                conv: 3,
+                peer: dummy_peer,
+                mtu: 256,
+                tti: Duration::from_millis(10),
+                rcv_wnd: 8,
+                snd_wnd: 8,
+                idle_timeout: Duration::from_millis(200),
+            },
+            move |_dst, _raw| async {},
+            move || {
+                let _ = closed_tx.send(());
+            },
+        );
+
+        // Fill snd_queue >= snd_wnd (8 segments of ~200 bytes)
+        let big = vec![0xAB; 2400];
+        stream.write_all(&big).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Drop the entire MkcpStream while snd_queue is full!
+        drop(stream);
+
+        // Malicious peer keeps sending Pings every 40ms without ACKing anything
+        let spam_task = tokio::spawn(async move {
+            loop {
+                if seg_tx
+                    .send(vec![Segment::Ping {
+                        conv: 3,
+                        opt: 0,
+                        sending_next: 0,
+                        receiving_next: 0,
+                        peer_rto: 50,
+                    }])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("dropped MkcpStream session must exit even under peer Ping spam")
+            .unwrap();
+        spam_task.abort();
+    }
 }

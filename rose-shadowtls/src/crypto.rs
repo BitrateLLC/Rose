@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 #[cfg(test)]
 #[path = "../tests/unit/crypto.rs"]
@@ -112,7 +113,7 @@ impl Sha1 {
     }
 }
 
-/// Stateful HMAC-SHA1 supporting ShadowTLS v2/v3 incremental chaining.
+/// Stateful HMAC-SHA1 supporting ShadowTLS v2 handshake transcript hashing and v3 frame chaining.
 #[derive(Clone)]
 pub(crate) struct HmacSha1 {
     inner: Sha1,
@@ -144,7 +145,6 @@ impl HmacSha1 {
         self.inner.update(data);
     }
 
-    /// Computes the current 20-byte HMAC digest without consuming `self`.
     pub(crate) fn digest(&self) -> [u8; 20] {
         let inner_hash = self.inner.clone().finalize();
         let mut outer = Sha1::new();
@@ -153,13 +153,11 @@ impl HmacSha1 {
         outer.finalize()
     }
 
-    /// Returns the first 4 bytes of the current HMAC digest.
     pub(crate) fn digest4(&self) -> [u8; 4] {
         let d = self.digest();
         [d[0], d[1], d[2], d[3]]
     }
 
-    /// Returns the first 8 bytes of the current HMAC digest.
     pub(crate) fn digest8(&self) -> [u8; 8] {
         let d = self.digest();
         let mut out = [0u8; 8];
@@ -167,8 +165,6 @@ impl HmacSha1 {
         out
     }
 
-    /// ShadowTLS v3 frame signing: updates with `payload`, computes 4-byte tag,
-    /// then chains `tag` into the HMAC state.
     pub(crate) fn sign_v3_frame(&mut self, payload: &[u8]) -> [u8; 4] {
         self.update(payload);
         let tag = self.digest4();
@@ -176,9 +172,6 @@ impl HmacSha1 {
         tag
     }
 
-    /// ShadowTLS v3 frame verification: checks `expected_tag` against `payload`
-    /// using a cloned state so failed verification leaves `self` unchanged;
-    /// on success commits the chained state.
     pub(crate) fn verify_v3_frame(&mut self, expected_tag: &[u8; 4], payload: &[u8]) -> bool {
         let mut probe = self.clone();
         probe.update(payload);
@@ -193,13 +186,6 @@ impl HmacSha1 {
     }
 }
 
-/// Computes ShadowTLS v2 8-byte record tag: `HMAC-SHA1(password, data)[..8]`.
-pub(crate) fn v2_record_tag(password: &[u8], data: &[u8]) -> [u8; 8] {
-    let mut mac = HmacSha1::new(password);
-    mac.update(data);
-    mac.digest8()
-}
-
 /// Computes ShadowTLS v3 `XOR` mask key: `SHA-256(password || server_random)`.
 pub(crate) fn v3_xor_key(password: &[u8], server_random: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -208,7 +194,6 @@ pub(crate) fn v3_xor_key(password: &[u8], server_random: &[u8; 32]) -> [u8; 32] 
     hasher.finalize().into()
 }
 
-/// Applies the ShadowTLS v3 repeating XOR mask in-place.
 pub(crate) fn apply_xor_mask(data: &mut [u8], key: &[u8; 32]) {
     for (i, byte) in data.iter_mut().enumerate() {
         *byte ^= key[i & 31];
@@ -216,12 +201,5 @@ pub(crate) fn apply_xor_mask(data: &mut [u8], key: &[u8; 32]) {
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }

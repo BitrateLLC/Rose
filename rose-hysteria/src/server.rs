@@ -44,8 +44,10 @@ impl HysteriaUser {
 pub struct ServerConfig {
     pub listen: Endpoint,
     pub tls: TlsConfig,
-    /// Multi-user authentication list. If empty, all clients are accepted (open mode).
+    /// Multi-user authentication list (required unless `allow_anonymous` is `true`).
     pub users: Vec<HysteriaUser>,
+    /// Explicitly allow unauthenticated clients when `users` is empty (default: `false`).
+    pub allow_anonymous: bool,
     /// Optional XPlus UDP obfuscation password.
     pub obfs: Option<String>,
     /// Advertised maximum upload speed (bytes/sec, server -> client).
@@ -67,6 +69,7 @@ impl ServerConfig {
             listen,
             tls,
             users: Vec::new(),
+            allow_anonymous: false,
             obfs: None,
             send_bps: DEFAULT_BPS,
             recv_bps: DEFAULT_BPS,
@@ -93,12 +96,14 @@ impl ServerConfig {
 struct ServerState {
     listen: Endpoint,
     users: RwLock<Vec<HysteriaUser>>,
+    allow_anonymous: bool,
     obfs: Option<XPlusObfs>,
     send_bps: u64,
     recv_bps: u64,
     server_config: quinn::ServerConfig,
     dialer: Arc<dyn Dialer>,
     handshake_timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
     udp_idle_timeout: Duration,
     limiter: Option<Arc<Semaphore>>,
 }
@@ -107,14 +112,16 @@ impl ServerState {
     fn authenticate(&self, auth: &[u8]) -> Option<Option<String>> {
         let guard = self.users.read().unwrap_or_else(|e| e.into_inner());
         if guard.is_empty() {
-            return Some(None);
+            return self.allow_anonymous.then_some(None);
         }
+        // Scan all configured users without early-return to avoid leaking matched index timing.
+        let mut matched: Option<String> = None;
         for u in guard.iter() {
-            if constant_time_eq(&u.auth, auth) {
-                return Some(Some(u.name.clone()));
+            if constant_time_eq(&u.auth, auth) && matched.is_none() {
+                matched = Some(u.name.clone());
             }
         }
-        None
+        matched.map(Some)
     }
 }
 
@@ -127,12 +134,34 @@ pub struct HysteriaServer {
 impl HysteriaServer {
     pub fn new(config: ServerConfig) -> Result<Self> {
         config.tls.validate()?;
+        if config.max_connections == Some(0) {
+            return Err(Error::InvalidConfig(
+                "max_connections must be greater than zero".into(),
+            ));
+        }
+        if config.users.is_empty() && !config.allow_anonymous {
+            return Err(Error::InvalidConfig(
+                "at least one HysteriaUser is required unless allow_anonymous is true".into(),
+            ));
+        }
+        if config.max_idle_timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "max_idle_timeout must be non-zero".into(),
+            ));
+        }
+        let idle = quinn::IdleTimeout::try_from(config.max_idle_timeout).map_err(|_| {
+            Error::InvalidConfig("max_idle_timeout exceeds QUIC VarInt maximum".into())
+        })?;
+        if config.udp_idle_timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "udp_idle_timeout must be non-zero".into(),
+            ));
+        }
 
         let mut transport = quinn::TransportConfig::default();
-        if let Ok(idle) = quinn::IdleTimeout::try_from(config.max_idle_timeout) {
-            transport.max_idle_timeout(Some(idle));
-        }
+        transport.max_idle_timeout(Some(idle));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
 
@@ -143,43 +172,54 @@ impl HysteriaServer {
         };
         let server_config = quic::build_server_config(&config.tls, Some(&alpn_refs), transport)?;
 
-        let obfs = config
-            .obfs
-            .filter(|s| !s.is_empty())
-            .map(XPlusObfs::new);
+        let obfs = config.obfs.filter(|s| !s.is_empty()).map(XPlusObfs::new);
         let dialer: Arc<dyn Dialer> = config
             .dialer
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultDialer::new(config.connect_timeout)));
         let limiter = config
             .max_connections
-            .map(|limit| Arc::new(Semaphore::new(limit.max(1))));
+            .map(|limit| Arc::new(Semaphore::new(limit)));
 
         Ok(Self {
             state: Arc::new(ServerState {
                 listen: config.listen,
                 users: RwLock::new(config.users),
+                allow_anonymous: config.allow_anonymous,
                 obfs,
                 send_bps: config.send_bps,
                 recv_bps: config.recv_bps,
                 server_config,
                 dialer,
                 handshake_timeout: config.handshake_timeout,
+                connect_timeout: config.connect_timeout,
                 udp_idle_timeout: config.udp_idle_timeout,
                 limiter,
             }),
         })
     }
 
-    pub fn update_users(&self, users: Vec<HysteriaUser>) {
+    pub fn update_users(&self, users: Vec<HysteriaUser>) -> Result<()> {
+        if users.is_empty() && !self.state.allow_anonymous {
+            return Err(Error::InvalidConfig(
+                "at least one HysteriaUser is required unless allow_anonymous is true".into(),
+            ));
+        }
         let mut guard = self.state.users.write().unwrap_or_else(|e| e.into_inner());
         *guard = users;
+        Ok(())
     }
 
     pub async fn bind_endpoint(&self) -> Result<(quinn::Endpoint, SocketAddr)> {
-        let addr: SocketAddr = format!("{}:{}", self.state.listen.host, self.state.listen.port)
-            .parse()
-            .map_err(|_| Error::InvalidConfig(format!("invalid listen address: {}", self.state.listen)))?;
+        let addr = tokio::net::lookup_host((self.state.listen.host.as_str(), self.state.listen.port))
+            .await?
+            .next()
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "unable to resolve listen address: {}",
+                    self.state.listen
+                ))
+            })?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| Error::InvalidConfig("no async runtime available".into()))?;
         if let Some(obfs) = &self.state.obfs {
@@ -295,6 +335,7 @@ async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> 
         Arc::clone(&state.dialer),
         peer,
         user.clone(),
+        state.connect_timeout.or(state.handshake_timeout),
         state.udp_idle_timeout,
     );
 
@@ -307,7 +348,8 @@ async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> 
         }
     });
 
-    // Keep control stream alive until peer closes it
+    // Monitor control stream: if client closes the control stream, close the QUIC connection cleanly.
+    let ctrl_conn = conn.clone();
     let ctrl_task = tokio::spawn(async move {
         let mut sink = [0u8; 64];
         while let Ok(Some(n)) = ctrl_recv.read(&mut sink).await {
@@ -315,6 +357,7 @@ async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> 
                 break;
             }
         }
+        ctrl_conn.close(0u32.into(), b"control stream closed");
     });
 
     // Accept session streams (TCP or UDP association)
@@ -331,6 +374,17 @@ async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> 
     ctrl_task.abort();
     udp_mgr.close_all();
     Ok(())
+}
+
+struct UdpSessionGuard {
+    mgr: Arc<UdpManager>,
+    session_id: u32,
+}
+
+impl Drop for UdpSessionGuard {
+    fn drop(&mut self) {
+        self.mgr.close_session(self.session_id);
+    }
 }
 
 async fn handle_stream(
@@ -359,6 +413,11 @@ async fn handle_stream(
             .await;
             return Ok(());
         };
+        // RAII guard ensures the session slot is always released on write failure or task cancellation.
+        let _guard = UdpSessionGuard {
+            mgr: Arc::clone(&udp_mgr),
+            session_id,
+        };
         write_server_response(
             &mut send,
             &ServerResponse {
@@ -376,7 +435,6 @@ async fn handle_stream(
                 break;
             }
         }
-        udp_mgr.close_session(session_id);
         let _ = send.finish();
         return Ok(());
     }
@@ -399,7 +457,15 @@ async fn handle_stream(
         user,
     };
     let endpoint = Endpoint::new(req.host, req.port);
-    let upstream = match state.dialer.connect_tcp(&ctx, &endpoint).await {
+    let upstream = match with_optional_timeout(state.connect_timeout, async {
+        state
+            .dialer
+            .connect_tcp(&ctx, &endpoint)
+            .await
+            .map_err(Error::from)
+    })
+    .await
+    {
         Ok(stream) => stream,
         Err(err) => {
             let _ = write_server_response(

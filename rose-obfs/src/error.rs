@@ -7,6 +7,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
+    #[error("invalid obfs configuration: {0}")]
+    InvalidConfig(String),
     #[error("invalid obfs handshake: {0}")]
     InvalidHandshake(String),
 }

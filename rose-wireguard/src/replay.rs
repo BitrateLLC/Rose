@@ -1,7 +1,9 @@
 //! RFC 6479 2048-bit sliding anti-replay window for WireGuard transport packets.
 
-const WINDOW_WORDS: usize = 32; // 32 * 64 = 2048 bits
-const WINDOW_SIZE: u64 = (WINDOW_WORDS as u64) * 64;
+/// Use 64 words (4096 bits) for a 2048-bit window so the head and tail words can NEVER collide.
+const WINDOW_WORDS: usize = 64;
+const WINDOW_MASK: usize = WINDOW_WORDS - 1;
+const WINDOW_SIZE: u64 = 2048;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReplayWindow {
@@ -31,7 +33,7 @@ impl ReplayWindow {
         if diff >= WINDOW_SIZE {
             return false;
         }
-        let word = ((counter / 64) as usize) & (WINDOW_WORDS - 1);
+        let word = ((counter >> 6) as usize) & WINDOW_MASK;
         let bit = counter & 63;
         (self.bitmap[word] & (1u64 << bit)) == 0
     }
@@ -41,23 +43,23 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.last = counter;
-            let word = ((counter / 64) as usize) & (WINDOW_WORDS - 1);
+            let word = ((counter >> 6) as usize) & WINDOW_MASK;
             self.bitmap[word] = 1u64 << (counter & 63);
             return true;
         }
         if counter > self.last {
-            let cur_word = counter / 64;
-            let old_word = self.last / 64;
+            let cur_word = counter >> 6;
+            let old_word = self.last >> 6;
             let word_diff = cur_word - old_word;
             if word_diff >= WINDOW_WORDS as u64 {
                 self.bitmap = [0u64; WINDOW_WORDS];
             } else {
                 for w in (old_word + 1)..=cur_word {
-                    self.bitmap[(w as usize) & (WINDOW_WORDS - 1)] = 0;
+                    self.bitmap[(w as usize) & WINDOW_MASK] = 0;
                 }
             }
             self.last = counter;
-            let word = (cur_word as usize) & (WINDOW_WORDS - 1);
+            let word = (cur_word as usize) & WINDOW_MASK;
             self.bitmap[word] |= 1u64 << (counter & 63);
             return true;
         }
@@ -65,7 +67,7 @@ impl ReplayWindow {
         if diff >= WINDOW_SIZE {
             return false;
         }
-        let word = ((counter / 64) as usize) & (WINDOW_WORDS - 1);
+        let word = ((counter >> 6) as usize) & WINDOW_MASK;
         let bit = counter & 63;
         if (self.bitmap[word] & (1u64 << bit)) != 0 {
             return false;

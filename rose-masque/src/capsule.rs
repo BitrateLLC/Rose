@@ -37,26 +37,26 @@ pub enum Capsule {
 }
 
 impl Capsule {
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         let ctype = match self {
             Self::Datagram {
                 context_id,
                 payload,
             } => {
-                encode_varint(*context_id, &mut body);
+                encode_varint(*context_id, &mut body)?;
                 body.extend_from_slice(payload);
                 CAPSULE_DATAGRAM
             }
             Self::AddressAssign(addrs) => {
                 for a in addrs {
-                    encode_assigned_addr(a, &mut body);
+                    encode_assigned_addr(a, &mut body)?;
                 }
                 CAPSULE_ADDRESS_ASSIGN
             }
             Self::AddressRequest(addrs) => {
                 for a in addrs {
-                    encode_assigned_addr(a, &mut body);
+                    encode_assigned_addr(a, &mut body)?;
                 }
                 CAPSULE_ADDRESS_REQUEST
             }
@@ -89,17 +89,25 @@ impl Capsule {
             }
         };
         let mut out = Vec::with_capacity(16 + body.len());
-        encode_varint(ctype, &mut out);
-        encode_varint(body.len() as u64, &mut out);
+        encode_varint(ctype, &mut out)?;
+        encode_varint(body.len() as u64, &mut out)?;
         out.extend_from_slice(&body);
-        out
+        Ok(out)
     }
 
-    pub fn decode(raw: &[u8]) -> Result<(Self, usize)> {
-        let (ctype, n1) = decode_varint(raw)
-            .ok_or_else(|| Error::Capsule("truncated capsule type".into()))?;
-        let (len_u64, n2) = decode_varint(&raw[n1..])
-            .ok_or_else(|| Error::Capsule("truncated capsule length".into()))?;
+    /// Decodes one Capsule from `raw`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when `raw` does not yet contain the complete capsule (await more bytes).
+    /// - `Ok(Some((capsule, consumed)))` on success.
+    /// - `Err(Error::Capsule(_))` on a malformed capsule (caller MUST abort the stream per RFC 9297 §3.3).
+    pub fn decode(raw: &[u8]) -> Result<Option<(Self, usize)>> {
+        let Some((ctype, n1)) = decode_varint(raw) else {
+            return Ok(None);
+        };
+        let Some((len_u64, n2)) = decode_varint(&raw[n1..]) else {
+            return Ok(None);
+        };
         let len = usize::try_from(len_u64)
             .map_err(|_| Error::Capsule("capsule length overflow".into()))?;
         let body_start = n1 + n2;
@@ -107,7 +115,7 @@ impl Capsule {
             .checked_add(len)
             .ok_or_else(|| Error::Capsule("capsule offset overflow".into()))?;
         if body_end > raw.len() {
-            return Err(Error::Capsule("truncated capsule body".into()));
+            return Ok(None);
         }
         let body = &raw[body_start..body_end];
         let cap = match ctype {
@@ -120,19 +128,26 @@ impl Capsule {
                 }
             }
             CAPSULE_ADDRESS_ASSIGN => Self::AddressAssign(decode_addr_list(body, false)?),
-            CAPSULE_ADDRESS_REQUEST => Self::AddressRequest(decode_addr_list(body, true)?),
+            CAPSULE_ADDRESS_REQUEST => {
+                if body.is_empty() {
+                    return Err(Error::Capsule(
+                        "ADDRESS_REQUEST capsule must contain at least one address".into(),
+                    ));
+                }
+                Self::AddressRequest(decode_addr_list(body, true)?)
+            }
             CAPSULE_ROUTE_ADVERTISEMENT => Self::RouteAdvertisement(decode_route_list(body)?),
             other => Self::Unknown {
                 capsule_type: other,
                 payload: body.to_vec(),
             },
         };
-        Ok((cap, body_end))
+        Ok(Some((cap, body_end)))
     }
 }
 
-fn encode_assigned_addr(a: &AssignedAddress, out: &mut Vec<u8>) {
-    encode_varint(a.request_id, out);
+fn encode_assigned_addr(a: &AssignedAddress, out: &mut Vec<u8>) -> Result<()> {
+    encode_varint(a.request_id, out)?;
     match a.ip {
         IpAddr::V4(v4) => {
             out.push(4);
@@ -144,6 +159,32 @@ fn encode_assigned_addr(a: &AssignedAddress, out: &mut Vec<u8>) {
         }
     }
     out.push(a.prefix_len);
+    Ok(())
+}
+
+fn host_bits_are_zero(ip: IpAddr, prefix_len: u8) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if prefix_len >= 32 {
+                true
+            } else if prefix_len == 0 {
+                u32::from(v4) == 0
+            } else {
+                let host_mask = !(!0u32 << (32 - prefix_len));
+                (u32::from(v4) & host_mask) == 0
+            }
+        }
+        IpAddr::V6(v6) => {
+            if prefix_len >= 128 {
+                true
+            } else if prefix_len == 0 {
+                u128::from(v6) == 0
+            } else {
+                let host_mask = !(!0u128 << (128 - prefix_len));
+                (u128::from(v6) & host_mask) == 0
+            }
+        }
+    }
 }
 
 fn decode_addr_list(mut body: &[u8], require_nonzero_req_id: bool) -> Result<Vec<AssignedAddress>> {
@@ -155,7 +196,9 @@ fn decode_addr_list(mut body: &[u8], require_nonzero_req_id: bool) -> Result<Vec
         let (request_id, n) = decode_varint(body)
             .ok_or_else(|| Error::Capsule("truncated request_id".into()))?;
         if require_nonzero_req_id && request_id == 0 {
-            return Err(Error::Capsule("ADDRESS_REQUEST request_id must be non-zero".into()));
+            return Err(Error::Capsule(
+                "ADDRESS_REQUEST request_id must be non-zero".into(),
+            ));
         }
         body = &body[n..];
         let ver = *body
@@ -187,6 +230,11 @@ fn decode_addr_list(mut body: &[u8], require_nonzero_req_id: bool) -> Result<Vec
         if prefix_len > max_bits {
             return Err(Error::Capsule("prefix length exceeds address width".into()));
         }
+        if !host_bits_are_zero(ip, prefix_len) {
+            return Err(Error::Capsule(
+                "non-zero host bits in RFC 9484 address prefix".into(),
+            ));
+        }
         out.push(AssignedAddress {
             request_id,
             ip,
@@ -198,6 +246,8 @@ fn decode_addr_list(mut body: &[u8], require_nonzero_req_id: bool) -> Result<Vec
 
 fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
     let mut out = Vec::new();
+    let mut seen_v4: Vec<(u32, u32, u8)> = Vec::new();
+    let mut seen_v6: Vec<(u128, u128, u8)> = Vec::new();
     while !body.is_empty() {
         if out.len() >= MAX_ITEMS_PER_CAPSULE {
             return Err(Error::Capsule("too many routes in capsule".into()));
@@ -213,6 +263,26 @@ fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
                 let e = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
                 let proto = body[8];
                 body = &body[9..];
+                let s_u32 = u32::from(s);
+                let e_u32 = u32::from(e);
+                if s_u32 > e_u32 {
+                    return Err(Error::Capsule("invalid ipv4 route range: start > end".into()));
+                }
+                if let Some(&(ps, pe, pp)) = seen_v4.last() {
+                    if (s_u32, e_u32, proto) <= (ps, pe, pp) {
+                        return Err(Error::Capsule(
+                            "unsorted or duplicate ipv4 route range".into(),
+                        ));
+                    }
+                }
+                for &(ps, pe, pp) in &seen_v4 {
+                    let overlaps = s_u32 <= pe && ps <= e_u32;
+                    let proto_conflicts = pp == 0 || proto == 0 || pp == proto;
+                    if overlaps && proto_conflicts {
+                        return Err(Error::Capsule("overlapping ipv4 route ranges".into()));
+                    }
+                }
+                seen_v4.push((s_u32, e_u32, proto));
                 out.push(IpRoute {
                     start_ip: IpAddr::V4(s),
                     end_ip: IpAddr::V4(e),
@@ -223,15 +293,37 @@ fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
                 if body.len() < 33 {
                     return Err(Error::Capsule("truncated ipv6 route".into()));
                 }
-                let mut s = [0u8; 16];
-                let mut e = [0u8; 16];
-                s.copy_from_slice(&body[..16]);
-                e.copy_from_slice(&body[16..32]);
+                let mut s_oct = [0u8; 16];
+                let mut e_oct = [0u8; 16];
+                s_oct.copy_from_slice(&body[..16]);
+                e_oct.copy_from_slice(&body[16..32]);
+                let s = Ipv6Addr::from(s_oct);
+                let e = Ipv6Addr::from(e_oct);
                 let proto = body[32];
                 body = &body[33..];
+                let s_u128 = u128::from(s);
+                let e_u128 = u128::from(e);
+                if s_u128 > e_u128 {
+                    return Err(Error::Capsule("invalid ipv6 route range: start > end".into()));
+                }
+                if let Some(&(ps, pe, pp)) = seen_v6.last() {
+                    if (s_u128, e_u128, proto) <= (ps, pe, pp) {
+                        return Err(Error::Capsule(
+                            "unsorted or duplicate ipv6 route range".into(),
+                        ));
+                    }
+                }
+                for &(ps, pe, pp) in &seen_v6 {
+                    let overlaps = s_u128 <= pe && ps <= e_u128;
+                    let proto_conflicts = pp == 0 || proto == 0 || pp == proto;
+                    if overlaps && proto_conflicts {
+                        return Err(Error::Capsule("overlapping ipv6 route ranges".into()));
+                    }
+                }
+                seen_v6.push((s_u128, e_u128, proto));
                 out.push(IpRoute {
-                    start_ip: IpAddr::V6(Ipv6Addr::from(s)),
-                    end_ip: IpAddr::V6(Ipv6Addr::from(e)),
+                    start_ip: IpAddr::V6(s),
+                    end_ip: IpAddr::V6(e),
                     ip_protocol: proto,
                 });
             }

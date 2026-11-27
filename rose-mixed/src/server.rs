@@ -1,14 +1,14 @@
 use crate::{Dialer, Endpoint, Error, Result};
-use rose_core::{with_optional_timeout, DefaultDialer};
+use rose_core::DefaultDialer;
 use rose_http::{HttpProxyServer, HttpUser};
 use rose_socks::{SocksServer, SocksUser};
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -53,7 +53,7 @@ pub struct ServerConfig {
     pub tls: Option<rose_core::TlsConfig>,
     /// Optional custom async dialer / destination policy hook.
     pub dialer: Option<Arc<dyn Dialer>>,
-    /// Timeout applied to TLS handshake, first-byte sniff, and protocol handshakes (default: 10s).
+    /// Single overall timeout covering TLS handshake, first-byte sniff, and protocol handshake (default: 10s).
     pub handshake_timeout: Option<Duration>,
     /// Optional TCP connect timeout for the default dialer.
     pub connect_timeout: Option<Duration>,
@@ -120,6 +120,7 @@ struct ServerState {
     tls: Option<rose_core::TlsConfig>,
     handshake_timeout: Option<Duration>,
     limiter: Option<Arc<Semaphore>>,
+    update_lock: Mutex<()>,
 }
 
 /// Async Tokio Mixed inbound proxy server (SOCKS4/4a + SOCKS5 + HTTP/HTTPS).
@@ -180,6 +181,7 @@ impl MixedServer {
                 tls: config.tls,
                 handshake_timeout: config.handshake_timeout,
                 limiter,
+                update_lock: Mutex::new(()),
             }),
         })
     }
@@ -187,6 +189,11 @@ impl MixedServer {
     /// Atomically updates the user list for both SOCKS5 and HTTP handlers.
     pub fn update_users(&self, users: Vec<MixedUser>) -> Result<()> {
         validate_users(&users)?;
+        let _guard = self
+            .state
+            .update_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let socks_users: Vec<SocksUser> = users
             .iter()
             .map(|u| SocksUser::new(u.username.clone(), u.password.clone()))
@@ -226,6 +233,7 @@ impl MixedServer {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let server = self.clone();
             tokio::spawn(async move {
                 let _ = server.serve_connection_with_permit(stream, permit).await;
@@ -235,27 +243,67 @@ impl MixedServer {
 
     /// Serves a single accepted TCP connection (with optional TLS 1.3).
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        let _ = client.set_nodelay(true);
         self.serve_connection_with_permit(client, None).await
     }
 
     async fn serve_connection_with_permit(
         &self,
-        client: TcpStream,
+        mut client: TcpStream,
         permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<()> {
         let peer = client.peer_addr().ok();
         let local = client.local_addr().ok();
+        let deadline = self.state.handshake_timeout.map(|d| Instant::now() + d);
+
         #[cfg(feature = "tls")]
         if let Some(tls_cfg) = &self.state.tls {
-            let tls_stream = with_optional_timeout(self.state.handshake_timeout, async {
+            let tls_stream = with_deadline(deadline, async {
                 rose_core::tls::server_handshake(client, tls_cfg)
                     .await
                     .map_err(Error::from)
             })
             .await?;
-            return self.serve_io_with_permit(tls_stream, peer, local, permit).await;
+            return self
+                .serve_io_with_deadline(tls_stream, peer, local, permit, deadline)
+                .await;
         }
-        self.serve_io_with_permit(client, peer, local, permit).await
+
+        // Fast lock-free path for plain TCP connections (avoids BiLock on SOCKS)
+        let mut first = [0u8; 1];
+        with_deadline(deadline, async {
+            client.read_exact(&mut first).await.map_err(Error::from)
+        })
+        .await?;
+
+        match first[0] {
+            VER_SOCKS4 | VER_SOCKS5 => {
+                let remaining = remaining_until(deadline)?;
+                let _permit = permit;
+                let (r, w) = client.into_split();
+                let reader = PrefixedReader {
+                    prefix: Some(first[0]),
+                    inner: r,
+                };
+                self.state
+                    .socks
+                    .serve_stream_with_timeout(peer, local, reader, w, remaining)
+                    .await
+                    .map_err(Error::from)
+            }
+            _ => {
+                let remaining = remaining_until(deadline)?;
+                let prefixed = PrefixedStream {
+                    prefix: Some(first[0]),
+                    inner: client,
+                };
+                self.state
+                    .http
+                    .serve_io_with_permit_and_timeout(prefixed, peer, permit, remaining)
+                    .await
+                    .map_err(Error::from)
+            }
+        }
     }
 
     /// Serves a mixed SOCKS / HTTP session over an arbitrary async stream.
@@ -268,21 +316,24 @@ impl MixedServer {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_io_with_permit(io, peer, local, None).await
+        let deadline = self.state.handshake_timeout.map(|d| Instant::now() + d);
+        self.serve_io_with_deadline(io, peer, local, None, deadline)
+            .await
     }
 
-    async fn serve_io_with_permit<IO>(
+    async fn serve_io_with_deadline<IO>(
         &self,
         mut io: IO,
         peer: Option<SocketAddr>,
         local: Option<SocketAddr>,
         permit: Option<Arc<OwnedSemaphorePermit>>,
+        deadline: Option<Instant>,
     ) -> Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut first = [0u8; 1];
-        with_optional_timeout(self.state.handshake_timeout, async {
+        with_deadline(deadline, async {
             io.read_exact(&mut first).await.map_err(Error::from)
         })
         .await?;
@@ -294,21 +345,74 @@ impl MixedServer {
 
         match first[0] {
             VER_SOCKS4 | VER_SOCKS5 => {
+                let remaining = remaining_until(deadline)?;
                 let _permit = permit;
                 let (reader, writer) = tokio::io::split(prefixed);
                 self.state
                     .socks
-                    .serve_stream(peer, local, reader, writer)
+                    .serve_stream_with_timeout(peer, local, reader, writer, remaining)
                     .await
                     .map_err(Error::from)
             }
-            _ => self
-                .state
-                .http
-                .serve_io_with_permit(prefixed, peer, permit)
-                .await
-                .map_err(Error::from),
+            _ => {
+                let remaining = remaining_until(deadline)?;
+                self.state
+                    .http
+                    .serve_io_with_permit_and_timeout(prefixed, peer, permit, remaining)
+                    .await
+                    .map_err(Error::from)
+            }
         }
+    }
+}
+
+fn remaining_until(deadline: Option<Instant>) -> Result<Option<Duration>> {
+    match deadline {
+        None => Ok(None),
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                Err(Error::Io(io::Error::from(io::ErrorKind::TimedOut)))
+            } else {
+                Ok(Some(dl - now))
+            }
+        }
+    }
+}
+
+async fn with_deadline<T, F>(deadline: Option<Instant>, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match remaining_until(deadline)? {
+        Some(rem) => match tokio::time::timeout(rem, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(Error::Io(io::Error::from(io::ErrorKind::TimedOut))),
+        },
+        None => fut.await,
+    }
+}
+
+struct PrefixedReader<R> {
+    prefix: Option<u8>,
+    inner: R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(byte) = self.prefix.take() {
+            if buf.remaining() == 0 {
+                self.prefix = Some(byte);
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&[byte]);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 

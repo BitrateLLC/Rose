@@ -1,6 +1,7 @@
 //! Minimal RFC 9114 HTTP/3 + RFC 9204 QPACK + RFC 9220 Extended CONNECT + RFC 9297 Datagram codec.
 
 use crate::{Error, Result};
+use std::sync::OnceLock;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) const FRAME_DATA: u64 = 0x00;
@@ -17,12 +18,18 @@ pub(crate) const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 pub(crate) const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 
 pub(crate) const MAX_HEADERS_FRAME_LEN: usize = 64 * 1024;
+pub(crate) const MAX_SETTINGS_FRAME_LEN: usize = 16 * 1024;
 
 pub(crate) fn is_grease(v: u64) -> bool {
     v >= 0x21 && (v - 0x21) % 0x1f == 0
 }
 
-pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) {
+pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) -> Result<()> {
+    if val >= (1u64 << 62) {
+        return Err(Error::Http3(format!(
+            "QUIC varint value {val} exceeds maximum 2^62 - 1"
+        )));
+    }
     if val < (1 << 6) {
         out.push(val as u8);
     } else if val < (1 << 14) {
@@ -35,6 +42,7 @@ pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) {
         let v = val | 0xC000_0000_0000_0000;
         out.extend_from_slice(&v.to_be_bytes());
     }
+    Ok(())
 }
 
 pub(crate) fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
@@ -67,6 +75,48 @@ pub(crate) async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<
     Ok(val)
 }
 
+/// Discards `len` bytes from `reader` using a small fixed stack buffer (zero heap alloc).
+pub(crate) async fn discard_bytes<R: AsyncRead + Unpin>(reader: &mut R, mut len: usize) -> Result<()> {
+    let mut scratch = [0u8; 512];
+    while len > 0 {
+        let take = len.min(scratch.len());
+        reader.read_exact(&mut scratch[..take]).await?;
+        len -= take;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PeerSettings {
+    pub(crate) h3_datagram: bool,
+}
+
+/// Parses an RFC 9114 `SETTINGS` frame payload, validating duplicate IDs and RFC 9297 `SETTINGS_H3_DATAGRAM`.
+pub(crate) fn parse_settings_frame(mut payload: &[u8]) -> Result<PeerSettings> {
+    let mut out = PeerSettings::default();
+    let mut seen_ids = Vec::new();
+    while !payload.is_empty() {
+        let (id, n1) = decode_varint(payload)
+            .ok_or_else(|| Error::Http3("truncated SETTINGS identifier".into()))?;
+        payload = &payload[n1..];
+        let (val, n2) = decode_varint(payload)
+            .ok_or_else(|| Error::Http3("truncated SETTINGS value".into()))?;
+        payload = &payload[n2..];
+        if seen_ids.contains(&id) {
+            return Err(Error::Http3(format!("duplicate SETTINGS id 0x{id:x}")));
+        }
+        seen_ids.push(id);
+        if id == SETTINGS_H3_DATAGRAM {
+            match val {
+                0 => out.h3_datagram = false,
+                1 => out.h3_datagram = true,
+                _ => return Err(Error::Http3("invalid SETTINGS_H3_DATAGRAM value".into())),
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn encode_server_settings_stream() -> Vec<u8> {
     let mut payload = Vec::new();
     for (id, val) in [
@@ -75,36 +125,32 @@ pub(crate) fn encode_server_settings_stream() -> Vec<u8> {
         (SETTINGS_ENABLE_CONNECT_PROTOCOL, 1u64),
         (SETTINGS_H3_DATAGRAM, 1u64),
     ] {
-        encode_varint(id, &mut payload);
-        encode_varint(val, &mut payload);
+        encode_varint(id, &mut payload).expect("constant SETTINGS id < 2^62");
+        encode_varint(val, &mut payload).expect("constant SETTINGS val < 2^62");
     }
     let mut out = Vec::with_capacity(16 + payload.len());
-    encode_varint(UNI_CONTROL, &mut out);
-    encode_varint(FRAME_SETTINGS, &mut out);
-    encode_varint(payload.len() as u64, &mut out);
+    encode_varint(UNI_CONTROL, &mut out).expect("constant UNI_CONTROL < 2^62");
+    encode_varint(FRAME_SETTINGS, &mut out).expect("constant FRAME_SETTINGS < 2^62");
+    encode_varint(payload.len() as u64, &mut out).expect("SETTINGS payload len < 2^62");
     out.extend_from_slice(&payload);
     out
 }
 
-pub(crate) fn encode_h3_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_h3_frame(frame_type: u64, payload: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(16 + payload.len());
-    encode_varint(frame_type, &mut out);
-    encode_varint(payload.len() as u64, &mut out);
+    encode_varint(frame_type, &mut out)?;
+    encode_varint(payload.len() as u64, &mut out)?;
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
-/// Encodes an HTTP/3 response `HEADERS` frame using literal QPACK fields (zero dynamic table).
 pub(crate) fn encode_response_headers(status: u16, extra_headers: &[(&str, &str)]) -> Vec<u8> {
     let mut block = Vec::with_capacity(64);
-    // Required Insert Count = 0, Delta Base = 0
     block.push(0x00);
     block.push(0x00);
-
-    // :status
     match status {
-        200 => block.push(0xc0 | 25), // static index 25 (:status 200)
-        404 => block.push(0xc0 | 27), // static index 27 (:status 404)
+        200 => block.push(0xc0 | 25),
+        404 => block.push(0xc0 | 27),
         _ => {
             let s = status.to_string();
             encode_qpack_literal(&mut block, ":status", &s);
@@ -113,10 +159,9 @@ pub(crate) fn encode_response_headers(status: u16, extra_headers: &[(&str, &str)
     for &(name, value) in extra_headers {
         encode_qpack_literal(&mut block, name, value);
     }
-    encode_h3_frame(FRAME_HEADERS, &block)
+    encode_h3_frame(FRAME_HEADERS, &block).expect("response HEADERS frame len < 2^62")
 }
 
-/// Encodes an HTTP/3 Extended CONNECT request `HEADERS` frame (for tests/clients).
 #[cfg(test)]
 pub(crate) fn encode_request_headers(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut block = Vec::with_capacity(128);
@@ -125,11 +170,10 @@ pub(crate) fn encode_request_headers(headers: &[(&str, &str)]) -> Vec<u8> {
     for &(name, value) in headers {
         encode_qpack_literal(&mut block, name, value);
     }
-    encode_h3_frame(FRAME_HEADERS, &block)
+    encode_h3_frame(FRAME_HEADERS, &block).expect("request HEADERS frame len < 2^62")
 }
 
 fn encode_qpack_literal(out: &mut Vec<u8>, name: &str, value: &str) {
-    // Literal Field Line With Literal Name: 001 N H NameLen(3+) ... H ValueLen(7+) ...
     let nb = name.as_bytes();
     encode_prefixed_int(out, 0x20, 3, nb.len() as u64);
     out.extend_from_slice(nb);
@@ -153,28 +197,32 @@ fn encode_prefixed_int(out: &mut Vec<u8>, first_mask: u8, prefix_bits: u8, mut v
     }
 }
 
-/// Decodes a QPACK Header Block (static table + literal + Huffman) into `(name, value)` pairs.
 pub(crate) fn decode_qpack_header_block(buf: &[u8]) -> Result<Vec<(String, String)>> {
     let mut pos = 0usize;
     let (ric, n1) = decode_prefixed_int(buf, 8)
         .ok_or_else(|| Error::Http3("truncated QPACK Required Insert Count".into()))?;
-    pos = pos.checked_add(n1).ok_or_else(|| Error::Http3("overflow".into()))?;
+    pos = pos
+        .checked_add(n1)
+        .ok_or_else(|| Error::Http3("overflow".into()))?;
     if ric != 0 {
         return Err(Error::Http3("QPACK dynamic table not supported".into()));
     }
     let (_delta, n2) = decode_prefixed_int(&buf[pos..], 7)
         .ok_or_else(|| Error::Http3("truncated QPACK Delta Base".into()))?;
-    pos = pos.checked_add(n2).ok_or_else(|| Error::Http3("overflow".into()))?;
+    pos = pos
+        .checked_add(n2)
+        .ok_or_else(|| Error::Http3("overflow".into()))?;
 
     let mut headers = Vec::new();
     while pos < buf.len() {
         let b = buf[pos];
         if (b & 0x80) != 0 {
-            // Indexed Field Line: 1 T Index(6+)
             let is_static = (b & 0x40) != 0;
             let (idx, n) = decode_prefixed_int(&buf[pos..], 6)
                 .ok_or_else(|| Error::Http3("invalid QPACK indexed field".into()))?;
-            pos = pos.checked_add(n).ok_or_else(|| Error::Http3("overflow".into()))?;
+            pos = pos
+                .checked_add(n)
+                .ok_or_else(|| Error::Http3("overflow".into()))?;
             if !is_static {
                 return Err(Error::Http3("dynamic table index unsupported".into()));
             }
@@ -185,11 +233,12 @@ pub(crate) fn decode_qpack_header_block(buf: &[u8]) -> Result<Vec<(String, Strin
                 .ok_or_else(|| Error::Http3(format!("invalid static index {idx}")))?;
             headers.push(((*name).to_string(), (*val).to_string()));
         } else if (b & 0x40) != 0 {
-            // Literal Field Line With Name Reference: 01 N T NameIndex(4+)
             let is_static = (b & 0x10) != 0;
             let (idx, n) = decode_prefixed_int(&buf[pos..], 4)
                 .ok_or_else(|| Error::Http3("invalid QPACK name ref".into()))?;
-            pos = pos.checked_add(n).ok_or_else(|| Error::Http3("overflow".into()))?;
+            pos = pos
+                .checked_add(n)
+                .ok_or_else(|| Error::Http3("overflow".into()))?;
             if !is_static {
                 return Err(Error::Http3("dynamic table name ref unsupported".into()));
             }
@@ -199,14 +248,19 @@ pub(crate) fn decode_qpack_header_block(buf: &[u8]) -> Result<Vec<(String, Strin
                 .get(idx_usize)
                 .ok_or_else(|| Error::Http3(format!("invalid static index {idx}")))?;
             let (val, vn) = decode_qpack_string(&buf[pos..], 7)?;
-            pos = pos.checked_add(vn).ok_or_else(|| Error::Http3("overflow".into()))?;
+            pos = pos
+                .checked_add(vn)
+                .ok_or_else(|| Error::Http3("overflow".into()))?;
             headers.push(((*name).to_string(), val));
         } else if (b & 0x20) != 0 {
-            // Literal Field Line With Literal Name: 001 N H NameLen(3+)
             let (name, nn) = decode_qpack_string(&buf[pos..], 3)?;
-            pos = pos.checked_add(nn).ok_or_else(|| Error::Http3("overflow".into()))?;
+            pos = pos
+                .checked_add(nn)
+                .ok_or_else(|| Error::Http3("overflow".into()))?;
             let (val, vn) = decode_qpack_string(&buf[pos..], 7)?;
-            pos = pos.checked_add(vn).ok_or_else(|| Error::Http3("overflow".into()))?;
+            pos = pos
+                .checked_add(vn)
+                .ok_or_else(|| Error::Http3("overflow".into()))?;
             headers.push((name.to_ascii_lowercase(), val));
         } else {
             return Err(Error::Http3(format!("unsupported QPACK opcode 0x{b:02x}")));
@@ -257,7 +311,7 @@ fn decode_qpack_string(buf: &[u8], prefix_bits: u8) -> Result<(String, usize)> {
     }
     let raw = &buf[consumed..end];
     let bytes = if huffman {
-        huffman_decode(raw)?
+        huffman_decode_trie(raw)?
     } else {
         raw.to_vec()
     };
@@ -266,7 +320,6 @@ fn decode_qpack_string(buf: &[u8], prefix_bits: u8) -> Result<(String, usize)> {
     Ok((s, end))
 }
 
-// RFC 9204 Appendix A static table (indices 0..99)
 const QPACK_STATIC: &[(&str, &str)] = &[
     (":authority", ""),
     (":path", "/"),
@@ -369,7 +422,6 @@ const QPACK_STATIC: &[(&str, &str)] = &[
     ("x-frame-options", "sameorigin"),
 ];
 
-// RFC 7541 Appendix B Huffman table (code, bit_len) for bytes 0..=255
 const HUFFMAN_TABLE: [(u32, u8); 256] = [
     (0x1ff8, 13), (0x7fffd8, 23), (0xfffffe2, 28), (0xfffffe3, 28), (0xfffffe4, 28), (0xfffffe5, 28),
     (0xfffffe6, 28), (0xfffffe7, 28), (0xfffffe8, 28), (0xffffea, 24), (0x3ffffffc, 30), (0xfffffe9, 28),
@@ -416,37 +468,72 @@ const HUFFMAN_TABLE: [(u32, u8); 256] = [
     (0x7ffffee, 27), (0x7ffffef, 27), (0x7fffff0, 27), (0x3ffffee, 26),
 ];
 
-fn huffman_decode(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 2);
-    let mut acc: u64 = 0;
-    let mut bits: u8 = 0;
-    for &byte in input {
-        acc = (acc << 8) | (byte as u64);
-        bits += 8;
-        while bits >= 5 {
-            let mut matched = false;
-            for (sym, &(code, len)) in HUFFMAN_TABLE.iter().enumerate() {
-                if len <= bits {
-                    let shift = bits - len;
-                    let candidate = ((acc >> shift) & ((1u64 << len) - 1)) as u32;
-                    if candidate == code {
-                        out.push(sym as u8);
-                        bits -= len;
-                        acc &= (1u64 << bits).wrapping_sub(1);
-                        matched = true;
-                        break;
-                    }
+#[derive(Clone, Copy)]
+struct HuffNode {
+    children: [u16; 2],
+    sym: Option<u8>,
+}
+
+fn huffman_trie() -> &'static [HuffNode] {
+    static TRIE: OnceLock<Vec<HuffNode>> = OnceLock::new();
+    TRIE.get_or_init(|| {
+        let mut nodes = vec![HuffNode {
+            children: [0, 0],
+            sym: None,
+        }];
+        for (sym, &(code, len)) in HUFFMAN_TABLE.iter().enumerate() {
+            let mut cur = 0usize;
+            for bit_idx in (0..len).rev() {
+                let bit = ((code >> bit_idx) & 1) as usize;
+                let next = nodes[cur].children[bit] as usize;
+                if next == 0 {
+                    let new_idx = nodes.len() as u16;
+                    nodes.push(HuffNode {
+                        children: [0, 0],
+                        sym: None,
+                    });
+                    nodes[cur].children[bit] = new_idx;
+                    cur = new_idx as usize;
+                } else {
+                    cur = next;
                 }
             }
-            if !matched {
-                if bits > 30 {
-                    return Err(Error::Http3("invalid Huffman sequence".into()));
-                }
-                break;
+            nodes[cur].sym = Some(sym as u8);
+        }
+        nodes
+    })
+}
+
+/// O(bits) binary-trie Huffman decoder per RFC 7541 Appendix B.
+fn huffman_decode_trie(input: &[u8]) -> Result<Vec<u8>> {
+    let trie = huffman_trie();
+    let mut out = Vec::with_capacity(input.len() * 2);
+    let mut node = 0usize;
+    let mut pending_bits: u8 = 0;
+    let mut pending_all_ones = true;
+
+    for &byte in input {
+        for shift in (0..8).rev() {
+            let bit = ((byte >> shift) & 1) as usize;
+            let next = trie[node].children[bit] as usize;
+            if next == 0 {
+                return Err(Error::Http3("invalid Huffman sequence".into()));
+            }
+            node = next;
+            pending_bits += 1;
+            if bit == 0 {
+                pending_all_ones = false;
+            }
+            if let Some(sym) = trie[node].sym {
+                out.push(sym);
+                node = 0;
+                pending_bits = 0;
+                pending_all_ones = true;
             }
         }
     }
-    if bits > 7 || (bits > 0 && acc != (1u64 << bits) - 1) {
+
+    if pending_bits > 7 || (pending_bits > 0 && !pending_all_ones) {
         return Err(Error::Http3("invalid Huffman padding".into()));
     }
     Ok(out)

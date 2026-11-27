@@ -53,8 +53,8 @@ impl Segment {
         }
     }
 
-    pub(crate) fn is_terminate(&self) -> bool {
-        matches!(self, Self::Terminate { .. })
+    pub(crate) fn is_data(&self) -> bool {
+        matches!(self, Self::Data { .. })
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
@@ -128,11 +128,20 @@ impl Segment {
     }
 }
 
-/// Parses all packed Xray-core mKCP segments from one decrypted UDP packet.
-pub(crate) fn parse_segments(mut buf: &[u8]) -> Vec<Segment> {
+/// Parses packed Xray-core mKCP segments from one decrypted UDP packet, enforcing
+/// `data_len <= max_data_len` and uniform `conv` across all segments in the packet.
+pub(crate) fn parse_segments(mut buf: &[u8], max_data_len: usize) -> Vec<Segment> {
     let mut out = Vec::new();
+    let mut expected_conv: Option<u16> = None;
     while buf.len() >= 4 {
         let conv = u16::from_be_bytes([buf[0], buf[1]]);
+        if let Some(first) = expected_conv {
+            if conv != first {
+                break;
+            }
+        } else {
+            expected_conv = Some(conv);
+        }
         let cmd = buf[2];
         let opt = buf[3];
         buf = &buf[4..];
@@ -146,7 +155,7 @@ pub(crate) fn parse_segments(mut buf: &[u8]) -> Vec<Segment> {
                 let sending_next = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 let data_len = u16::from_be_bytes([buf[12], buf[13]]) as usize;
                 buf = &buf[14..];
-                if buf.len() < data_len {
+                if data_len > max_data_len || buf.len() < data_len {
                     break;
                 }
                 let payload = Bytes::copy_from_slice(&buf[..data_len]);
@@ -169,7 +178,7 @@ pub(crate) fn parse_segments(mut buf: &[u8]) -> Vec<Segment> {
                 let timestamp = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 let count = buf[12] as usize;
                 buf = &buf[13..];
-                if buf.len() < count * 4 {
+                if count > ACK_NUMBER_LIMIT || buf.len() < count * 4 {
                     break;
                 }
                 let mut numbers = Vec::with_capacity(count);

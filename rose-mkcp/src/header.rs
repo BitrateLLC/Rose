@@ -34,13 +34,15 @@ pub(crate) enum HeaderCodec {
     Wireguard,
     Dns {
         template: Vec<u8>,
+        txid: AtomicU16,
     },
 }
 
 impl HeaderCodec {
     pub(crate) fn from_config(cfg: &MkcpHeader) -> Result<Self> {
         let mut rnd = [0u8; 8];
-        let _ = getrandom::getrandom(&mut rnd);
+        getrandom::getrandom(&mut rnd)
+            .map_err(|e| Error::InvalidConfig(format!("OS RNG failed for mKCP header: {e}")))?;
         let r0 = u16::from_be_bytes([rnd[0], rnd[1]]);
         let r1 = u16::from_be_bytes([rnd[2], rnd[3]]);
         let r2 = u32::from_be_bytes([rnd[4], rnd[5], rnd[6], rnd[7]]);
@@ -63,6 +65,7 @@ impl HeaderCodec {
             MkcpHeader::Wireguard => Self::Wireguard,
             MkcpHeader::Dns { domain } => Self::Dns {
                 template: build_dns_header(domain)?,
+                txid: AtomicU16::new(r0),
             },
         })
     }
@@ -72,7 +75,7 @@ impl HeaderCodec {
             Self::None => 0,
             Self::Srtp { .. } | Self::Utp { .. } | Self::Wireguard => 4,
             Self::WechatVideo { .. } | Self::Dtls { .. } => 13,
-            Self::Dns { template } => template.len(),
+            Self::Dns { template, .. } => template.len(),
         }
     }
 
@@ -128,11 +131,10 @@ impl HeaderCodec {
             Self::Wireguard => {
                 out[0..4].copy_from_slice(&[0x04, 0x00, 0x00, 0x00]);
             }
-            Self::Dns { template } => {
+            Self::Dns { template, txid } => {
                 out[..sz].copy_from_slice(template);
-                let mut txid = [0u8; 2];
-                let _ = getrandom::getrandom(&mut txid);
-                out[0..2].copy_from_slice(&txid);
+                let id = txid.fetch_add(1, Ordering::Relaxed);
+                out[0..2].copy_from_slice(&id.to_be_bytes());
             }
         }
         out[sz..].copy_from_slice(payload);

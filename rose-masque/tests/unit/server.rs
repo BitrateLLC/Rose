@@ -79,6 +79,15 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
         .await
         .unwrap();
 
+    // Send client HTTP/3 Control Stream advertising SETTINGS_H3_DATAGRAM = 1 (RFC 9297 §2.1.1)
+    let mut cli_ctrl = conn.open_uni().await.unwrap();
+    cli_ctrl
+        .write_all(&encode_server_settings_stream())
+        .await
+        .unwrap();
+    // Brief yield so server processes client SETTINGS before datagram test
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
     let auth_hdr = format!("Basic {}", Base64::encode_string(b"bob:masquepass"));
 
     // 1. RFC 9298 connect-udp test
@@ -107,8 +116,8 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
 
         // Send HTTP/3 QUIC Datagram: [qsid][context_id=0][payload]
         let mut dg = Vec::new();
-        encode_varint(qsid, &mut dg);
-        encode_varint(0, &mut dg);
+        encode_varint(qsid, &mut dg).unwrap();
+        encode_varint(0, &mut dg).unwrap();
         dg.extend_from_slice(b"hello masque udp");
         conn.send_datagram(Bytes::from(dg)).unwrap();
 
@@ -150,7 +159,7 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
 
         // Read ADDRESS_ASSIGN capsule in first DATA frame
         let data = read_next_data_frame(&mut recv).await.unwrap().unwrap();
-        let (cap, _) = Capsule::decode(&data).unwrap();
+        let (cap, _) = Capsule::decode(&data).unwrap().unwrap();
         match cap {
             Capsule::AddressAssign(addrs) => {
                 assert_eq!(addrs.len(), 1);
@@ -163,8 +172,8 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
         // Send a fake IPv4 packet over QUIC Datagram and verify echo back
         let fake_ip_pkt = b"\x45\x00\x00\x1cFAKE_IP_PACKET_DATA_12345678";
         let mut dg = Vec::new();
-        encode_varint(qsid, &mut dg);
-        encode_varint(0, &mut dg);
+        encode_varint(qsid, &mut dg).unwrap();
+        encode_varint(0, &mut dg).unwrap();
         dg.extend_from_slice(fake_ip_pkt);
         conn.send_datagram(Bytes::from(dg)).unwrap();
 
@@ -182,4 +191,38 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
 
     conn.close(0u32.into(), b"done");
     srv_task.abort();
+}
+
+#[test]
+fn masque_auth_handles_multibyte_utf8_and_capsule_varint_overflow_returns_err() {
+    let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa4; 32]);
+    let tls = TlsConfig {
+        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        signing_key: crate::ServerSigningKey::Ed25519(ed_key),
+        alpn: vec!["h3".into()],
+        server_names: vec!["localhost".into()],
+    };
+    let cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), tls)
+        .with_users(vec![MasqueUser::new("bob", "secret")]);
+    let server = MasqueServer::new(cfg).unwrap();
+
+    // Multibyte UTF-8 crossing byte index 6 ("aaaaaé" has 'é' at bytes 5..7) must NOT panic!
+    let bad_headers = vec![
+        ("authorization".to_string(), "aaaaaé".to_string()),
+        (
+            "proxy-authorization".to_string(),
+            format!("Basic {}", Base64::encode_string(b"bob:secret")),
+        ),
+    ];
+    assert_eq!(
+        server.state.authenticate(&bad_headers),
+        Ok(Some("bob".to_string()))
+    );
+
+    // Varint >= 2^62 in public Capsule::encode must return Err instead of panicking!
+    let huge = Capsule::Unknown {
+        capsule_type: 1u64 << 62,
+        payload: vec![1, 2, 3],
+    };
+    assert!(huge.encode().is_err());
 }

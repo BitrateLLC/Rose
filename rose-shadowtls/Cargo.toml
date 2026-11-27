@@ -12,6 +12,7 @@ categories = ["network-programming", "asynchronous"]
 bytes = "1"
 rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
 sha2 = "0.10"
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 

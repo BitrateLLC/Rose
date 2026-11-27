@@ -1,6 +1,6 @@
 use crate::http_obfs::{accept_http_obfs, HttpObfsStream};
 use crate::tls_obfs::{accept_tls_obfs, TlsObfsStream};
-use crate::{Endpoint, Result};
+use crate::{Endpoint, Error, Result};
 use rose_core::with_optional_timeout;
 use std::future::Future;
 use std::io;
@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 mod tests;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObfsMode {
@@ -39,14 +40,14 @@ impl ServerConfig {
             listen,
             mode,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
-            max_connections: None,
+            max_connections: Some(DEFAULT_MAX_CONNECTIONS),
         }
     }
 }
 
 enum ObfsStreamInner<IO> {
     Http(HttpObfsStream<IO>),
-    Tls(TlsObfsStream),
+    Tls(TlsObfsStream<IO>),
 }
 
 /// Unwrapped bidirectional stream returned by [`ObfsServer`].
@@ -115,18 +116,23 @@ pub struct ObfsServer {
 }
 
 impl ObfsServer {
-    pub fn new(config: ServerConfig) -> Self {
+    pub fn new(config: ServerConfig) -> Result<Self> {
+        if config.max_connections == Some(0) {
+            return Err(Error::InvalidConfig(
+                "max_connections must be greater than zero".into(),
+            ));
+        }
         let limiter = config
             .max_connections
-            .map(|limit| Arc::new(Semaphore::new(limit.max(1))));
-        Self {
+            .map(|limit| Arc::new(Semaphore::new(limit)));
+        Ok(Self {
             state: Arc::new(ServerState {
                 listen: config.listen,
                 mode: config.mode,
                 handshake_timeout: config.handshake_timeout,
                 limiter,
             }),
-        }
+        })
     }
 
     pub async fn run<F, Fut>(&self, handler: F) -> Result<()>
@@ -163,6 +169,7 @@ impl ObfsServer {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let server = self.clone();
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
@@ -175,6 +182,7 @@ impl ObfsServer {
     }
 
     pub async fn accept_connection(&self, stream: TcpStream) -> Result<ObfsStream<TcpStream>> {
+        let _ = stream.set_nodelay(true);
         let peer = stream.peer_addr().ok();
         self.accept_stream(stream, peer).await
     }
@@ -185,15 +193,13 @@ impl ObfsServer {
         peer: Option<SocketAddr>,
     ) -> Result<ObfsStream<IO>>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin,
     {
         let inner = with_optional_timeout(self.state.handshake_timeout, async {
             match self.state.mode {
-                ObfsMode::Http => {
-                    Ok::<ObfsStreamInner<IO>, crate::Error>(ObfsStreamInner::Http(
-                        accept_http_obfs(io).await?,
-                    ))
-                }
+                ObfsMode::Http => Ok::<ObfsStreamInner<IO>, crate::Error>(
+                    ObfsStreamInner::Http(accept_http_obfs(io).await?),
+                ),
                 ObfsMode::Tls => Ok(ObfsStreamInner::Tls(accept_tls_obfs(io).await?)),
             }
         })

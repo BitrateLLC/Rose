@@ -3,33 +3,49 @@ use base64ct::{Base64, Encoding};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 const MAX_HEADER_LEN: usize = 16 * 1024;
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Server-side `simple-obfs` HTTP transport handshake.
 ///
-/// Parses the client's fake HTTP request (extracting any payload bytes after `\r\n\r\n`),
-/// replies with `101 Switching Protocols`, and returns a passthrough stream seeded with
-/// the extracted initial payload.
+/// Validates `GET ... HTTP/1.x` + `Upgrade: websocket` + `Sec-WebSocket-Key`,
+/// extracts trailing payload bytes after `\r\n\r\n`, and defers emitting the
+/// `101 Switching Protocols` response header until the first write so it is
+/// coalesced with the first inner payload chunk (matching `sing-box` HTTPObfs).
 pub(crate) async fn accept_http_obfs<IO>(mut io: IO) -> Result<HttpObfsStream<IO>>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
+    let mut scan_from = 0usize;
     let header_end = loop {
         let n = io.read(&mut tmp).await?;
         if n == 0 {
-            return Err(Error::InvalidHandshake("unexpected EOF in HTTP obfs header".into()));
+            return Err(Error::InvalidHandshake(
+                "unexpected EOF in HTTP obfs header".into(),
+            ));
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_crlf_crlf(&buf) {
-            break pos;
+        let search_limit = buf.len().min(MAX_HEADER_LEN + 4);
+        if scan_from < search_limit {
+            if let Some(rel) = find_crlf_crlf(&buf[scan_from..search_limit]) {
+                let pos = scan_from + rel;
+                if pos > MAX_HEADER_LEN {
+                    return Err(Error::InvalidHandshake(
+                        "HTTP obfs header exceeds 16 KiB".into(),
+                    ));
+                }
+                break pos;
+            }
+            scan_from = search_limit.saturating_sub(3);
         }
         if buf.len() > MAX_HEADER_LEN {
-            return Err(Error::InvalidHandshake("HTTP obfs header exceeds 16 KiB".into()));
+            return Err(Error::InvalidHandshake(
+                "HTTP obfs header exceeds 16 KiB".into(),
+            ));
         }
     };
 
@@ -39,35 +55,57 @@ where
     let req_line = lines
         .next()
         .ok_or_else(|| Error::InvalidHandshake("empty HTTP obfs request".into()))?;
-    if !req_line.contains(" HTTP/1.") {
-        return Err(Error::InvalidHandshake("invalid HTTP/1.x request line".into()));
+    if !req_line.starts_with("GET ") || !req_line.contains(" HTTP/1.") {
+        return Err(Error::InvalidHandshake(
+            "invalid HTTP obfs request line".into(),
+        ));
     }
 
-    let mut ws_key = None;
+    let mut has_upgrade_ws = false;
+    let mut ws_key: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
-                ws_key = Some(v.trim().to_string());
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("upgrade") {
+                if val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+                {
+                    has_upgrade_ws = true;
+                }
+            } else if key.eq_ignore_ascii_case("sec-websocket-key") && !val.is_empty() {
+                ws_key = Some(val.to_string());
             }
         }
     }
 
-    let accept_val = compute_ws_accept(ws_key.as_deref().unwrap_or("dGhlIHNhbXBsZSBub25jZQ=="));
-    let response = format!(
+    if !has_upgrade_ws {
+        return Err(Error::InvalidHandshake(
+            "missing Upgrade: websocket header".into(),
+        ));
+    }
+    let ws_key = ws_key
+        .ok_or_else(|| Error::InvalidHandshake("missing Sec-WebSocket-Key header".into()))?;
+
+    let accept_val = compute_ws_accept(&ws_key);
+    let response_header = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Server: nginx/1.24.0\r\n\
          Connection: Upgrade\r\n\
          Upgrade: websocket\r\n\
          Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
-    );
-    io.write_all(response.as_bytes()).await?;
-    io.flush().await?;
+    )
+    .into_bytes();
 
     let initial = buf[header_end + 4..].to_vec();
     Ok(HttpObfsStream {
         inner: io,
         initial,
         initial_pos: 0,
+        pending_header: Some(response_header),
+        write_buf: Vec::new(),
+        write_pos: 0,
     })
 }
 
@@ -75,6 +113,32 @@ pub(crate) struct HttpObfsStream<IO> {
     inner: IO,
     initial: Vec<u8>,
     initial_pos: usize,
+    pending_header: Option<Vec<u8>>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+}
+
+impl<IO: AsyncWrite + Unpin> HttpObfsStream<IO> {
+    fn poll_drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on HTTP obfs stream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_pos += n;
+                }
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl<IO: AsyncRead + Unpin> AsyncRead for HttpObfsStream<IO> {
@@ -104,14 +168,38 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for HttpObfsStream<IO> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if let Some(hdr) = self.pending_header.take() {
+            // Coalesce 101 Switching Protocols header with the first inner payload chunk.
+            let mut combined = Vec::with_capacity(hdr.len() + buf.len());
+            combined.extend_from_slice(&hdr);
+            combined.extend_from_slice(buf);
+            self.write_buf = combined;
+            self.write_pos = 0;
+            // Start draining immediately; even if inner returns Pending after partial write,
+            // we have committed the first chunk into `write_buf` and return Ok(buf.len()).
+            let _ = self.poll_drain_write_buf(cx)?;
+            return Poll::Ready(Ok(buf.len()));
+        }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

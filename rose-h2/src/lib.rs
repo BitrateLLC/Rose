@@ -1,5 +1,5 @@
-//! 100% pure-Rust async Tokio V2Ray HTTP/2 (`h2` / `h2c`) and HTTP streaming
-//! transport server library modeled after sing-box's `v2rayhttp` transport.
+//! 100% pure-Rust async Tokio V2Ray HTTP/2 (`h2` / `h2c`) streaming transport
+//! server library modeled after sing-box / V2Ray HTTP/2 transport.
 
 mod error;
 mod server;
