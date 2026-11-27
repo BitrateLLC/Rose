@@ -23,6 +23,8 @@ const OUTBOUND_DATA_CAPACITY: usize = 256;
 const OUTBOUND_CTRL_CAPACITY: usize = 128;
 const DOWNLOAD_CHUNK_SIZE: usize = 16 * 1024;
 const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct SessionConfig<D> {
     pub dialer: Arc<D>,
@@ -96,8 +98,10 @@ where
 
     // Dedicated writer task: prioritizes control frames (settings, heartbeats, SYNACK, FIN)
     // and coalesces header+payload (and batched frames) into a single write_all call so TLS
-    // does not emit deterministic 29-byte frame-header records.
-    let writer_handle = tokio::spawn(async move {
+    // does not emit deterministic 29-byte frame-header records. Each flush is bounded by
+    // `write_timeout` so a stalled peer receive window cannot pin the session indefinitely.
+    let write_timeout = config.idle_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT);
+    let mut writer_handle = tokio::spawn(async move {
         let mut wire_buf = BytesMut::with_capacity(WRITER_BATCH_MAX_BYTES);
         let mut ctrl_open = true;
         let mut data_open = true;
@@ -139,14 +143,16 @@ where
                 }
             }
 
-            if writer.write_all(&wire_buf).await.is_err() {
-                return;
-            }
-            if writer.flush().await.is_err() {
+            let write_res = tokio::time::timeout(write_timeout, async {
+                writer.write_all(&wire_buf).await?;
+                writer.flush().await
+            })
+            .await;
+            if !matches!(write_res, Ok(Ok(()))) {
                 return;
             }
         }
-        let _ = writer.shutdown().await;
+        let _ = tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
     });
 
     let mut streams: HashMap<u32, StreamEntry> = HashMap::new();
@@ -167,6 +173,9 @@ where
 
     loop {
         reap_done(&mut streams, &mut done_rx);
+        if ctrl_tx.is_closed() {
+            break;
+        }
 
         let next_frame = match config.idle_timeout {
             Some(dur) => match tokio::time::timeout(dur, read_frame(&mut reader)).await {
@@ -322,7 +331,12 @@ where
     streams.clear();
     drop(ctrl_tx);
     drop(data_tx);
-    let _ = writer_handle.await;
+    if tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+    }
 
     session_result
 }

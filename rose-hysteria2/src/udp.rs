@@ -353,7 +353,9 @@ fn send_fragmented_reply(
     addr: &str,
     payload: &[u8],
 ) {
-    let max_dgram = conn.max_datagram_size().unwrap_or(1200);
+    let Some(max_dgram) = conn.max_datagram_size() else {
+        return;
+    };
     let overhead = 10 + addr.len();
     let Some(max_chunk) = max_dgram.checked_sub(overhead) else {
         return;
