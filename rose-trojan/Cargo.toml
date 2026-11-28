@@ -1,7 +1,7 @@
 [package]
 name = "rose-trojan"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "An async Tokio Rust server library for the Trojan protocol with built-in TLS 1.3, Full-Cone UDP, and Xray-compatible SNI/ALPN/path fallback"
 license = "GPL-3.0-or-later"
 readme = "README.md"

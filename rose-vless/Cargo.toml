@@ -1,7 +1,7 @@
 [package]
 name = "rose-vless"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "An async Tokio Rust server library for VLESS v0 with TLS 1.3, REALITY, XTLS-Vision, packetaddr, and XUDP"
 license = "GPL-3.0-or-later"
 readme = "README.md"

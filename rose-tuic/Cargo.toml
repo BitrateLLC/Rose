@@ -1,7 +1,7 @@
 [package]
 name = "rose-tuic"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "An async Tokio pure-Rust server library for the TUIC v5 QUIC proxy protocol (TCP + native Datagram & UniStream UDP)"
 license = "GPL-3.0-or-later"
 readme = "README.md"

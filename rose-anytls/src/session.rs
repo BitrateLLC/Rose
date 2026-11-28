@@ -162,9 +162,9 @@ where
 
     let reap_done = |streams: &mut HashMap<u32, StreamEntry>,
                      done_rx: &mut mpsc::UnboundedReceiver<(u32, u64)>| {
-        while let Ok((finished_id, gen)) = done_rx.try_recv() {
+        while let Ok((finished_id, generation)) = done_rx.try_recv() {
             if let Some(entry) = streams.get(&finished_id) {
-                if entry.generation == gen {
+                if entry.generation == generation {
                     streams.remove(&finished_id);
                 }
             }

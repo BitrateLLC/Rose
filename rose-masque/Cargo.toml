@@ -1,7 +1,7 @@
 [package]
 name = "rose-masque"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "GPL-3.0-or-later"
 description = "100% pure-Rust async Tokio MASQUE (RFC 9298 connect-udp & RFC 9484 connect-ip over HTTP/3 QUIC) inbound server for the Rose ecosystem"
 repository = "https://github.com/example/rose"

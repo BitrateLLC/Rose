@@ -1,7 +1,7 @@
 [package]
 name = "rose-shadowsocks"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "An async Tokio Rust server library for Shadowsocks 2022 (SIP022) and classic Shadowsocks AEAD (SIP004) over TCP and UDP"
 license = "GPL-3.0-or-later"
 readme = "README.md"

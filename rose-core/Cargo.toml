@@ -1,7 +1,7 @@
 [package]
 name = "rose-core"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Shared async Tokio core primitives (address, UUID, policy, TLS 1.3, packetaddr, XUDP, UDP relay) for Rose proxy protocol crates"
 license = "GPL-3.0-or-later"
 readme = "README.md"
