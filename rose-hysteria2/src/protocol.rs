@@ -91,7 +91,7 @@ pub async fn write_tcp_response<W: AsyncWrite + Unpin>(
     message: &str,
 ) -> Result<()> {
     let mut rnd = [0u8; 1];
-    let _ = getrandom::getrandom(&mut rnd);
+    let _ = getrandom::fill(&mut rnd);
     let pad_len = 64 + (rnd[0] as usize % 64);
 
     let mut out = BytesMut::with_capacity(1 + 4 + message.len() + 4 + pad_len);

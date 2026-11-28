@@ -81,7 +81,7 @@ full = ["tls", "all-protocols", "all-transports"]
 
 [dependencies]
 rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-thiserror = "1"
+thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 rose-anytls = { version = "0.1.0", path = "../rose-anytls", optional = true }

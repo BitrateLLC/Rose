@@ -340,7 +340,7 @@ impl<W: DirectAsyncWrite> VisionWriter<W> {
         if padding_len > 0 {
             let start = block.len();
             block.resize(start + padding_len, 0);
-            let _ = getrandom::getrandom(&mut block[start..]);
+            let _ = getrandom::fill(&mut block[start..]);
         }
 
         self.inner.write_all(&block).await
@@ -395,7 +395,7 @@ impl<W: DirectAsyncWrite> VisionWriter<W> {
 
 fn choose_padding_len(content_len: usize, long_padding: bool) -> usize {
     let mut r = [0u8; 2];
-    let _ = getrandom::getrandom(&mut r);
+    let _ = getrandom::fill(&mut r);
     let rand_val = u16::from_be_bytes(r) as usize;
     if long_padding && content_len < 900 {
         let base = 900 - content_len;

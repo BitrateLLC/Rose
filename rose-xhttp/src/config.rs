@@ -34,7 +34,7 @@ impl RangeConfig {
         }
         let span = (self.to as i64 - self.from as i64 + 1) as u64;
         let mut raw = [0u8; 8];
-        let _ = getrandom::getrandom(&mut raw);
+        let _ = getrandom::fill(&mut raw);
         let value = u64::from_le_bytes(raw) % span;
         (self.from as i64 + value as i64) as i32
     }

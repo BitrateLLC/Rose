@@ -6,18 +6,32 @@ Deployable 100% pure-Rust async Tokio proxy server binary built on `rose-runtime
 
 ```bash
 # Validate configuration before starting
-./rose check -c /etc/rose/config.json
+/usr/local/bin/Rose/rose check -c /usr/local/bin/Rose/config.json
 
 # Run the server (handles SIGINT / SIGTERM gracefully)
-./rose run -c /etc/rose/config.json
+/usr/local/bin/Rose/rose run -c /usr/local/bin/Rose/config.json
 ```
 
-## Deploy with systemd (Linux x86-64 / ARM64)
+## One-Click Install / Upgrade / Uninstall (Linux x86-64 / ARM64)
 
 ```bash
-sudo install -m 0755 rose /usr/local/bin/rose
-sudo mkdir -p /etc/rose
-sudo install -m 0640 config.example.json /etc/rose/config.json
+# Install or upgrade to latest release into /usr/local/bin/Rose (auto-detects arch, glibc, and current user/group)
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash
+
+# Install a specific version
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash -s -- --version v0.1.0
+
+# Uninstall (keeps /usr/local/bin/Rose/config.json; add --purge to delete the whole directory)
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash -s -- uninstall
+```
+
+## Manual Deploy with systemd (Linux x86-64 / ARM64)
+
+```bash
+sudo mkdir -p /usr/local/bin/Rose
+sudo install -m 0755 rose /usr/local/bin/Rose/rose
+sudo install -m 0640 config.example.json /usr/local/bin/Rose/config.json
+sudo chown -R root:nogroup /usr/local/bin/Rose   # use root:nobody on RHEL/Rocky/CentOS
 sudo install -m 0644 rose.service /etc/systemd/system/rose.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now rose

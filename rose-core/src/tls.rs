@@ -688,7 +688,7 @@ pub async fn complete_tls13_server_handshake(
     let (selected_group, server_pub_key, shared_secret) = negotiate_key_share(client_hello)?;
 
     let mut server_random = [0u8; 32];
-    getrandom::getrandom(&mut server_random)
+    getrandom::fill(&mut server_random)
         .map_err(|_| Error::TlsHandshake("random generation failed".to_owned()))?;
 
     let server_hello = build_server_hello(

@@ -172,7 +172,7 @@ pub async fn server_handshake(
     };
 
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed)
+    getrandom::fill(&mut seed)
         .map_err(|_| Error::TlsHandshake("random generation failed".to_owned()))?;
     let ed_key = Ed25519SigningKey::from_bytes(&seed);
     let ed_pub = ed_key.verifying_key().to_bytes();
@@ -266,7 +266,7 @@ pub(crate) fn build_reality_ed25519_cert(ed25519_pub: &[u8; 32], auth_key: &[u8;
     let ed25519_alg_id = der_sequence(&[0x06, 0x03, 0x2b, 0x65, 0x70]);
     let version = der_wrap(0xa0, &der_integer(&[0x02]));
     let mut serial = [0u8; 8];
-    let _ = getrandom::getrandom(&mut serial);
+    let _ = getrandom::fill(&mut serial);
     serial[0] &= 0x7f;
     if serial[0] == 0 {
         serial[0] = 1;
@@ -368,7 +368,7 @@ pub fn build_reality_client_hello_for_test(
 ) -> (Vec<u8>, [u8; 32]) {
     let client_pub = X25519PublicKey::from(client_secret).to_bytes();
     let mut random = [0u8; 32];
-    getrandom::getrandom(&mut random).expect("random");
+    getrandom::fill(&mut random).expect("random");
 
     let zero_sid = [0u8; 32];
     let mut ch = build_client_hello_handshake(

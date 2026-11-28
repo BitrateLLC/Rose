@@ -333,7 +333,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
 
         if this.cipher.is_none() {
             let mut server_salt = vec![0u8; this.method.salt_len()];
-            getrandom::getrandom(&mut server_salt)
+            getrandom::fill(&mut server_salt)
                 .map_err(|_| io::Error::other("random generation failed"))?;
             let subkey =
                 derive_ss2022_session_subkey(&this.session_psk, &server_salt, this.method.key_len());
@@ -535,7 +535,7 @@ impl Ss2022UdpSessionState {
         let mut sid = [0u8; 8];
         let mut server_session_id = 0u64;
         while server_session_id == 0 {
-            getrandom::getrandom(&mut sid).map_err(|_| Error::Crypto)?;
+            getrandom::fill(&mut sid).map_err(|_| Error::Crypto)?;
             server_session_id = u64::from_be_bytes(sid);
         }
         let (cached_aes_block, cached_aes_aead) = if method.is_chacha() {
@@ -570,7 +570,7 @@ impl Ss2022UdpSessionState {
 
         if method.is_chacha() {
             let mut nonce = [0u8; XCHACHA_NONCE_LEN];
-            getrandom::getrandom(&mut nonce).map_err(|_| Error::Crypto)?;
+            getrandom::fill(&mut nonce).map_err(|_| Error::Crypto)?;
 
             let mut plain =
                 Vec::with_capacity(16 + 1 + 8 + 8 + 2 + 32 + payload.len() + AEAD_TAG_LEN);

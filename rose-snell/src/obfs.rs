@@ -33,7 +33,7 @@ pub(crate) fn http_server_response() -> &'static [u8] {
 
 fn build_http_server_response() -> Vec<u8> {
     let mut rand_bytes = [0u8; 18];
-    let _ = getrandom::getrandom(&mut rand_bytes);
+    let _ = getrandom::fill(&mut rand_bytes);
     let minor = rand_bytes[0] % 14;
     let patch = rand_bytes[1] % 12;
     let date = format_http_gmt_date(SystemTime::now());
@@ -711,9 +711,9 @@ impl<W> TlsWriter<W> {
         let first = &buffer[..first_count];
         let mut random = [0u8; 28];
         let mut session_id = [0u8; 32];
-        getrandom::getrandom(&mut random)
+        getrandom::fill(&mut random)
             .map_err(|_| io::Error::other("generate TLS obfs random"))?;
-        getrandom::getrandom(&mut session_id)
+        getrandom::fill(&mut session_id)
             .map_err(|_| io::Error::other("generate TLS obfs session id"))?;
         let unix_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)

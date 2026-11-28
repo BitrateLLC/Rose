@@ -10,9 +10,9 @@ keywords = ["vless", "reality", "vision", "xray", "tokio"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-getrandom = "0.2"
+getrandom = "0.4"
 rose-core = { version = "0.1.0", path = "../rose-core" }
-thiserror = "1"
+thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]

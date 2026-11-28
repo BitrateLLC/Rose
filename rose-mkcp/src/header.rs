@@ -41,7 +41,7 @@ pub(crate) enum HeaderCodec {
 impl HeaderCodec {
     pub(crate) fn from_config(cfg: &MkcpHeader) -> Result<Self> {
         let mut rnd = [0u8; 8];
-        getrandom::getrandom(&mut rnd)
+        getrandom::fill(&mut rnd)
             .map_err(|e| Error::InvalidConfig(format!("OS RNG failed for mKCP header: {e}")))?;
         let r0 = u16::from_be_bytes([rnd[0], rnd[1]]);
         let r1 = u16::from_be_bytes([rnd[2], rnd[3]]);

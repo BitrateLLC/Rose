@@ -230,7 +230,7 @@ impl Drop for CookieState {
 impl CookieState {
     fn new() -> Self {
         let mut secret = [0u8; 32];
-        let _ = getrandom::getrandom(&mut secret);
+        let _ = getrandom::fill(&mut secret);
         let now = Instant::now();
         Self {
             secret,
@@ -253,7 +253,7 @@ impl CookieState {
     fn cookie_for_ip(&mut self, ip: IpAddr) -> [u8; 16] {
         let now = Instant::now();
         if now.saturating_duration_since(self.rotated_at) >= COOKIE_ROTATE_INTERVAL {
-            let _ = getrandom::getrandom(&mut self.secret);
+            let _ = getrandom::fill(&mut self.secret);
             self.rotated_at = now;
         }
         match ip {
@@ -287,7 +287,7 @@ impl DeviceInner {
     fn allocate_random_index(&self) -> Option<u32> {
         let mut raw = [0u8; 4];
         for _ in 0..16 {
-            getrandom::getrandom(&mut raw).ok()?;
+            getrandom::fill(&mut raw).ok()?;
             let idx = u32::from_le_bytes(raw);
             if idx != 0 && !self.sessions.contains_key(&idx) {
                 return Some(idx);

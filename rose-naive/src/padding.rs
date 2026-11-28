@@ -10,7 +10,7 @@ const NON_INDEXED_CHARS: &[u8; 16] = b"!#$()+<>?@[]^`{}";
 /// Generates a NaiveProxy response `Padding` header value (30..=61 ASCII bytes).
 pub fn generate_padding_header() -> String {
     let mut rnd = [0u8; 17];
-    let _ = getrandom::getrandom(&mut rnd);
+    let _ = getrandom::fill(&mut rnd);
     let len = 30 + (rnd[0] as usize % 32);
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -26,7 +26,7 @@ pub fn generate_padding_header() -> String {
 /// Generates a random padding length (`0..=255`) appropriate for a NaiveProxy payload chunk.
 pub(crate) fn random_padding_len(payload_len: usize) -> u8 {
     let mut b = [0u8; 1];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     if payload_len < 100 {
         // Larger padding for small initial packets (e.g. TLS ClientHello / small responses)
         let min_pad = (100 - payload_len).min(128) as u8;

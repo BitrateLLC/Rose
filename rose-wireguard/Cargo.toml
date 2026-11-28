@@ -12,7 +12,7 @@ categories = ["network-programming", "asynchronous", "cryptography"]
 base64ct = { version = "1", features = ["alloc"] }
 blake2 = "0.10"
 chacha20poly1305 = "0.10"
-getrandom = "0.2"
+getrandom = "0.4"
 rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
 subtle = "2"
 thiserror = "2"

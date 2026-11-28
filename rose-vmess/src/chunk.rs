@@ -580,7 +580,7 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         if padding_len > 0 {
             let start = self.pending.len();
             self.pending.resize(start + padding_len, 0);
-            let _ = getrandom::getrandom(&mut self.pending[start..]);
+            let _ = getrandom::fill(&mut self.pending[start..]);
         }
         Ok(())
     }
@@ -645,7 +645,7 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
             if padding_len > 0 {
                 let start = self.pending.len();
                 self.pending.resize(start + padding_len, 0);
-                let _ = getrandom::getrandom(&mut self.pending[start..]);
+                let _ = getrandom::fill(&mut self.pending[start..]);
             }
         }
         if !self.pending.is_empty() {

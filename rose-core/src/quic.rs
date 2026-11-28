@@ -86,7 +86,7 @@ pub fn pure_rust_crypto_provider() -> Arc<CryptoProvider> {
 /// Builds a pure-Rust [`quinn::EndpointConfig`] using HMAC-SHA256 for stateless reset tokens.
 pub fn build_endpoint_config() -> quinn::EndpointConfig {
     let mut key = [0u8; 64];
-    let _ = getrandom::getrandom(&mut key);
+    let _ = getrandom::fill(&mut key);
     quinn::EndpointConfig::new(Arc::new(PureHmacKey(key)))
 }
 
@@ -124,7 +124,7 @@ pub fn build_server_config(
 
     let quic_crypto = PureQuicServerConfig::new(Arc::new(rustls_cfg))?;
     let mut token_secret = [0u8; 32];
-    let _ = getrandom::getrandom(&mut token_secret);
+    let _ = getrandom::fill(&mut token_secret);
     let mut server_cfg =
         quinn::ServerConfig::new(Arc::new(quic_crypto), Arc::new(PureTokenKey(token_secret)));
     server_cfg.transport_config(Arc::new(transport));
@@ -595,7 +595,7 @@ struct PureSecureRandom;
 
 impl SecureRandom for PureSecureRandom {
     fn fill(&self, buf: &mut [u8]) -> std::result::Result<(), GetRandomFailed> {
-        getrandom::getrandom(buf).map_err(|_| GetRandomFailed)
+        getrandom::fill(buf).map_err(|_| GetRandomFailed)
     }
 }
 

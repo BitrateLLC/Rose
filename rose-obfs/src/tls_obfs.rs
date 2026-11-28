@@ -308,9 +308,9 @@ fn extract_session_ticket_payload(body: &[u8]) -> Option<Vec<u8>> {
 fn append_fake_server_hello_and_ccs(out: &mut BytesMut) -> io::Result<()> {
     let mut rnd = [0u8; 32];
     let mut sid = [0u8; 32];
-    getrandom::getrandom(&mut rnd)
+    getrandom::fill(&mut rnd)
         .map_err(|e| io::Error::other(format!("OS RNG failed for ServerHello random: {e}")))?;
-    getrandom::getrandom(&mut sid)
+    getrandom::fill(&mut sid)
         .map_err(|e| io::Error::other(format!("OS RNG failed for ServerHello session_id: {e}")))?;
 
     out.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x5b]);

@@ -845,7 +845,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "web-time",
@@ -866,7 +866,7 @@ dependencies = [
  "rustc-hash",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror",
  "tinyvec",
  "tracing",
  "web-time",
@@ -987,7 +987,7 @@ dependencies = [
  "bytes",
  "rose-core",
  "sha2",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1001,7 +1001,7 @@ dependencies = [
  "chacha20 0.9.1",
  "chacha20poly1305",
  "ed25519-dalek",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hkdf",
  "hmac",
  "p256",
@@ -1012,7 +1012,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sha2",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
  "x25519-dalek",
 ]
@@ -1022,7 +1022,7 @@ name = "rose-dokodemo"
 version = "0.1.0"
 dependencies = [
  "rose-core",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1037,7 +1037,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1052,7 +1052,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rose-core",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1066,7 +1066,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1076,7 +1076,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1085,10 +1085,10 @@ name = "rose-hysteria"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1097,9 +1097,9 @@ name = "rose-hysteria2"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1110,7 +1110,7 @@ dependencies = [
  "base64ct",
  "bytes",
  "rose-core",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1121,7 +1121,7 @@ dependencies = [
  "rose-core",
  "rose-http",
  "rose-socks",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1131,10 +1131,10 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1143,13 +1143,13 @@ name = "rose-naive"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1159,9 +1159,9 @@ version = "0.1.0"
 dependencies = [
  "base64ct",
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1170,7 +1170,7 @@ name = "rose-quic"
 version = "0.1.0"
 dependencies = [
  "rose-core",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1204,7 +1204,7 @@ dependencies = [
  "rose-wireguard",
  "rose-ws",
  "rose-xhttp",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1249,9 +1249,9 @@ dependencies = [
  "aes",
  "aes-gcm",
  "chacha20poly1305",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1263,7 +1263,7 @@ dependencies = [
  "rose-core",
  "sha2",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -1274,9 +1274,9 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "blake2",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1285,7 +1285,7 @@ name = "rose-socks"
 version = "0.1.0"
 dependencies = [
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1295,7 +1295,7 @@ version = "0.1.0"
 dependencies = [
  "rose-core",
  "sha2",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1305,7 +1305,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1313,9 +1313,9 @@ dependencies = [
 name = "rose-vless"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1326,10 +1326,10 @@ dependencies = [
  "aes",
  "aes-gcm",
  "chacha20poly1305",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
  "sha2",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1340,10 +1340,10 @@ dependencies = [
  "base64ct",
  "blake2",
  "chacha20poly1305",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rose-core",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "x25519-dalek",
  "zeroize",
@@ -1355,7 +1355,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1364,13 +1364,13 @@ name = "rose-xhttp"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "rose-core",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
 ]
 
@@ -1595,31 +1595,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]

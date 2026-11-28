@@ -37,7 +37,7 @@ impl SalamanderObfs {
 
     pub fn obfuscate(&self, payload: &[u8]) -> Vec<u8> {
         let mut salt = [0u8; SALT_LEN];
-        let _ = getrandom::getrandom(&mut salt);
+        let _ = getrandom::fill(&mut salt);
         self.obfuscate_with_salt(payload, salt)
     }
 

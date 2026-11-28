@@ -202,7 +202,7 @@ impl<W: AsyncWrite + Unpin> AeadStreamWriter<W> {
             return Ok(());
         }
         let mut salt = vec![0u8; self.method.salt_len()];
-        getrandom::getrandom(&mut salt).map_err(|_| io::Error::other("random generation failed"))?;
+        getrandom::fill(&mut salt).map_err(|_| io::Error::other("random generation failed"))?;
         let subkey = derive_aead_subkey(&self.master_key, &salt, self.method.key_len());
         let cipher = AeadCipher::new(self.method, &subkey)
             .map_err(|_| io::Error::other("AEAD cipher init failed"))?;
@@ -309,7 +309,7 @@ pub(crate) fn encode_udp_packet(
 ) -> Result<Vec<u8>> {
     let salt_len = method.salt_len();
     let mut salt = vec![0u8; salt_len];
-    getrandom::getrandom(&mut salt).map_err(|_| Error::Crypto)?;
+    getrandom::fill(&mut salt).map_err(|_| Error::Crypto)?;
     let subkey = derive_aead_subkey(master_key, &salt, method.key_len());
     let cipher = AeadCipher::new(method, &subkey)?;
 

@@ -368,7 +368,7 @@ impl<W: AsyncWrite + Unpin> WireWriter<W> {
         }
         if self.mode != V6Mode::UnsafeRaw {
             let mut salt = [0; SALT_LEN];
-            getrandom::getrandom(&mut salt).map_err(|_| Error::Crypto)?;
+            getrandom::fill(&mut salt).map_err(|_| Error::Crypto)?;
             if let Some(profile) = &self.profile {
                 self.salt_prefix.resize(profile.salt_block_len, 0);
                 profile.write_salt_block(&salt, &mut self.salt_prefix);

@@ -61,7 +61,7 @@ impl PacketCipher {
             }
             Self::Aes128Gcm(cipher) => {
                 let mut nonce_bytes = [0u8; 12];
-                getrandom::getrandom(&mut nonce_bytes).ok()?;
+                getrandom::fill(&mut nonce_bytes).ok()?;
                 let ct = cipher
                     .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
                     .ok()?;

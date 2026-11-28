@@ -249,7 +249,7 @@ pub fn decode_qpack_headers(buf: &[u8]) -> Result<Vec<(String, String)>> {
 /// Generates a random ASCII padding string for Hysteria 2 `Hysteria-Padding` header.
 pub fn generate_hysteria_padding() -> String {
     let mut rnd = [0u8; 65];
-    let _ = getrandom::getrandom(&mut rnd);
+    let _ = getrandom::fill(&mut rnd);
     let len = 32 + (rnd[0] as usize % 33);
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut out = String::with_capacity(len);

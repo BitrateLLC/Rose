@@ -69,7 +69,7 @@ fn rand_string_from_base62(n: usize) -> Option<String> {
     let mut result = Vec::with_capacity(n);
     let mut buf = [0u8; 256];
     while result.len() < n {
-        getrandom::getrandom(&mut buf).ok()?;
+        getrandom::fill(&mut buf).ok()?;
         for &rb in &buf {
             if rb >= limit {
                 continue;

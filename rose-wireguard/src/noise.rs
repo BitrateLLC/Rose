@@ -170,7 +170,7 @@ pub(crate) fn build_response(
     let mut hash = init.hash;
 
     let mut eph_secret = [0u8; 32];
-    getrandom::getrandom(&mut eph_secret)
+    getrandom::fill(&mut eph_secret)
         .map_err(|e| Error::Handshake(format!("rng failed: {e}")))?;
     let eph_public = x25519_public(&eph_secret);
 
@@ -230,7 +230,7 @@ pub(crate) fn build_cookie_reply(
     cookie: &[u8; 16],
 ) -> Option<[u8; COOKIE_REPLY_LEN]> {
     let mut nonce = [0u8; 24];
-    getrandom::getrandom(&mut nonce).ok()?;
+    getrandom::fill(&mut nonce).ok()?;
     let key = cookie_key(server_public);
     let ct = xaead_encrypt(&key, &nonce, cookie, init_mac1)?;
     let mut out = [0u8; COOKIE_REPLY_LEN];
@@ -261,7 +261,7 @@ impl InitiatorState {
     ) -> (Self, [u8; HANDSHAKE_INIT_LEN]) {
         let client_public = x25519_public(&client_private);
         let mut eph_secret = [0u8; 32];
-        getrandom::getrandom(&mut eph_secret).unwrap();
+        getrandom::fill(&mut eph_secret).unwrap();
         let eph_public = x25519_public(&eph_secret);
 
         let mut ck = initial_chaining_key();

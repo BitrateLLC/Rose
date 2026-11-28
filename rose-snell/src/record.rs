@@ -37,7 +37,7 @@ pub(crate) fn derive_aead(psk: &[u8], salt: &[u8; SALT_LEN]) -> Result<Aes128Gcm
 }
 
 fn fill_random(output: &mut [u8]) -> Result<()> {
-    getrandom::getrandom(output).map_err(|_| Error::Crypto)
+    getrandom::fill(output).map_err(|_| Error::Crypto)
 }
 
 fn random_i31() -> Result<usize> {
