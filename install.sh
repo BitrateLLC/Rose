@@ -422,14 +422,23 @@ do_install() {
 
   local created_default_config=0
   if [[ ! -f "${CONFIG_FILE}" ]]; then
-    if [[ -n "${found_example}" ]]; then
-      install -m 0640 "${found_example}" "${CONFIG_FILE}"
-      chown "${RUN_USER}:${RUN_GROUP}" "${CONFIG_FILE}"
-      created_default_config=1
-      ok "Created initial config: ${CONFIG_FILE}"
-    else
-      warn "config.example.json not found in archive; please create ${CONFIG_FILE} manually."
-    fi
+    cat > "${CONFIG_FILE}" <<'EOF'
+{
+  "routing": {
+    "connect_timeout_secs": 15,
+    "rules": [
+      { "cidr": "127.0.0.0/8", "action": "reject" },
+      { "cidr": "::1/128", "action": "reject" },
+      { "port": 25, "action": "reject" }
+    ]
+  },
+  "inbounds": []
+}
+EOF
+    chmod 0640 "${CONFIG_FILE}"
+    chown "${RUN_USER}:${RUN_GROUP}" "${CONFIG_FILE}"
+    created_default_config=1
+    ok "Created empty initial config (no exposed nodes): ${CONFIG_FILE}"
   else
     info "Preserving existing config: ${CONFIG_FILE}"
   fi
@@ -472,7 +481,9 @@ do_install() {
   echo ""
   ok "Rose installation complete!"
   if [[ "${created_default_config}" -eq 1 ]]; then
-    warn "Default passwords/UUIDs are in ${CONFIG_FILE}. Edit it before exposing to the internet:"
+    info "Initial config has an empty 'inbounds' list (no ports opened by default)."
+    info "Reference examples are saved at: ${INSTALL_DIR}/config.example.json"
+    echo "  Add your own nodes, then validate and restart:"
     echo "    sudo \${EDITOR:-vi} ${CONFIG_FILE}"
     echo "    sudo ${BIN_PATH} check -c ${CONFIG_FILE} && sudo systemctl restart ${SERVICE_NAME}"
   fi

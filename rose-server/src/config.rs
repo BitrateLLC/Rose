@@ -47,13 +47,10 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
         None => Arc::new(DefaultDialer::new(Some(Duration::from_secs(15)))),
     };
 
-    let inbounds_val = obj
-        .get("inbounds")
-        .ok_or_else(|| "root.inbounds is required".to_owned())?;
-    let inbounds_arr = expect_array(inbounds_val, "inbounds")?;
-    if inbounds_arr.is_empty() {
-        return Err("inbounds must contain at least one entry".to_owned());
-    }
+    let inbounds_arr: &[JsonValue] = match obj.get("inbounds") {
+        Some(v) => expect_array(v, "inbounds")?,
+        None => &[],
+    };
 
     let mut runtime = Runtime::new();
     let mut summaries = Vec::new();
@@ -368,22 +365,59 @@ fn build_inbounds(
         }
         "snell" => {
             let psk = req_str(obj, "psk", path)?;
-            let mut cfg = rose_snell::ServerConfig::new(listen.clone(), psk.as_bytes());
-            cfg.users = parse_snell_users(obj, path)?;
-            if let Some(obfs) = opt_str(obj, "obfs", path)? {
-                cfg.obfs_mode = match obfs.to_ascii_lowercase().as_str() {
-                    "none" | "" => rose_snell::ObfsMode::None,
-                    "http" => rose_snell::ObfsMode::Http,
-                    "tls" => rose_snell::ObfsMode::Tls,
-                    other => return Err(format!("{path}.obfs: unknown mode '{other}'")),
-                };
+            let version = opt_u64(obj, "version", path)?.unwrap_or(5);
+            match version {
+                4 | 5 => {
+                    let mut cfg = rose_snell::ServerConfig::new(listen.clone(), psk.as_bytes());
+                    cfg.users = parse_snell_users(obj, path)?;
+                    if let Some(obfs) = opt_str(obj, "obfs", path)? {
+                        cfg.obfs_mode = match obfs.to_ascii_lowercase().as_str() {
+                            "none" | "" => rose_snell::ObfsMode::None,
+                            "http" => rose_snell::ObfsMode::Http,
+                            "tls" => rose_snell::ObfsMode::Tls,
+                            other => return Err(format!("{path}.obfs: unknown mode '{other}'")),
+                        };
+                    }
+                    cfg.dialer = Some(dialer);
+                    cfg.handshake_timeout = handshake_timeout;
+                    let server =
+                        rose_snell::SnellServer::new(cfg).map_err(|e| format!("{path}: {e}"))?;
+                    Arc::new(SnellProtocol::new(server))
+                }
+                6 => {
+                    let mut cfg = rose_snell::V6ServerConfig::new(listen.clone(), psk.as_bytes());
+                    cfg.users = parse_snell_users(obj, path)?;
+                    if let Some(mode) = opt_str(obj, "mode", path)? {
+                        cfg.mode = match mode.to_ascii_lowercase().as_str() {
+                            "default" => rose_snell::V6Mode::Default,
+                            "unshaped" => rose_snell::V6Mode::Unshaped,
+                            "unsafe-raw" => rose_snell::V6Mode::UnsafeRaw,
+                            other => {
+                                return Err(format!("{path}.mode: unknown snell-v6 mode '{other}'"))
+                            }
+                        };
+                    }
+                    cfg.dialer = Some(dialer);
+                    cfg.handshake_timeout = handshake_timeout;
+                    let server =
+                        rose_snell::SnellV6Server::new(cfg).map_err(|e| format!("{path}: {e}"))?;
+                    Arc::new(SnellV6Protocol::new(server))
+                }
+                other => {
+                    return Err(format!(
+                        "{path}.version: unsupported snell version {other} (supported: 4, 5, 6)"
+                    ));
+                }
             }
-            cfg.dialer = Some(dialer);
-            cfg.handshake_timeout = handshake_timeout;
-            let server = rose_snell::SnellServer::new(cfg).map_err(|e| format!("{path}: {e}"))?;
-            Arc::new(SnellProtocol::new(server))
         }
         "snell-v6" => {
+            if let Some(v) = opt_u64(obj, "version", path)? {
+                if v != 6 {
+                    return Err(format!(
+                        "{path}.version: snell-v6 only supports version 6, got {v}"
+                    ));
+                }
+            }
             let psk = req_str(obj, "psk", path)?;
             let mut cfg = rose_snell::V6ServerConfig::new(listen.clone(), psk.as_bytes());
             cfg.users = parse_snell_users(obj, path)?;
@@ -1276,5 +1310,33 @@ mod tests {
         let example = include_str!("../config.example.json");
         let loaded = load_str(example).unwrap();
         assert!(!loaded.inbound_summaries.is_empty());
+    }
+
+    #[test]
+    fn empty_inbounds_and_snell_version_field_work() {
+        let empty = r#"{
+            "routing": { "connect_timeout_secs": 15, "rules": [] },
+            "inbounds": []
+        }"#;
+        let loaded = load_str(empty).unwrap();
+        assert!(loaded.inbound_summaries.is_empty());
+
+        let snell_versions = r#"{
+            "inbounds": [
+                { "tag": "s4", "type": "snell", "version": 4, "port": 10004, "psk": "psk-v4-secret-key" },
+                { "tag": "s5", "type": "snell", "version": 5, "port": 10005, "psk": "psk-v5-secret-key" },
+                { "tag": "s6", "type": "snell", "version": 6, "port": 10006, "psk": "psk-v6-secret-key", "mode": "default" }
+            ]
+        }"#;
+        let loaded = load_str(snell_versions).unwrap();
+        assert_eq!(loaded.inbound_summaries.len(), 3);
+        assert!(loaded.inbound_summaries[2].contains("snell-v6"));
+
+        let bad_ver = r#"{
+            "inbounds": [
+                { "tag": "bad", "type": "snell", "version": 3, "port": 10003, "psk": "psk-secret" }
+            ]
+        }"#;
+        assert!(load_str(bad_ver).is_err());
     }
 }

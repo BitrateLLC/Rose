@@ -128,12 +128,18 @@ async fn main() -> ExitCode {
         }
         Command::Check(path) => match config::load_file(&path) {
             Ok(loaded) => {
-                println!(
-                    "configuration OK ({} inbound(s)):",
-                    loaded.inbound_summaries.len()
-                );
-                for s in loaded.inbound_summaries {
-                    println!("  - {s}");
+                if loaded.inbound_summaries.is_empty() {
+                    println!(
+                        "configuration OK (0 inbound(s) — add entries to 'inbounds' to start listening)"
+                    );
+                } else {
+                    println!(
+                        "configuration OK ({} inbound(s)):",
+                        loaded.inbound_summaries.len()
+                    );
+                    for s in loaded.inbound_summaries {
+                        println!("  - {s}");
+                    }
                 }
                 ExitCode::SUCCESS
             }
@@ -151,9 +157,16 @@ async fn main() -> ExitCode {
                 }
             };
 
-            println!("starting rose {VERSION}:");
-            for s in &loaded.inbound_summaries {
-                println!("  * {s}");
+            if loaded.inbound_summaries.is_empty() {
+                println!(
+                    "starting rose {VERSION}: no inbounds configured (idle); edit {} and restart rose",
+                    path.display()
+                );
+            } else {
+                println!("starting rose {VERSION}:");
+                for s in &loaded.inbound_summaries {
+                    println!("  * {s}");
+                }
             }
 
             let handle = loaded.runtime.start();
