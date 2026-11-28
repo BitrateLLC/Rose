@@ -415,3 +415,43 @@ async fn v5_enforces_handshake_timeout() {
         Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut
     ));
 }
+
+#[tokio::test]
+async fn v5_serve_stream_works_over_duplex() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = echo.local_addr().unwrap().port();
+    let echo_worker = tokio::spawn(async move {
+        let (mut peer, _) = echo.accept().await.unwrap();
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).await.unwrap();
+        peer.write_all(&data).await.unwrap();
+    });
+
+    let server = SnellServer::new(ServerConfig::new(Endpoint::new("127.0.0.1", 0), PSK)).unwrap();
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let worker = tokio::spawn(async move {
+        server
+            .serve_stream(None, server_read, server_write)
+            .await
+    });
+
+    let (mut client_read, client_write) = tokio::io::split(client_io);
+    let mut writer = RecordWriter::new(client_write, PSK).unwrap();
+    writer
+        .send_record(&build_connect(COMMAND_CONNECT_V2, b"", tcp_port, b"over-duplex"))
+        .await
+        .unwrap();
+    writer.send_record(&[]).await.unwrap();
+
+    let mut salt = [0; SALT_LEN];
+    client_read.read_exact(&mut salt).await.unwrap();
+    let mut reader = RecordReader::new(client_read, derive_aead(PSK, &salt).unwrap());
+    let first = reader.read_record().await.unwrap().unwrap();
+    assert_eq!(first, b"\x00over-duplex");
+    assert!(reader.read_record().await.unwrap().is_none());
+
+    drop((reader, writer));
+    echo_worker.await.unwrap();
+    worker.await.unwrap().unwrap();
+}

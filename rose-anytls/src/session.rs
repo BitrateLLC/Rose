@@ -178,11 +178,19 @@ where
         }
 
         let next_frame = match config.idle_timeout {
-            Some(dur) => match tokio::time::timeout(dur, read_frame(&mut reader)).await {
-                Ok(res) => res,
-                Err(_) => break,
+            Some(dur) => tokio::select! {
+                biased;
+                _ = ctrl_tx.closed() => break,
+                res = tokio::time::timeout(dur, read_frame(&mut reader)) => match res {
+                    Ok(res) => res,
+                    Err(_) => break,
+                },
             },
-            None => read_frame(&mut reader).await,
+            None => tokio::select! {
+                biased;
+                _ = ctrl_tx.closed() => break,
+                res = read_frame(&mut reader) => res,
+            },
         };
 
         let frame = match next_frame {

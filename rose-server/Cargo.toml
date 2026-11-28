@@ -1,0 +1,52 @@
+[package]
+name = "rose-server"
+version = "0.1.0"
+edition = "2024"
+description = "Deployable pure-Rust async proxy server binary built on rose-runtime"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+keywords = ["proxy", "server", "vless", "hysteria2", "tokio"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "rose"
+path = "src/main.rs"
+
+[dependencies]
+rose-anytls = { version = "0.1.0", path = "../rose-anytls" }
+rose-core = { version = "0.1.0", path = "../rose-core", features = ["tls", "quic"] }
+rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo" }
+rose-grpc = { version = "0.1.0", path = "../rose-grpc" }
+rose-h2 = { version = "0.1.0", path = "../rose-h2" }
+rose-http = { version = "0.1.0", path = "../rose-http" }
+rose-httpupgrade = { version = "0.1.0", path = "../rose-httpupgrade" }
+rose-hysteria = { version = "0.1.0", path = "../rose-hysteria" }
+rose-hysteria2 = { version = "0.1.0", path = "../rose-hysteria2" }
+rose-masque = { version = "0.1.0", path = "../rose-masque" }
+rose-mixed = { version = "0.1.0", path = "../rose-mixed" }
+rose-mkcp = { version = "0.1.0", path = "../rose-mkcp" }
+rose-naive = { version = "0.1.0", path = "../rose-naive" }
+rose-obfs = { version = "0.1.0", path = "../rose-obfs" }
+rose-quic = { version = "0.1.0", path = "../rose-quic" }
+rose-runtime = { version = "0.1.0", path = "../rose-runtime", features = ["full"] }
+rose-shadowsocks = { version = "0.1.0", path = "../rose-shadowsocks" }
+rose-shadowtls = { version = "0.1.0", path = "../rose-shadowtls" }
+rose-snell = { version = "0.1.0", path = "../rose-snell" }
+rose-socks = { version = "0.1.0", path = "../rose-socks" }
+rose-trojan = { version = "0.1.0", path = "../rose-trojan" }
+rose-tuic = { version = "0.1.0", path = "../rose-tuic" }
+rose-vless = { version = "0.1.0", path = "../rose-vless" }
+rose-vmess = { version = "0.1.0", path = "../rose-vmess" }
+rose-ws = { version = "0.1.0", path = "../rose-ws" }
+rose-xhttp = { version = "0.1.0", path = "../rose-xhttp" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

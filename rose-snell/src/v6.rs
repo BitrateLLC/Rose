@@ -10,6 +10,7 @@ use crate::{Dialer, Endpoint, Error, Result};
 use aes_gcm::{aead::AeadInPlace, Aes128Gcm, Nonce};
 use rose_core::{with_optional_timeout, DefaultDialer};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -138,6 +139,21 @@ impl SnellV6Server {
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
         let peer = client.peer_addr().ok();
         let (read_half, write_half) = client.into_split();
+        self.serve_stream(peer, read_half, write_half).await
+    }
+
+    /// Handles one Snell v6 stream over any async transport (for example TLS,
+    /// WebSocket, gRPC, XHTTP, HTTP/2, mKCP, QUIC, ShadowTLS, or Simple-Obfs).
+    pub async fn serve_stream<R, W>(
+        &self,
+        peer: Option<SocketAddr>,
+        read_half: R,
+        write_half: W,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
         let (reader, writer, first_record) = with_optional_timeout(
             self.config.handshake_timeout,
             async {

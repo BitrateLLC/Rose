@@ -12,7 +12,9 @@ use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(test)]
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(test)]
 use tokio::net::TcpStream;
 
 const HTTP_HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
@@ -127,10 +129,7 @@ pub enum ObfsMode {
     Tls,
 }
 
-/// Split and wrap an accepted Tokio TCP stream with server-side obfuscation.
-///
-/// Protocol parsing and output headers are deferred until the corresponding
-/// half is first used.
+#[cfg(test)]
 pub(crate) fn wrap(
     stream: TcpStream,
     mode: ObfsMode,
@@ -139,6 +138,10 @@ pub(crate) fn wrap(
     wrap_halves(reader, writer, mode)
 }
 
+/// Wrap split async stream halves with server-side obfuscation.
+///
+/// Protocol parsing and output headers are deferred until the corresponding
+/// half is first used.
 pub(crate) fn wrap_halves<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: R,
     writer: W,

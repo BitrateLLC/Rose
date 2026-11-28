@@ -314,3 +314,53 @@ fn v6_validates_psk_length() {
         ));
     }
 }
+
+#[tokio::test]
+async fn v6_serve_stream_works_over_duplex() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Endpoint::from(echo.local_addr().unwrap());
+    let echo_task = tokio::spawn(async move {
+        let (mut peer, _) = echo.accept().await.unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        peer.write_all(&received).await.unwrap();
+    });
+
+    let mut cfg = V6ServerConfig::new(Endpoint::new("127.0.0.1", 0), PSK);
+    cfg.mode = V6Mode::Default;
+    let server = SnellV6Server::new(cfg).unwrap();
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let worker = tokio::spawn(async move {
+        server
+            .serve_stream(None, server_read, server_write)
+            .await
+    });
+
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let mut writer = WireWriter::new(
+        client_write,
+        PSK,
+        V6Mode::Default,
+        make_profile(V6Mode::Default, PSK),
+    )
+    .unwrap();
+    write_connect(&mut writer, b"", &destination, b"v6-duplex").await;
+    writer.send_record(&[]).await.unwrap();
+
+    let mut reader = WireReader::new(
+        client_read,
+        PSK,
+        V6Mode::Default,
+        make_profile(V6Mode::Default, PSK),
+    )
+    .await
+    .unwrap();
+    let reply = reader.record().await.unwrap().unwrap();
+    assert_eq!(reply, b"\x00v6-duplex");
+    assert!(reader.record().await.unwrap().is_none());
+
+    drop((reader, writer));
+    echo_task.await.unwrap();
+    worker.await.unwrap().unwrap();
+}

@@ -45,6 +45,24 @@ pub trait Dialer: Send + Sync {
     }
 }
 
+impl<T: Dialer + ?Sized> Dialer for std::sync::Arc<T> {
+    fn connect_tcp<'a>(
+        &'a self,
+        context: &'a SessionContext,
+        destination: &'a Endpoint,
+    ) -> BoxFuture<'a, Result<TcpStream>> {
+        (**self).connect_tcp(context, destination)
+    }
+
+    fn resolve_udp<'a>(
+        &'a self,
+        context: &'a SessionContext,
+        destination: &'a Endpoint,
+    ) -> BoxFuture<'a, Result<Vec<SocketAddr>>> {
+        (**self).resolve_udp(context, destination)
+    }
+}
+
 /// Default [`Dialer`] backed by `tokio::net::TcpStream` and `tokio::net::lookup_host`.
 pub struct DefaultDialer {
     connect_timeout: Option<Duration>,

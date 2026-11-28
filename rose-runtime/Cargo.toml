@@ -1,0 +1,111 @@
+[package]
+name = "rose-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Pluggable, feature-gated assembly runtime, dynamic registry, and routing dialer for Rose proxy protocol and transport crates"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+include = ["/src/", "/tests/", "/LICENSE", "/README.md"]
+keywords = ["proxy", "plugin", "runtime", "router", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["tls"]
+tls = ["rose-core/tls"]
+
+# Stream proxy protocol adapters
+vless = ["dep:rose-vless"]
+vmess = ["dep:rose-vmess"]
+trojan = ["dep:rose-trojan"]
+shadowsocks = ["dep:rose-shadowsocks"]
+snell = ["dep:rose-snell"]
+socks = ["dep:rose-socks"]
+http = ["dep:rose-http"]
+mixed = ["dep:rose-mixed"]
+dokodemo = ["dep:rose-dokodemo"]
+anytls = ["dep:rose-anytls"]
+naive = ["dep:rose-naive"]
+
+# Integrated / L3 / QUIC protocol adapters
+hysteria = ["dep:rose-hysteria"]
+hysteria2 = ["dep:rose-hysteria2"]
+tuic = ["dep:rose-tuic"]
+masque = ["dep:rose-masque"]
+wireguard = ["dep:rose-wireguard"]
+
+# Transport & obfuscation adapters
+ws = ["dep:rose-ws"]
+grpc = ["dep:rose-grpc"]
+xhttp = ["dep:rose-xhttp"]
+httpupgrade = ["dep:rose-httpupgrade"]
+h2 = ["dep:rose-h2"]
+quic = ["dep:rose-quic"]
+mkcp = ["dep:rose-mkcp"]
+obfs = ["dep:rose-obfs"]
+shadowtls = ["dep:rose-shadowtls"]
+
+# Convenience feature bundles
+stream-protocols = [
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "snell",
+    "socks",
+    "http",
+    "mixed",
+    "dokodemo",
+    "anytls",
+    "naive",
+]
+integrated-protocols = [
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "masque",
+    "wireguard",
+]
+all-protocols = ["stream-protocols", "integrated-protocols"]
+all-transports = [
+    "ws",
+    "grpc",
+    "xhttp",
+    "httpupgrade",
+    "h2",
+    "quic",
+    "mkcp",
+    "obfs",
+    "shadowtls",
+]
+full = ["tls", "all-protocols", "all-transports"]
+
+[dependencies]
+rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+rose-anytls = { version = "0.1.0", path = "../rose-anytls", optional = true }
+rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo", optional = true }
+rose-grpc = { version = "0.1.0", path = "../rose-grpc", optional = true }
+rose-h2 = { version = "0.1.0", path = "../rose-h2", optional = true }
+rose-http = { version = "0.1.0", path = "../rose-http", optional = true }
+rose-httpupgrade = { version = "0.1.0", path = "../rose-httpupgrade", optional = true }
+rose-hysteria = { version = "0.1.0", path = "../rose-hysteria", optional = true }
+rose-hysteria2 = { version = "0.1.0", path = "../rose-hysteria2", optional = true }
+rose-masque = { version = "0.1.0", path = "../rose-masque", optional = true }
+rose-mixed = { version = "0.1.0", path = "../rose-mixed", optional = true }
+rose-mkcp = { version = "0.1.0", path = "../rose-mkcp", optional = true }
+rose-naive = { version = "0.1.0", path = "../rose-naive", optional = true }
+rose-obfs = { version = "0.1.0", path = "../rose-obfs", optional = true }
+rose-quic = { version = "0.1.0", path = "../rose-quic", optional = true }
+rose-shadowsocks = { version = "0.1.0", path = "../rose-shadowsocks", optional = true }
+rose-shadowtls = { version = "0.1.0", path = "../rose-shadowtls", optional = true }
+rose-snell = { version = "0.1.0", path = "../rose-snell", optional = true }
+rose-socks = { version = "0.1.0", path = "../rose-socks", optional = true }
+rose-trojan = { version = "0.1.0", path = "../rose-trojan", optional = true }
+rose-tuic = { version = "0.1.0", path = "../rose-tuic", optional = true }
+rose-vless = { version = "0.1.0", path = "../rose-vless", optional = true }
+rose-vmess = { version = "0.1.0", path = "../rose-vmess", optional = true }
+rose-wireguard = { version = "0.1.0", path = "../rose-wireguard", optional = true }
+rose-ws = { version = "0.1.0", path = "../rose-ws", optional = true }
+rose-xhttp = { version = "0.1.0", path = "../rose-xhttp", optional = true }

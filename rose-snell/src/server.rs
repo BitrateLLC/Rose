@@ -5,9 +5,10 @@ use crate::salt_cache::SaltReplayCache;
 use crate::{obfs, session, Dialer, Endpoint, Error, ObfsMode, Result};
 use rose_core::{with_optional_timeout, DefaultDialer};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -121,7 +122,23 @@ impl SnellServer {
     /// Handles one accepted TCP connection, including any subsequent reused tunnels.
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
         let peer = client.peer_addr().ok();
-        let (mut input, output) = obfs::wrap(client, self.config.obfs_mode);
+        let (reader, writer) = client.into_split();
+        self.serve_stream(peer, reader, writer).await
+    }
+
+    /// Handles one Snell v4/v5 stream over any async transport (for example TLS,
+    /// WebSocket, gRPC, XHTTP, HTTP/2, mKCP, QUIC, ShadowTLS, or Simple-Obfs).
+    pub async fn serve_stream<R, W>(
+        &self,
+        peer: Option<SocketAddr>,
+        reader: R,
+        writer: W,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let (mut input, output) = obfs::wrap_halves(reader, writer, self.config.obfs_mode);
         let (reader, writer, first_record) = with_optional_timeout(
             self.config.handshake_timeout,
             async {

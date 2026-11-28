@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for packaged archives (defaults to short commit SHA)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build rose (${{ matrix.arch }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            target: x86_64-unknown-linux-gnu
+            expected_elf: "x86-64"
+            cross: false
+          - arch: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            expected_elf: "ARM aarch64"
+            cross: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install aarch64 GNU cross-linker
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rose-server/target
+          key: release-${{ matrix.target }}-${{ hashFiles('rose-server/Cargo.lock') }}
+          restore-keys: |
+            release-${{ matrix.target }}-
+
+      - name: Build release binary (${{ matrix.target }})
+        env:
+          RUSTFLAGS: "-D warnings"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --manifest-path rose-server/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Verify ELF architecture and dynamic dependencies
+        shell: bash
+        run: |
+          BIN="rose-server/target/${{ matrix.target }}/release/rose"
+          INFO="$(file "$BIN")"
+          echo "$INFO"
+          echo "$INFO" | grep -q "${{ matrix.expected_elf }}"
+          echo "Dynamic dependencies:"
+          readelf -d "$BIN" | grep NEEDED || true
+          if readelf -d "$BIN" | grep -E 'libssl|libcrypto'; then
+            echo "ERROR: unexpected OpenSSL dependency found!"
+            exit 1
+          fi
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          PKG="rose-${VERSION}-${{ matrix.arch }}"
+          mkdir -p "dist/${PKG}"
+          cp "rose-server/target/${{ matrix.target }}/release/rose" "dist/${PKG}/rose"
+          chmod +x "dist/${PKG}/rose"
+          cp rose-server/config.example.json "dist/${PKG}/config.example.json"
+          cp rose-server/rose.service "dist/${PKG}/rose.service"
+          cp rose-server/README.md "dist/${PKG}/README.md"
+          cp rose-server/LICENSE "dist/${PKG}/LICENSE"
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/${PKG}.tar.gz" "${PKG}"
+          (cd release-assets && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh release-assets/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rose-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
