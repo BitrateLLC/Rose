@@ -460,7 +460,7 @@ async fn handle_stream(
     let upstream = match with_optional_timeout(state.connect_timeout, async {
         state
             .dialer
-            .connect_tcp(&ctx, &endpoint)
+            .connect_tcp_metered(&ctx, &endpoint)
             .await
             .map_err(Error::from)
     })

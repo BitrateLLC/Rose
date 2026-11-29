@@ -6,7 +6,6 @@ use rose_core::{packetaddr, udp, with_optional_timeout, xudp};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 const MAX_UDP_DATAGRAM: usize = 16 * 1024;
 
@@ -59,7 +58,7 @@ where
         Command::Tcp => {
             let destination = req.destination.ok_or(Error::InvalidHeader)?;
             let target = dialer
-                .connect_tcp(&context, &destination.to_endpoint())
+                .connect_tcp_metered(&context, &destination.to_endpoint())
                 .await?;
             relay_tcp(chunk_reader, chunk_writer, target).await
         }
@@ -97,7 +96,7 @@ where
 async fn relay_tcp<R, W>(
     mut reader: ChunkReader<R>,
     mut writer: ChunkWriter<W>,
-    target: TcpStream,
+    target: rose_core::MeteredTcpStream,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,

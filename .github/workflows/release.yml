@@ -72,40 +72,66 @@ jobs:
           restore-keys: |
             release-${{ matrix.target }}-
 
-      - name: Build release binary (${{ matrix.target }})
+      - name: Build, verify, and package full (agent + standalone) release (${{ matrix.target }})
         env:
           RUSTFLAGS: "-D warnings"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: |
-          cargo build --manifest-path rose-server/Cargo.toml --release --target ${{ matrix.target }}
-
-      - name: Verify ELF architecture and dynamic dependencies
         shell: bash
         run: |
+          set -euo pipefail
+          cargo build --manifest-path rose-server/Cargo.toml --release --target ${{ matrix.target }}
           BIN="rose-server/target/${{ matrix.target }}/release/rose"
           INFO="$(file "$BIN")"
           echo "$INFO"
           echo "$INFO" | grep -q "${{ matrix.expected_elf }}"
-          echo "Dynamic dependencies:"
+          echo "Dynamic dependencies (full/agent):"
           readelf -d "$BIN" | grep NEEDED || true
           if readelf -d "$BIN" | grep -E 'libssl|libcrypto'; then
             echo "ERROR: unexpected OpenSSL dependency found!"
             exit 1
           fi
 
-      - name: Package release archive
-        shell: bash
-        run: |
           VERSION="${{ steps.meta.outputs.version }}"
           PKG="rose-${VERSION}-${{ matrix.arch }}"
-          mkdir -p "dist/${PKG}"
-          cp "rose-server/target/${{ matrix.target }}/release/rose" "dist/${PKG}/rose"
+          mkdir -p "dist/${PKG}" release-assets
+          cp "$BIN" "dist/${PKG}/rose"
+          chmod +x "dist/${PKG}/rose"
+          cp rose-server/config.example.json "dist/${PKG}/config.example.json"
+          cp rose-server/agent.example.json "dist/${PKG}/agent.example.json"
+          cp rose-server/rose.service "dist/${PKG}/rose.service"
+          cp rose-server/README.md "dist/${PKG}/README.md"
+          cp rose-server/LICENSE "dist/${PKG}/LICENSE"
+          tar -C dist -czf "release-assets/${PKG}.tar.gz" "${PKG}"
+          (cd release-assets && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+
+      - name: Build, verify, and package standalone-only release (${{ matrix.target }})
+        env:
+          RUSTFLAGS: "-D warnings"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path rose-server/Cargo.toml --release --no-default-features --target ${{ matrix.target }}
+          BIN="rose-server/target/${{ matrix.target }}/release/rose"
+          INFO="$(file "$BIN")"
+          echo "$INFO"
+          echo "$INFO" | grep -q "${{ matrix.expected_elf }}"
+          echo "Dynamic dependencies (standalone):"
+          readelf -d "$BIN" | grep NEEDED || true
+          if readelf -d "$BIN" | grep -E 'libssl|libcrypto'; then
+            echo "ERROR: unexpected OpenSSL dependency found!"
+            exit 1
+          fi
+
+          VERSION="${{ steps.meta.outputs.version }}"
+          PKG="rose-standalone-${VERSION}-${{ matrix.arch }}"
+          mkdir -p "dist/${PKG}" release-assets
+          cp "$BIN" "dist/${PKG}/rose"
           chmod +x "dist/${PKG}/rose"
           cp rose-server/config.example.json "dist/${PKG}/config.example.json"
           cp rose-server/rose.service "dist/${PKG}/rose.service"
           cp rose-server/README.md "dist/${PKG}/README.md"
           cp rose-server/LICENSE "dist/${PKG}/LICENSE"
-          mkdir -p release-assets
           tar -C dist -czf "release-assets/${PKG}.tar.gz" "${PKG}"
           (cd release-assets && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh release-assets/

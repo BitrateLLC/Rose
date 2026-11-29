@@ -511,7 +511,7 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
         let remote = match with_optional_timeout(
             self.dial_timeout,
-            self.dialer.connect_tcp(&ctx, &endpoint),
+            self.dialer.connect_tcp_metered(&ctx, &endpoint),
         )
         .await
         {

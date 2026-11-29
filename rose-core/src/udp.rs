@@ -61,7 +61,9 @@ where
             if payload.len() > max_packet {
                 return Err(Error::PayloadTooLarge(payload.len()));
             }
-            let _ = socket.send(&payload).await;
+            if let Ok(sent) = socket.send(&payload).await {
+                dialer.record_udp(context, sent as u64, 0);
+            }
         }
         Ok::<(), Error>(())
     };
@@ -72,6 +74,7 @@ where
             match socket.recv(&mut buf).await {
                 Ok(len) => {
                     if len <= max_packet {
+                        dialer.record_udp(context, 0, len as u64);
                         writer.write_packet(&buf[..len]).await?;
                     }
                 }

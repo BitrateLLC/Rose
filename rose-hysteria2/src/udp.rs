@@ -121,11 +121,17 @@ impl UdpState {
                 return;
             };
             for target_addr in addrs.into_iter().map(normalize_addr) {
-                let Some(socket) = state.get_or_create_socket(session_id, &conn, target_addr.is_ipv6())
-                else {
+                let Some(socket) = state.get_or_create_socket(
+                    session_id,
+                    &conn,
+                    target_addr.is_ipv6(),
+                    Arc::clone(&dialer),
+                    ctx.clone(),
+                ) else {
                     continue;
                 };
-                if socket.send_to(&payload, target_addr).await.is_ok() {
+                if let Ok(sent) = socket.send_to(&payload, target_addr).await {
+                    dialer.record_udp(&ctx, sent as u64, 0);
                     break;
                 }
             }
@@ -208,11 +214,13 @@ impl UdpState {
         Some((msg.session_id, entry.addr, Bytes::from(combined)))
     }
 
-    fn get_or_create_socket(
+    fn get_or_create_socket<D: Dialer + 'static>(
         self: &Arc<Self>,
         session_id: u32,
         conn: &Connection,
         is_ipv6: bool,
+        dialer: Arc<D>,
+        ctx: SessionContext,
     ) -> Option<Arc<UdpSocket>> {
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let (generation, last_active, shutdown_rx) = if let Some(existing) = map.get_mut(&session_id)
@@ -289,6 +297,7 @@ impl UdpState {
                     Err(_) => break,
                 };
                 *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                dialer.record_udp(&ctx, 0, n as u64);
                 let addr_str = normalize_addr(src_addr).to_string();
                 let packet_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
                 send_fragmented_reply(&conn, session_id, packet_id, &addr_str, &buf[..n]);

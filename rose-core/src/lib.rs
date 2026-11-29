@@ -22,7 +22,10 @@ pub mod xudp;
 
 pub use address::{Address, Destination, Endpoint};
 pub use error::{Error, Result};
-pub use policy::{with_optional_timeout, BoxFuture, DefaultDialer, Dialer, SessionContext};
+pub use policy::{
+    with_optional_timeout, BoxFuture, DefaultDialer, Dialer, MeteredReadHalf, MeteredTcpStream,
+    MeteredWriteHalf, SessionContext, TrafficHook,
+};
 #[cfg(feature = "tls")]
 pub use reality::{parse_short_id, RealityConfig};
 #[cfg(feature = "tls")]

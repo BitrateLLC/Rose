@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 /// Serves a plain (non-TLS or externally wrapped) async VLESS session.
 pub(crate) async fn serve_plain<R, W>(
@@ -41,7 +40,7 @@ where
         Command::Tcp => {
             let destination = request.destination.ok_or(Error::InvalidRequest)?;
             let target = dialer
-                .connect_tcp(&context, &destination.to_endpoint())
+                .connect_tcp_metered(&context, &destination.to_endpoint())
                 .await?;
             relay_tcp_plain(reader, response, target).await
         }
@@ -85,7 +84,7 @@ where
         Command::Tcp => {
             let destination = request.destination.ok_or(Error::InvalidRequest)?;
             let target = dialer
-                .connect_tcp(&context, &destination.to_endpoint())
+                .connect_tcp_metered(&context, &destination.to_endpoint())
                 .await?;
             if user.flow == FLOW_VISION {
                 let state = VisionState::new(user.uuid);
@@ -160,7 +159,7 @@ where
 async fn relay_tcp_plain<R, W>(
     mut reader: R,
     mut response: ResponseWriter<W>,
-    target: TcpStream,
+    target: rose_core::MeteredTcpStream,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -191,7 +190,7 @@ where
 async fn relay_tcp_vision<R, W>(
     mut reader: VisionReader<R>,
     mut writer: VisionWriter<ResponseWriter<W>>,
-    target: TcpStream,
+    target: rose_core::MeteredTcpStream,
 ) -> Result<()>
 where
     R: DirectAsyncRead,

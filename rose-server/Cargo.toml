@@ -12,7 +12,12 @@ categories = ["command-line-utilities", "network-programming"]
 name = "rose"
 path = "src/main.rs"
 
+[features]
+default = ["agent"]
+agent = ["dep:rose-agent"]
+
 [dependencies]
+rose-agent = { version = "0.1.0", path = "../rose-agent", optional = true }
 rose-anytls = { version = "0.1.0", path = "../rose-anytls" }
 rose-core = { version = "0.1.0", path = "../rose-core", features = ["tls", "quic"] }
 rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo" }

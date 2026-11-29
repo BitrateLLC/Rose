@@ -26,9 +26,9 @@ use rand_core::OsRng;
 use rsa::pss::BlindedSigningKey;
 use rsa::signature::SignatureEncoding;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter,
-    Nonce as RustlsNonce, OutboundOpaqueMessage, OutboundPlainMessage, Tls13AeadAlgorithm,
-    UnsupportedOperationError,
+    make_tls13_aad, AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter,
+    MessageEncrypter, Nonce as RustlsNonce, OutboundOpaqueMessage, OutboundPlainMessage,
+    PrefixedPayload, Tls13AeadAlgorithm, UnsupportedOperationError,
 };
 use rustls::crypto::hash::{self, HashAlgorithm};
 use rustls::crypto::hmac as rhmac;
@@ -45,8 +45,8 @@ use rustls::quic::{
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, Signer as RustlsSigner, SigningKey as RustlsSigningKey};
 use rustls::{
-    CipherSuite, Error as RustlsError, NamedGroup, SignatureAlgorithm, SignatureScheme,
-    SupportedCipherSuite, Tls13CipherSuite,
+    CipherSuite, ContentType, Error as RustlsError, NamedGroup, ProtocolVersion,
+    SignatureAlgorithm, SignatureScheme, SupportedCipherSuite, Tls13CipherSuite,
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::any::Any;
@@ -65,6 +65,54 @@ const RETRY_INTEGRITY_NONCE_V1: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
 
+static ALL_VERIFY_ALGS: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = &[
+    &PURE_ED25519_VERIFY,
+    &PURE_ECDSA_P256_SHA256_VERIFY,
+    &PURE_ECDSA_P256_SHA384_VERIFY,
+    &PURE_ECDSA_P384_SHA384_VERIFY,
+    &PURE_ECDSA_P384_SHA256_VERIFY,
+    &PURE_RSA_PSS_SHA256_VERIFY,
+    &PURE_RSA_PSS_SHA384_VERIFY,
+    &PURE_RSA_PSS_SHA512_VERIFY,
+    &PURE_RSA_PKCS1_SHA256_VERIFY,
+    &PURE_RSA_PKCS1_SHA384_VERIFY,
+    &PURE_RSA_PKCS1_SHA512_VERIFY,
+];
+
+static VERIFY_ED25519_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_ED25519_VERIFY];
+static VERIFY_ECDSA_P256_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_ECDSA_P256_SHA256_VERIFY];
+static VERIFY_ECDSA_P384_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_ECDSA_P384_SHA384_VERIFY];
+static VERIFY_RSA_PSS_256_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_RSA_PSS_SHA256_VERIFY];
+static VERIFY_RSA_PSS_384_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_RSA_PSS_SHA384_VERIFY];
+static VERIFY_RSA_PSS_512_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_RSA_PSS_SHA512_VERIFY];
+static VERIFY_RSA_PKCS1_256_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_RSA_PKCS1_SHA256_VERIFY];
+static VERIFY_RSA_PKCS1_384_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_RSA_PKCS1_SHA384_VERIFY];
+static VERIFY_RSA_PKCS1_512_SLICE: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
+    &[&PURE_RSA_PKCS1_SHA512_VERIFY];
+
+static VERIFY_ALG_MAPPING: &[(
+    SignatureScheme,
+    &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
+)] = &[
+    (SignatureScheme::ED25519, VERIFY_ED25519_SLICE),
+    (SignatureScheme::ECDSA_NISTP256_SHA256, VERIFY_ECDSA_P256_SLICE),
+    (SignatureScheme::ECDSA_NISTP384_SHA384, VERIFY_ECDSA_P384_SLICE),
+    (SignatureScheme::RSA_PSS_SHA256, VERIFY_RSA_PSS_256_SLICE),
+    (SignatureScheme::RSA_PSS_SHA384, VERIFY_RSA_PSS_384_SLICE),
+    (SignatureScheme::RSA_PSS_SHA512, VERIFY_RSA_PSS_512_SLICE),
+    (SignatureScheme::RSA_PKCS1_SHA256, VERIFY_RSA_PKCS1_256_SLICE),
+    (SignatureScheme::RSA_PKCS1_SHA384, VERIFY_RSA_PKCS1_384_SLICE),
+    (SignatureScheme::RSA_PKCS1_SHA512, VERIFY_RSA_PKCS1_512_SLICE),
+];
+
 /// Returns a 100% pure-Rust `rustls::crypto::CryptoProvider` supporting TLS 1.3 + RFC 9001 QUIC.
 pub fn pure_rust_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
@@ -75,8 +123,8 @@ pub fn pure_rust_crypto_provider() -> Arc<CryptoProvider> {
         ],
         kx_groups: vec![&X25519Group],
         signature_verification_algorithms: WebPkiSupportedAlgorithms {
-            all: &[],
-            mapping: &[],
+            all: ALL_VERIFY_ALGS,
+            mapping: VERIFY_ALG_MAPPING,
         },
         secure_random: &PureSecureRandom,
         key_provider: &PureKeyProvider,
@@ -593,6 +641,541 @@ impl QuinnAeadKey for PureTokenAead {
 #[derive(Debug)]
 struct PureSecureRandom;
 
+#[derive(Debug)]
+struct PureEd25519Verify;
+
+impl rustls_pki_types::SignatureVerificationAlgorithm for PureEd25519Verify {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rustls_pki_types::InvalidSignature> {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let pk_bytes: [u8; 32] = public_key
+            .try_into()
+            .map_err(|_| rustls_pki_types::InvalidSignature)?;
+        let vk =
+            VerifyingKey::from_bytes(&pk_bytes).map_err(|_| rustls_pki_types::InvalidSignature)?;
+        let sig =
+            Signature::from_slice(signature).map_err(|_| rustls_pki_types::InvalidSignature)?;
+        vk.verify(message, &sig)
+            .map_err(|_| rustls_pki_types::InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ED25519
+    }
+
+    fn signature_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ED25519
+    }
+}
+
+#[derive(Debug)]
+struct PureEcdsaP256Sha256Verify;
+
+impl rustls_pki_types::SignatureVerificationAlgorithm for PureEcdsaP256Sha256Verify {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rustls_pki_types::InvalidSignature> {
+        use p256::ecdsa::signature::Verifier;
+        use p256::ecdsa::{DerSignature, VerifyingKey};
+        let vk = VerifyingKey::from_sec1_bytes(public_key)
+            .map_err(|_| rustls_pki_types::InvalidSignature)?;
+        let sig =
+            DerSignature::from_bytes(signature).map_err(|_| rustls_pki_types::InvalidSignature)?;
+        vk.verify(message, &sig)
+            .map_err(|_| rustls_pki_types::InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ECDSA_P256
+    }
+
+    fn signature_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ECDSA_SHA256
+    }
+}
+
+#[derive(Debug)]
+struct PureEcdsaP256Sha384Verify;
+
+impl rustls_pki_types::SignatureVerificationAlgorithm for PureEcdsaP256Sha384Verify {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rustls_pki_types::InvalidSignature> {
+        use p256::ecdsa::signature::hazmat::PrehashVerifier;
+        use p256::ecdsa::{DerSignature, VerifyingKey};
+        let vk = VerifyingKey::from_sec1_bytes(public_key)
+            .map_err(|_| rustls_pki_types::InvalidSignature)?;
+        let sig =
+            DerSignature::from_bytes(signature).map_err(|_| rustls_pki_types::InvalidSignature)?;
+        let digest = Sha384::digest(message);
+        vk.verify_prehash(&digest[..32], &sig)
+            .map_err(|_| rustls_pki_types::InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ECDSA_P256
+    }
+
+    fn signature_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ECDSA_SHA384
+    }
+}
+
+/// Pure-Rust NIST P-384 (secp384r1) ECDSA verifier supporting SHA-384 and SHA-256 digests
+/// (covers Let's Encrypt E5/E6, Cloudflare, Google Trust Services, and other public ECDSA CAs
+/// with zero C dependencies and zero additional crates).
+#[derive(Debug)]
+struct PureEcdsaP384Verify {
+    use_sha384: bool,
+}
+
+impl rustls_pki_types::SignatureVerificationAlgorithm for PureEcdsaP384Verify {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rustls_pki_types::InvalidSignature> {
+        let digest_bytes: Vec<u8> = if self.use_sha384 {
+            Sha384::digest(message).to_vec()
+        } else {
+            Sha256::digest(message).to_vec()
+        };
+        if p384_ecdsa_verify_digest(public_key, &digest_bytes, signature) {
+            Ok(())
+        } else {
+            Err(rustls_pki_types::InvalidSignature)
+        }
+    }
+
+    fn public_key_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::ECDSA_P384
+    }
+
+    fn signature_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        if self.use_sha384 {
+            rustls_pki_types::alg_id::ECDSA_SHA384
+        } else {
+            rustls_pki_types::alg_id::ECDSA_SHA256
+        }
+    }
+}
+
+// --- Pure-Rust NIST P-384 (SEC 2 v2.0 secp384r1) ECDSA verification using `rsa::BigUint` ---
+
+const P384_P_BYTES: [u8; 48] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+];
+const P384_B_BYTES: [u8; 48] = [
+    0xb3, 0x31, 0x2f, 0xa7, 0xe2, 0x3e, 0xe7, 0xe4, 0x98, 0x8e, 0x05, 0x6b, 0xe3, 0xf8, 0x2d, 0x19,
+    0x18, 0x1d, 0x9c, 0x6e, 0xfe, 0x81, 0x41, 0x12, 0x03, 0x14, 0x08, 0x8f, 0x50, 0x13, 0x87, 0x5a,
+    0xc6, 0x56, 0x39, 0x8d, 0x8a, 0x2e, 0xd1, 0x9d, 0x2a, 0x85, 0xc8, 0xed, 0xd3, 0xec, 0x2a, 0xef,
+];
+const P384_N_BYTES: [u8; 48] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf,
+    0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+];
+const P384_GX_BYTES: [u8; 48] = [
+    0xaa, 0x87, 0xca, 0x22, 0xbe, 0x8b, 0x05, 0x37, 0x8e, 0xb1, 0xc7, 0x1e, 0xf3, 0x20, 0xad, 0x74,
+    0x6e, 0x1d, 0x3b, 0x62, 0x8b, 0xa7, 0x9b, 0x98, 0x59, 0xf7, 0x41, 0xe0, 0x82, 0x54, 0x2a, 0x38,
+    0x55, 0x02, 0xf2, 0x5d, 0xbf, 0x55, 0x29, 0x6c, 0x3a, 0x54, 0x5e, 0x38, 0x72, 0x76, 0x0a, 0xb7,
+];
+const P384_GY_BYTES: [u8; 48] = [
+    0x36, 0x17, 0xde, 0x4a, 0x96, 0x26, 0x2c, 0x6f, 0x5d, 0x9e, 0x98, 0xbf, 0x92, 0x92, 0xdc, 0x29,
+    0xf8, 0xf4, 0x1d, 0xbd, 0x28, 0x9a, 0x14, 0x7c, 0xe9, 0xda, 0x31, 0x13, 0xb5, 0xf0, 0xb8, 0xc0,
+    0x0a, 0x60, 0xb1, 0xce, 0x1d, 0x7e, 0x81, 0x9d, 0x7a, 0x43, 0x1d, 0x7c, 0x90, 0xea, 0x0e, 0x5f,
+];
+
+#[derive(Clone)]
+struct P384JacPoint {
+    x: rsa::BigUint,
+    y: rsa::BigUint,
+    z: rsa::BigUint,
+}
+
+fn p384_fadd(a: &rsa::BigUint, b: &rsa::BigUint, p: &rsa::BigUint) -> rsa::BigUint {
+    let s = a + b;
+    if &s >= p { s - p } else { s }
+}
+
+fn p384_fsub(a: &rsa::BigUint, b: &rsa::BigUint, p: &rsa::BigUint) -> rsa::BigUint {
+    if a >= b { a - b } else { (p + a) - b }
+}
+
+fn p384_fmul(a: &rsa::BigUint, b: &rsa::BigUint, p: &rsa::BigUint) -> rsa::BigUint {
+    (a * b) % p
+}
+
+fn p384_fsq(a: &rsa::BigUint, p: &rsa::BigUint) -> rsa::BigUint {
+    (a * a) % p
+}
+
+fn p384_double(pt: Option<&P384JacPoint>, p: &rsa::BigUint) -> Option<P384JacPoint> {
+    let pt = pt?;
+    if pt.y == rsa::BigUint::from(0u8) || pt.z == rsa::BigUint::from(0u8) {
+        return None;
+    }
+    let delta = p384_fsq(&pt.z, p);
+    let gamma = p384_fsq(&pt.y, p);
+    let beta = p384_fmul(&pt.x, &gamma, p);
+    let x_minus_d = p384_fsub(&pt.x, &delta, p);
+    let x_plus_d = p384_fadd(&pt.x, &delta, p);
+    let alpha = (rsa::BigUint::from(3u8) * p384_fmul(&x_minus_d, &x_plus_d, p)) % p;
+    let eight_beta = (rsa::BigUint::from(8u8) * &beta) % p;
+    let x3 = p384_fsub(&p384_fsq(&alpha, p), &eight_beta, p);
+    let y_plus_z = p384_fadd(&pt.y, &pt.z, p);
+    let z3 = p384_fsub(&p384_fsub(&p384_fsq(&y_plus_z, p), &gamma, p), &delta, p);
+    let four_beta = (rsa::BigUint::from(4u8) * &beta) % p;
+    let eight_gamma_sq = (rsa::BigUint::from(8u8) * p384_fsq(&gamma, p)) % p;
+    let y3 = p384_fsub(
+        &p384_fmul(&alpha, &p384_fsub(&four_beta, &x3, p), p),
+        &eight_gamma_sq,
+        p,
+    );
+    if z3 == rsa::BigUint::from(0u8) {
+        None
+    } else {
+        Some(P384JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        })
+    }
+}
+
+fn p384_add(
+    p1: Option<&P384JacPoint>,
+    p2: Option<&P384JacPoint>,
+    p: &rsa::BigUint,
+) -> Option<P384JacPoint> {
+    let (Some(a), Some(b)) = (p1, p2) else {
+        return p1.cloned().or_else(|| p2.cloned());
+    };
+    let z1z1 = p384_fsq(&a.z, p);
+    let z2z2 = p384_fsq(&b.z, p);
+    let u1 = p384_fmul(&a.x, &z2z2, p);
+    let u2 = p384_fmul(&b.x, &z1z1, p);
+    let s1 = p384_fmul(&a.y, &p384_fmul(&b.z, &z2z2, p), p);
+    let s2 = p384_fmul(&b.y, &p384_fmul(&a.z, &z1z1, p), p);
+    if u1 == u2 {
+        return if s1 == s2 {
+            p384_double(Some(a), p)
+        } else {
+            None
+        };
+    }
+    let h = p384_fsub(&u2, &u1, p);
+    let two_h = p384_fadd(&h, &h, p);
+    let i = p384_fsq(&two_h, p);
+    let j = p384_fmul(&h, &i, p);
+    let s2_minus_s1 = p384_fsub(&s2, &s1, p);
+    let r = p384_fadd(&s2_minus_s1, &s2_minus_s1, p);
+    let v = p384_fmul(&u1, &i, p);
+    let two_v = p384_fadd(&v, &v, p);
+    let x3 = p384_fsub(&p384_fsub(&p384_fsq(&r, p), &j, p), &two_v, p);
+    let s1_j = p384_fmul(&s1, &j, p);
+    let two_s1_j = p384_fadd(&s1_j, &s1_j, p);
+    let y3 = p384_fsub(&p384_fmul(&r, &p384_fsub(&v, &x3, p), p), &two_s1_j, p);
+    let z1_plus_z2 = p384_fadd(&a.z, &b.z, p);
+    let z3 = p384_fmul(
+        &p384_fsub(&p384_fsub(&p384_fsq(&z1_plus_z2, p), &z1z1, p), &z2z2, p),
+        &h,
+        p,
+    );
+    if z3 == rsa::BigUint::from(0u8) {
+        None
+    } else {
+        Some(P384JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        })
+    }
+}
+
+fn p384_parse_sec1_point(sec1: &[u8], p: &rsa::BigUint, b: &rsa::BigUint) -> Option<P384JacPoint> {
+    let a = p - rsa::BigUint::from(3u8);
+    let one = rsa::BigUint::from(1u8);
+    match sec1 {
+        [0x04, rest @ ..] if rest.len() == 96 => {
+            let x = rsa::BigUint::from_bytes_be(&rest[..48]);
+            let y = rsa::BigUint::from_bytes_be(&rest[48..]);
+            if &x >= p || &y >= p {
+                return None;
+            }
+            // Verify y^2 == x^3 + a*x + b (mod p)
+            let lhs = p384_fsq(&y, p);
+            let x3 = p384_fmul(&p384_fsq(&x, p), &x, p);
+            let ax = p384_fmul(&a, &x, p);
+            let rhs = p384_fadd(&p384_fadd(&x3, &ax, p), b, p);
+            if lhs != rhs {
+                return None;
+            }
+            Some(P384JacPoint { x, y, z: one })
+        }
+        [tag @ (0x02 | 0x03), rest @ ..] if rest.len() == 48 => {
+            let x = rsa::BigUint::from_bytes_be(rest);
+            if &x >= p {
+                return None;
+            }
+            let x3 = p384_fmul(&p384_fsq(&x, p), &x, p);
+            let ax = p384_fmul(&a, &x, p);
+            let rhs = p384_fadd(&p384_fadd(&x3, &ax, p), b, p);
+            // Since p == 3 (mod 4), sqrt(rhs) = rhs^((p + 1) / 4) mod p
+            let exp = (p + &one) >> 2usize;
+            let mut y = rhs.modpow(&exp, p);
+            if p384_fsq(&y, p) != rhs {
+                return None;
+            }
+            let want_odd = *tag == 0x03;
+            let is_odd = (y.to_bytes_be().last().copied().unwrap_or(0) & 1) == 1;
+            if is_odd != want_odd {
+                y = p - y;
+            }
+            Some(P384JacPoint { x, y, z: one })
+        }
+        _ => None,
+    }
+}
+
+fn parse_der_length(input: &[u8]) -> Option<(usize, &[u8])> {
+    let (&first, rest) = input.split_first()?;
+    if first < 0x80 {
+        Some((first as usize, rest))
+    } else if first == 0x81 {
+        let (&len, rest) = rest.split_first()?;
+        if len < 0x80 {
+            return None; // non-minimal DER length
+        }
+        Some((len as usize, rest))
+    } else if first == 0x82 {
+        if rest.len() < 2 {
+            return None;
+        }
+        let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+        if len < 0x100 {
+            return None; // non-minimal DER length
+        }
+        Some((len, &rest[2..]))
+    } else {
+        None
+    }
+}
+
+fn parse_der_positive_int(input: &[u8]) -> Option<(rsa::BigUint, &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    if tag != 0x02 {
+        return None;
+    }
+    let (len, rest) = parse_der_length(rest)?;
+    if len == 0 || rest.len() < len {
+        return None;
+    }
+    let (bytes, rem) = rest.split_at(len);
+    // Reject negative integers and non-minimal leading zeros per strict DER.
+    if (bytes[0] & 0x80) != 0 {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == 0x00 && (bytes[1] & 0x80) == 0 {
+        return None;
+    }
+    Some((rsa::BigUint::from_bytes_be(bytes), rem))
+}
+
+fn parse_der_ecdsa_sig(der: &[u8]) -> Option<(rsa::BigUint, rsa::BigUint)> {
+    let (&tag, rest) = der.split_first()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (seq_len, rest) = parse_der_length(rest)?;
+    if rest.len() != seq_len {
+        return None;
+    }
+    let (r, rest) = parse_der_positive_int(rest)?;
+    let (s, rest) = parse_der_positive_int(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((r, s))
+}
+
+fn biguint_bit(n: &rsa::BigUint, bit_idx: usize) -> bool {
+    let bytes = n.to_bytes_be();
+    let byte_from_lsb = bit_idx / 8;
+    if byte_from_lsb >= bytes.len() {
+        return false;
+    }
+    let b = bytes[bytes.len() - 1 - byte_from_lsb];
+    ((b >> (bit_idx % 8)) & 1) != 0
+}
+
+fn p384_ecdsa_verify_digest(public_key: &[u8], digest: &[u8], signature: &[u8]) -> bool {
+    let p = rsa::BigUint::from_bytes_be(&P384_P_BYTES);
+    let b = rsa::BigUint::from_bytes_be(&P384_B_BYTES);
+    let n = rsa::BigUint::from_bytes_be(&P384_N_BYTES);
+    let zero = rsa::BigUint::from(0u8);
+    let one = rsa::BigUint::from(1u8);
+    let two = rsa::BigUint::from(2u8);
+
+    let Some(q) = p384_parse_sec1_point(public_key, &p, &b) else {
+        return false;
+    };
+    let Some((r, s)) = parse_der_ecdsa_sig(signature) else {
+        return false;
+    };
+    if r == zero || r >= n || s == zero || s >= n {
+        return false;
+    }
+
+    // FIPS 186-4: leftmost min(digest_bits, 384) bits interpreted as big-endian integer.
+    let z_bytes = if digest.len() > 48 {
+        &digest[..48]
+    } else {
+        digest
+    };
+    let z = rsa::BigUint::from_bytes_be(z_bytes) % &n;
+    let w = s.modpow(&(&n - &two), &n);
+    let u1 = (&z * &w) % &n;
+    let u2 = (&r * &w) % &n;
+
+    let g = P384JacPoint {
+        x: rsa::BigUint::from_bytes_be(&P384_GX_BYTES),
+        y: rsa::BigUint::from_bytes_be(&P384_GY_BYTES),
+        z: one,
+    };
+    let g_plus_q = p384_add(Some(&g), Some(&q), &p);
+
+    // Shamir's trick: compute u1*G + u2*Q in a single 384-bit pass.
+    let mut acc: Option<P384JacPoint> = None;
+    for bit_idx in (0..384).rev() {
+        acc = p384_double(acc.as_ref(), &p);
+        match (biguint_bit(&u1, bit_idx), biguint_bit(&u2, bit_idx)) {
+            (true, true) => acc = p384_add(acc.as_ref(), g_plus_q.as_ref(), &p),
+            (true, false) => acc = p384_add(acc.as_ref(), Some(&g), &p),
+            (false, true) => acc = p384_add(acc.as_ref(), Some(&q), &p),
+            (false, false) => {}
+        }
+    }
+
+    let Some(pt) = acc else {
+        return false;
+    };
+    let z2 = p384_fsq(&pt.z, &p);
+    let z2_inv = z2.modpow(&(&p - &two), &p);
+    let x_affine = p384_fmul(&pt.x, &z2_inv, &p);
+    (x_affine % &n) == r
+}
+
+#[derive(Debug)]
+enum PureRsaAlg {
+    Pkcs1Sha256,
+    Pkcs1Sha384,
+    Pkcs1Sha512,
+    PssSha256,
+    PssSha384,
+    PssSha512,
+}
+
+impl rustls_pki_types::SignatureVerificationAlgorithm for PureRsaAlg {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rustls_pki_types::InvalidSignature> {
+        use rsa::pkcs1::DecodeRsaPublicKey;
+        use rsa::signature::Verifier;
+        use rsa::RsaPublicKey;
+
+        let pk = RsaPublicKey::from_pkcs1_der(public_key)
+            .map_err(|_| rustls_pki_types::InvalidSignature)?;
+        match self {
+            Self::Pkcs1Sha256 => {
+                let vk = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pk);
+                let sig = rsa::pkcs1v15::Signature::try_from(signature)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+            Self::Pkcs1Sha384 => {
+                let vk = rsa::pkcs1v15::VerifyingKey::<Sha384>::new(pk);
+                let sig = rsa::pkcs1v15::Signature::try_from(signature)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+            Self::Pkcs1Sha512 => {
+                let vk = rsa::pkcs1v15::VerifyingKey::<Sha512>::new(pk);
+                let sig = rsa::pkcs1v15::Signature::try_from(signature)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+            Self::PssSha256 => {
+                let vk = rsa::pss::VerifyingKey::<Sha256>::new(pk);
+                let sig = rsa::pss::Signature::try_from(signature)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+            Self::PssSha384 => {
+                let vk = rsa::pss::VerifyingKey::<Sha384>::new(pk);
+                let sig = rsa::pss::Signature::try_from(signature)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+            Self::PssSha512 => {
+                let vk = rsa::pss::VerifyingKey::<Sha512>::new(pk);
+                let sig = rsa::pss::Signature::try_from(signature)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+        }
+    }
+
+    fn public_key_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        rustls_pki_types::alg_id::RSA_ENCRYPTION
+    }
+
+    fn signature_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+        match self {
+            Self::Pkcs1Sha256 => rustls_pki_types::alg_id::RSA_PKCS1_SHA256,
+            Self::Pkcs1Sha384 => rustls_pki_types::alg_id::RSA_PKCS1_SHA384,
+            Self::Pkcs1Sha512 => rustls_pki_types::alg_id::RSA_PKCS1_SHA512,
+            Self::PssSha256 => rustls_pki_types::alg_id::RSA_PSS_SHA256,
+            Self::PssSha384 => rustls_pki_types::alg_id::RSA_PSS_SHA384,
+            Self::PssSha512 => rustls_pki_types::alg_id::RSA_PSS_SHA512,
+        }
+    }
+}
+
+static PURE_ED25519_VERIFY: PureEd25519Verify = PureEd25519Verify;
+static PURE_ECDSA_P256_SHA256_VERIFY: PureEcdsaP256Sha256Verify = PureEcdsaP256Sha256Verify;
+static PURE_ECDSA_P256_SHA384_VERIFY: PureEcdsaP256Sha384Verify = PureEcdsaP256Sha384Verify;
+static PURE_ECDSA_P384_SHA384_VERIFY: PureEcdsaP384Verify = PureEcdsaP384Verify { use_sha384: true };
+static PURE_ECDSA_P384_SHA256_VERIFY: PureEcdsaP384Verify = PureEcdsaP384Verify { use_sha384: false };
+static PURE_RSA_PKCS1_SHA256_VERIFY: PureRsaAlg = PureRsaAlg::Pkcs1Sha256;
+static PURE_RSA_PKCS1_SHA384_VERIFY: PureRsaAlg = PureRsaAlg::Pkcs1Sha384;
+static PURE_RSA_PKCS1_SHA512_VERIFY: PureRsaAlg = PureRsaAlg::Pkcs1Sha512;
+static PURE_RSA_PSS_SHA256_VERIFY: PureRsaAlg = PureRsaAlg::PssSha256;
+static PURE_RSA_PSS_SHA384_VERIFY: PureRsaAlg = PureRsaAlg::PssSha384;
+static PURE_RSA_PSS_SHA512_VERIFY: PureRsaAlg = PureRsaAlg::PssSha512;
+
 impl SecureRandom for PureSecureRandom {
     fn fill(&self, buf: &mut [u8]) -> std::result::Result<(), GetRandomFailed> {
         getrandom::fill(buf).map_err(|_| GetRandomFailed)
@@ -907,20 +1490,26 @@ impl rhmac::Key for HmacKeySha384 {
     }
 }
 
-// ---------- Stub TLS record AEAD (QUIC uses rustls::quic::Algorithm directly) ----------
+// ---------- RFC 8446 Pure-Rust TLS 1.3 Record AEAD ----------
 
-struct QuicOnlyAead(usize);
+struct PureTls13Aead(QuicSuiteKind);
 
-impl Tls13AeadAlgorithm for QuicOnlyAead {
-    fn encrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageEncrypter> {
-        Box::new(UnsupportedRecordCrypto)
+impl Tls13AeadAlgorithm for PureTls13Aead {
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
+        Box::new(PureTls13RecordCrypto::new(self.0, key, iv))
     }
-    fn decrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(UnsupportedRecordCrypto)
+
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
+        Box::new(PureTls13RecordCrypto::new(self.0, key, iv))
     }
+
     fn key_len(&self) -> usize {
-        self.0
+        match self.0 {
+            QuicSuiteKind::Aes128Gcm => 16,
+            QuicSuiteKind::Aes256Gcm | QuicSuiteKind::ChaCha20Poly1305 => 32,
+        }
     }
+
     fn extract_keys(
         &self,
         _key: AeadKey,
@@ -930,28 +1519,132 @@ impl Tls13AeadAlgorithm for QuicOnlyAead {
     }
 }
 
-struct UnsupportedRecordCrypto;
+enum PureTls13RecordCrypto {
+    Aes128 { cipher: Aes128Gcm, iv: Iv },
+    Aes256 { cipher: Aes256Gcm, iv: Iv },
+    ChaCha20 { cipher: ChaCha20Poly1305, iv: Iv },
+}
 
-impl MessageEncrypter for UnsupportedRecordCrypto {
-    fn encrypt(
-        &mut self,
-        _msg: OutboundPlainMessage<'_>,
-        _seq: u64,
-    ) -> std::result::Result<OutboundOpaqueMessage, RustlsError> {
-        Err(RustlsError::EncryptError)
-    }
-    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        payload_len + 17
+impl PureTls13RecordCrypto {
+    fn new(kind: QuicSuiteKind, key: AeadKey, iv: Iv) -> Self {
+        match kind {
+            QuicSuiteKind::Aes128Gcm => Self::Aes128 {
+                cipher: Aes128Gcm::new_from_slice(key.as_ref()).expect("16-byte key"),
+                iv,
+            },
+            QuicSuiteKind::Aes256Gcm => Self::Aes256 {
+                cipher: Aes256Gcm::new_from_slice(key.as_ref()).expect("32-byte key"),
+                iv,
+            },
+            QuicSuiteKind::ChaCha20Poly1305 => Self::ChaCha20 {
+                cipher: ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("32-byte key"),
+                iv,
+            },
+        }
     }
 }
 
-impl MessageDecrypter for UnsupportedRecordCrypto {
+impl MessageEncrypter for PureTls13RecordCrypto {
+    fn encrypt(
+        &mut self,
+        msg: OutboundPlainMessage<'_>,
+        seq: u64,
+    ) -> std::result::Result<OutboundOpaqueMessage, RustlsError> {
+        let total_len = self.encrypted_payload_len(msg.payload.len());
+        let mut payload = PrefixedPayload::with_capacity(total_len);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&[msg.typ.into()]);
+        let aad = make_tls13_aad(total_len);
+        let tag_bytes: [u8; 16] = match self {
+            Self::Aes128 { cipher, iv } => {
+                let nonce = RustlsNonce::new(iv, seq);
+                let tag = cipher
+                    .encrypt_in_place_detached(GcmNonce::from_slice(&nonce.0), &aad, payload.as_mut())
+                    .map_err(|_| RustlsError::EncryptError)?;
+                tag.into()
+            }
+            Self::Aes256 { cipher, iv } => {
+                let nonce = RustlsNonce::new(iv, seq);
+                let tag = cipher
+                    .encrypt_in_place_detached(GcmNonce::from_slice(&nonce.0), &aad, payload.as_mut())
+                    .map_err(|_| RustlsError::EncryptError)?;
+                tag.into()
+            }
+            Self::ChaCha20 { cipher, iv } => {
+                let nonce = RustlsNonce::new(iv, seq);
+                let tag = cipher
+                    .encrypt_in_place_detached(
+                        chacha20poly1305::Nonce::from_slice(&nonce.0),
+                        &aad,
+                        payload.as_mut(),
+                    )
+                    .map_err(|_| RustlsError::EncryptError)?;
+                tag.into()
+            }
+        };
+        payload.extend_from_slice(&tag_bytes);
+        Ok(OutboundOpaqueMessage::new(
+            ContentType::ApplicationData,
+            ProtocolVersion::TLSv1_2,
+            payload,
+        ))
+    }
+
+    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+        payload_len + 1 + 16
+    }
+}
+
+impl MessageDecrypter for PureTls13RecordCrypto {
     fn decrypt<'a>(
         &mut self,
-        _msg: InboundOpaqueMessage<'a>,
-        _seq: u64,
+        mut msg: InboundOpaqueMessage<'a>,
+        seq: u64,
     ) -> std::result::Result<InboundPlainMessage<'a>, RustlsError> {
-        Err(RustlsError::DecryptError)
+        let payload = &mut msg.payload;
+        if payload.len() < 16 {
+            return Err(RustlsError::DecryptError);
+        }
+        let aad = make_tls13_aad(payload.len());
+        let plain_len = payload.len() - 16;
+        let (ct, tag_bytes) = payload.split_at_mut(plain_len);
+        match self {
+            Self::Aes128 { cipher, iv } => {
+                let nonce = RustlsNonce::new(iv, seq);
+                cipher
+                    .decrypt_in_place_detached(
+                        GcmNonce::from_slice(&nonce.0),
+                        &aad,
+                        ct,
+                        aes_gcm::Tag::from_slice(tag_bytes),
+                    )
+                    .map_err(|_| RustlsError::DecryptError)?;
+            }
+            Self::Aes256 { cipher, iv } => {
+                let nonce = RustlsNonce::new(iv, seq);
+                cipher
+                    .decrypt_in_place_detached(
+                        GcmNonce::from_slice(&nonce.0),
+                        &aad,
+                        ct,
+                        aes_gcm::Tag::from_slice(tag_bytes),
+                    )
+                    .map_err(|_| RustlsError::DecryptError)?;
+            }
+            Self::ChaCha20 { cipher, iv } => {
+                let nonce = RustlsNonce::new(iv, seq);
+                cipher
+                    .decrypt_in_place_detached(
+                        chacha20poly1305::Nonce::from_slice(&nonce.0),
+                        &aad,
+                        ct,
+                        chacha20poly1305::Tag::from_slice(tag_bytes),
+                    )
+                    .map_err(|_| RustlsError::DecryptError)?;
+            }
+        }
+        payload.truncate(plain_len);
+        msg.into_tls13_unpadded_message()
     }
 }
 
@@ -1209,7 +1902,7 @@ static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite {
         confidentiality_limit: 1 << 23,
     },
     hkdf_provider: &HkdfUsingHmac(&HmacSha256Prov),
-    aead_alg: &QuicOnlyAead(16),
+    aead_alg: &PureTls13Aead(QuicSuiteKind::Aes128Gcm),
     quic: Some(&PureQuicAlg(QuicSuiteKind::Aes128Gcm)),
 };
 
@@ -1220,7 +1913,7 @@ static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite {
         confidentiality_limit: 1 << 23,
     },
     hkdf_provider: &HkdfUsingHmac(&HmacSha384Prov),
-    aead_alg: &QuicOnlyAead(32),
+    aead_alg: &PureTls13Aead(QuicSuiteKind::Aes256Gcm),
     quic: Some(&PureQuicAlg(QuicSuiteKind::Aes256Gcm)),
 };
 
@@ -1231,7 +1924,7 @@ static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite {
         confidentiality_limit: u64::MAX,
     },
     hkdf_provider: &HkdfUsingHmac(&HmacSha256Prov),
-    aead_alg: &QuicOnlyAead(32),
+    aead_alg: &PureTls13Aead(QuicSuiteKind::ChaCha20Poly1305),
     quic: Some(&PureQuicAlg(QuicSuiteKind::ChaCha20Poly1305)),
 };
 
@@ -1371,5 +2064,327 @@ mod tests {
         conn.close(0u32.into(), b"done");
         let server_exporter = server_task.await.unwrap();
         assert_eq!(client_exporter, server_exporter);
+    }
+
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xff {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+        }
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 3 + content.len());
+        out.push(tag);
+        out.extend_from_slice(&der_len(content.len()));
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// Generates a minimal standards-compliant X.509 v3 Ed25519 certificate (CA or leaf).
+    fn build_test_ed25519_cert(
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_key: &ed25519_dalek::VerifyingKey,
+        issuer_key: &ed25519_dalek::SigningKey,
+        is_ca: bool,
+        san_dns: Option<&str>,
+    ) -> Vec<u8> {
+        let ed25519_alg = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+        let version = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+        let serial = der_tlv(0x02, &[if is_ca { 0x01 } else { 0x02 }]);
+        let build_name = |cn: &str| {
+            let mut atv = Vec::new();
+            atv.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03]);
+            atv.extend_from_slice(&der_tlv(0x0c, cn.as_bytes()));
+            let rdn = der_tlv(0x31, &der_tlv(0x30, &atv));
+            der_tlv(0x30, &rdn)
+        };
+        let issuer = build_name(issuer_cn);
+        let subject = build_name(subject_cn);
+        let mut validity_inner = Vec::new();
+        validity_inner.extend_from_slice(&der_tlv(0x18, b"20200101000000Z"));
+        validity_inner.extend_from_slice(&der_tlv(0x18, b"20990101000000Z"));
+        let validity = der_tlv(0x30, &validity_inner);
+        let pk_bytes = subject_key.to_bytes();
+        let mut pk_bitstr = Vec::with_capacity(33);
+        pk_bitstr.push(0x00);
+        pk_bitstr.extend_from_slice(&pk_bytes);
+        let mut spki_inner = Vec::new();
+        spki_inner.extend_from_slice(&ed25519_alg);
+        spki_inner.extend_from_slice(&der_tlv(0x03, &pk_bitstr));
+        let spki = der_tlv(0x30, &spki_inner);
+
+        let mut exts_inner = Vec::new();
+        // BasicConstraints OID 2.5.29.19, critical=TRUE
+        let mut bc_ext = Vec::new();
+        bc_ext.extend_from_slice(&[0x06, 0x03, 0x55, 0x1d, 0x13]);
+        bc_ext.extend_from_slice(&[0x01, 0x01, 0xff]);
+        let bc_val = if is_ca {
+            der_tlv(0x30, &[0x01, 0x01, 0xff])
+        } else {
+            der_tlv(0x30, &[])
+        };
+        bc_ext.extend_from_slice(&der_tlv(0x04, &bc_val));
+        exts_inner.extend_from_slice(&der_tlv(0x30, &bc_ext));
+
+        if let Some(dns) = san_dns {
+            let mut san_ext = Vec::new();
+            san_ext.extend_from_slice(&[0x06, 0x03, 0x55, 0x1d, 0x11]);
+            let san_val = der_tlv(0x30, &der_tlv(0x82, dns.as_bytes()));
+            san_ext.extend_from_slice(&der_tlv(0x04, &san_val));
+            exts_inner.extend_from_slice(&der_tlv(0x30, &san_ext));
+        }
+        let extensions = der_tlv(0xa3, &der_tlv(0x30, &exts_inner));
+
+        let mut tbs_inner = Vec::new();
+        tbs_inner.extend_from_slice(&version);
+        tbs_inner.extend_from_slice(&serial);
+        tbs_inner.extend_from_slice(&ed25519_alg);
+        tbs_inner.extend_from_slice(&issuer);
+        tbs_inner.extend_from_slice(&validity);
+        tbs_inner.extend_from_slice(&subject);
+        tbs_inner.extend_from_slice(&spki);
+        tbs_inner.extend_from_slice(&extensions);
+        let tbs = der_tlv(0x30, &tbs_inner);
+
+        let sig = issuer_key.sign(&tbs);
+        let mut sig_bitstr = Vec::with_capacity(65);
+        sig_bitstr.push(0x00);
+        sig_bitstr.extend_from_slice(&sig.to_bytes());
+
+        let mut cert_inner = Vec::new();
+        cert_inner.extend_from_slice(&tbs);
+        cert_inner.extend_from_slice(&ed25519_alg);
+        cert_inner.extend_from_slice(&der_tlv(0x03, &sig_bitstr));
+        der_tlv(0x30, &cert_inner)
+    }
+
+    #[test]
+    fn pure_rust_tls13_record_aead_and_verified_ed25519_cert_handshake() {
+        let ca_key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let ca_der = build_test_ed25519_cert(
+            "Rose Test Root CA",
+            "Rose Test Root CA",
+            &ca_key.verifying_key(),
+            &ca_key,
+            true,
+            None,
+        );
+        let leaf_der = build_test_ed25519_cert(
+            "Rose Test Root CA",
+            "panel.rose.test",
+            &leaf_key.verifying_key(),
+            &ca_key,
+            false,
+            Some("panel.rose.test"),
+        );
+
+        let provider = pure_rust_crypto_provider();
+        let certified = Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(leaf_der)],
+            Arc::new(RoseSigningKey(ServerSigningKey::Ed25519(leaf_key))),
+        ));
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(RoseCertResolver {
+                    certified,
+                    server_names: vec!["panel.rose.test".into()],
+                })),
+        );
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_der)).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let server_name = ServerName::try_from("panel.rose.test".to_owned()).unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::clone(&client_cfg), server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..8 {
+            c2s.clear();
+            let _ = client.write_tls(&mut c2s).unwrap();
+            if !c2s.is_empty() {
+                let mut cur = io::Cursor::new(&c2s);
+                server.read_tls(&mut cur).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            s2c.clear();
+            let _ = server.write_tls(&mut s2c).unwrap();
+            if !s2c.is_empty() {
+                let mut cur = io::Cursor::new(&s2c);
+                client.read_tls(&mut cur).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!client.is_handshaking());
+        assert!(!server.is_handshaking());
+
+        // Verify bidirectional TLS 1.3 record-layer AEAD encryption & decryption.
+        use std::io::{Read, Write};
+        client.writer().write_all(b"hello-panel-tls13").unwrap();
+        c2s.clear();
+        client.write_tls(&mut c2s).unwrap();
+        server.read_tls(&mut io::Cursor::new(&c2s)).unwrap();
+        server.process_new_packets().unwrap();
+        let mut got = [0u8; 17];
+        server.reader().read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello-panel-tls13");
+
+        server.writer().write_all(b"ack-from-panel!").unwrap();
+        s2c.clear();
+        server.write_tls(&mut s2c).unwrap();
+        client.read_tls(&mut io::Cursor::new(&s2c)).unwrap();
+        client.process_new_packets().unwrap();
+        let mut got2 = [0u8; 15];
+        client.reader().read_exact(&mut got2).unwrap();
+        assert_eq!(&got2, b"ack-from-panel!");
+    }
+
+    fn p384_scalar_mul(
+        k: &rsa::BigUint,
+        pt: &P384JacPoint,
+        p: &rsa::BigUint,
+    ) -> Option<P384JacPoint> {
+        let mut acc: Option<P384JacPoint> = None;
+        for bit_idx in (0..384).rev() {
+            acc = p384_double(acc.as_ref(), p);
+            if biguint_bit(k, bit_idx) {
+                acc = p384_add(acc.as_ref(), Some(pt), p);
+            }
+        }
+        acc
+    }
+
+    fn der_encode_uint(n: &rsa::BigUint) -> Vec<u8> {
+        let mut bytes = n.to_bytes_be();
+        if bytes.is_empty() {
+            bytes.push(0);
+        } else if (bytes[0] & 0x80) != 0 {
+            bytes.insert(0, 0x00);
+        }
+        der_tlv(0x02, &bytes)
+    }
+
+    fn to_fixed_48(n: &rsa::BigUint) -> [u8; 48] {
+        let b = n.to_bytes_be();
+        let mut out = [0u8; 48];
+        out[48 - b.len()..].copy_from_slice(&b);
+        out
+    }
+
+    #[test]
+    fn pure_rust_ecdsa_p384_sha384_verification_and_curve_invariants() {
+        use rustls_pki_types::SignatureVerificationAlgorithm;
+
+        let p = rsa::BigUint::from_bytes_be(&P384_P_BYTES);
+        let b = rsa::BigUint::from_bytes_be(&P384_B_BYTES);
+        let n = rsa::BigUint::from_bytes_be(&P384_N_BYTES);
+        let one = rsa::BigUint::from(1u8);
+        let two = rsa::BigUint::from(2u8);
+
+        let g = P384JacPoint {
+            x: rsa::BigUint::from_bytes_be(&P384_GX_BYTES),
+            y: rsa::BigUint::from_bytes_be(&P384_GY_BYTES),
+            z: one.clone(),
+        };
+
+        // 1. Curve self-check: G lies on P-384 and n * G == O (point at infinity).
+        let mut g_sec1 = vec![0x04];
+        g_sec1.extend_from_slice(&P384_GX_BYTES);
+        g_sec1.extend_from_slice(&P384_GY_BYTES);
+        assert!(p384_parse_sec1_point(&g_sec1, &p, &b).is_some());
+        assert!(p384_scalar_mul(&n, &g, &p).is_none());
+
+        // 2. Generate keypair Q = d * G and sign a message with deterministic nonce k.
+        let d = rsa::BigUint::from_bytes_be(&[0x5au8; 48]) % (&n - &one) + &one;
+        let q_jac = p384_scalar_mul(&d, &g, &p).unwrap();
+        let q_zinv = q_jac.z.modpow(&(&p - &two), &p);
+        let q_z2 = p384_fsq(&q_zinv, &p);
+        let q_z3 = p384_fmul(&q_z2, &q_zinv, &p);
+        let qx = p384_fmul(&q_jac.x, &q_z2, &p);
+        let qy = p384_fmul(&q_jac.y, &q_z3, &p);
+
+        let mut pk_uncompressed = vec![0x04];
+        pk_uncompressed.extend_from_slice(&to_fixed_48(&qx));
+        pk_uncompressed.extend_from_slice(&to_fixed_48(&qy));
+
+        let qy_is_odd = (qy.to_bytes_be().last().copied().unwrap_or(0) & 1) == 1;
+        let mut pk_compressed = vec![if qy_is_odd { 0x03 } else { 0x02 }];
+        pk_compressed.extend_from_slice(&to_fixed_48(&qx));
+
+        let msg = b"LetsEncrypt-E5-Cloudflare-P384-TLS13-Verify";
+        let k = rsa::BigUint::from_bytes_be(&[0x3cu8; 48]) % (&n - &one) + &one;
+        let r_jac = p384_scalar_mul(&k, &g, &p).unwrap();
+        let r_z2_inv = p384_fsq(&r_jac.z, &p).modpow(&(&p - &two), &p);
+        let r = p384_fmul(&r_jac.x, &r_z2_inv, &p) % &n;
+        let k_inv = k.modpow(&(&n - &two), &n);
+
+        // SHA-384 signature
+        let z384 = rsa::BigUint::from_bytes_be(&Sha384::digest(msg)) % &n;
+        let s384 = (&k_inv * ((&z384 + (&r * &d) % &n) % &n)) % &n;
+        let mut seq384 = der_encode_uint(&r);
+        seq384.extend_from_slice(&der_encode_uint(&s384));
+        let der_sig384 = der_tlv(0x30, &seq384);
+
+        // Both uncompressed and compressed SEC1 public keys must verify!
+        PURE_ECDSA_P384_SHA384_VERIFY
+            .verify_signature(&pk_uncompressed, msg, &der_sig384)
+            .expect("P-384 SHA-384 uncompressed pubkey must verify");
+        PURE_ECDSA_P384_SHA384_VERIFY
+            .verify_signature(&pk_compressed, msg, &der_sig384)
+            .expect("P-384 SHA-384 compressed pubkey must verify");
+
+        // Tampered message or trailing DER byte must be rejected.
+        assert!(
+            PURE_ECDSA_P384_SHA384_VERIFY
+                .verify_signature(&pk_uncompressed, b"tampered", &der_sig384)
+                .is_err()
+        );
+        let mut with_trailing = der_sig384.clone();
+        with_trailing.push(0x00);
+        assert!(
+            PURE_ECDSA_P384_SHA384_VERIFY
+                .verify_signature(&pk_uncompressed, msg, &with_trailing)
+                .is_err()
+        );
+
+        // SHA-256 signature with P-384 key
+        let z256 = rsa::BigUint::from_bytes_be(&Sha256::digest(msg)) % &n;
+        let s256 = (&k_inv * ((&z256 + (&r * &d) % &n) % &n)) % &n;
+        let mut seq256 = der_encode_uint(&r);
+        seq256.extend_from_slice(&der_encode_uint(&s256));
+        let der_sig256 = der_tlv(0x30, &seq256);
+        PURE_ECDSA_P384_SHA256_VERIFY
+            .verify_signature(&pk_uncompressed, msg, &der_sig256)
+            .expect("P-384 SHA-256 must verify");
+
+        // Confirm ECDSA_NISTP384_SHA384 is registered in pure_rust_crypto_provider().
+        let provider = pure_rust_crypto_provider();
+        assert!(
+            provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .any(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP384_SHA384)
+        );
     }
 }

@@ -120,7 +120,8 @@ where
                     *slot = Some(Arc::clone(&created));
                     created
                 };
-                if socket.send_to(payload, address).await.is_ok() {
+                if let Ok(sent) = socket.send_to(payload, address).await {
+                    dialer.record_udp(context, sent as u64, 0);
                     break;
                 }
             }
@@ -152,9 +153,15 @@ where
                     }
                 }
                 res = async { v4.as_ref().expect("v4 socket bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
+                    if let Ok((len, _)) = &res {
+                        dialer.record_udp(context, 0, *len as u64);
+                    }
                     handle_recv(res, &v4_buf, max_packet, &mut encoded, &mut writer).await?;
                 }
                 res = async { v6.as_ref().expect("v6 socket bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
+                    if let Ok((len, _)) = &res {
+                        dialer.record_udp(context, 0, *len as u64);
+                    }
                     handle_recv(res, &v6_buf, max_packet, &mut encoded, &mut writer).await?;
                 }
                 else => return Ok(()),

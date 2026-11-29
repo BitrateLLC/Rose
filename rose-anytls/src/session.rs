@@ -386,7 +386,7 @@ async fn handle_stream<D: Dialer>(
     };
     let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
     let remote = tokio::select! {
-        res = with_optional_timeout(dial_timeout, dialer.connect_tcp(&ctx, &endpoint)) => match res {
+        res = with_optional_timeout(dial_timeout, dialer.connect_tcp_metered(&ctx, &endpoint)) => match res {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 stream

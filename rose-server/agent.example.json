@@ -1,0 +1,9 @@
+{
+  "panel_url": "wss://panel.example.com/api/v1/agent/ws",
+  "machine_id": "hk-01",
+  "token": "replace-with-machine-secret-token",
+  "report_interval_secs": 30,
+  "snapshot_path": "/usr/local/bin/Rose/snapshot.json",
+  "ca_cert_path": null,
+  "insecure_skip_verify": false
+}

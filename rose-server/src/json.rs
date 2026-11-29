@@ -10,7 +10,9 @@ const MAX_DEPTH: usize = 64;
 pub enum JsonValue {
     Null,
     Bool(bool),
-    Number(f64),
+    UInt(u64),
+    Int(i64),
+    Float(f64),
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
@@ -47,7 +49,9 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+            Self::UInt(n) => Some(*n),
+            Self::Int(n) if *n >= 0 => Some(*n as u64),
+            Self::Float(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
                 if *n <= u64::MAX as f64 {
                     Some(*n as u64)
                 } else {
@@ -290,9 +294,12 @@ impl<'a> Parser<'a> {
 
     fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let negative = if self.peek() == Some(b'-') {
             self.bump();
-        }
+            true
+        } else {
+            false
+        };
         match self.peek() {
             Some(b'0') => {
                 self.bump();
@@ -304,7 +311,9 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.err("invalid number")),
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.bump();
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.err("expected digit after decimal point"));
@@ -314,6 +323,7 @@ impl<'a> Parser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.bump();
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.bump();
@@ -327,11 +337,20 @@ impl<'a> Parser<'a> {
         }
         let slice = std::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| self.err("invalid UTF-8 in number"))?;
+        if !is_float {
+            if negative {
+                if let Ok(n) = slice.parse::<i64>() {
+                    return Ok(JsonValue::Int(n));
+                }
+            } else if let Ok(n) = slice.parse::<u64>() {
+                return Ok(JsonValue::UInt(n));
+            }
+        }
         let num: f64 = slice.parse().map_err(|_| self.err("number out of range"))?;
         if !num.is_finite() {
             return Err(self.err("number out of finite f64 range"));
         }
-        Ok(JsonValue::Number(num))
+        Ok(JsonValue::Float(num))
     }
 }
 

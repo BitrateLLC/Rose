@@ -396,7 +396,7 @@ impl<D: Dialer + 'static> NaiveServer<D> {
         let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
         let remote = match with_optional_timeout(
             self.dial_timeout,
-            self.dialer.connect_tcp(&ctx, &endpoint),
+            self.dialer.connect_tcp_metered(&ctx, &endpoint),
         )
         .await
         {
@@ -493,7 +493,7 @@ fn negotiate_padding(req: &Request<Incoming>) -> Option<(bool, Option<&'static s
 async fn relay_padded_tunnel<R, W>(
     client_reader: R,
     client_writer: W,
-    remote: TcpStream,
+    remote: rose_core::MeteredTcpStream,
     padding_enabled: bool,
 ) where
     R: AsyncRead + Unpin,

@@ -361,6 +361,7 @@ where
                 }
             }
             Some(reply) = reply_rx.recv() => {
+                dialer.record_udp(context, 0, reply.payload.len() as u64);
                 let frame = Frame {
                     session_id: reply.session_id,
                     status: SessionStatus::Keep,
@@ -404,7 +405,9 @@ async fn send_xudp_datagram(
     if let Some(bound) = sockets.get_mut(&map_key) {
         bound.last_active = Instant::now();
         bound.active_session_id.store(session_id, Ordering::Release);
-        let _ = bound.socket.send_to(payload, target).await;
+        if let Ok(sent) = bound.socket.send_to(payload, target).await {
+            dialer.record_udp(context, sent as u64, 0);
+        }
         return;
     }
 
@@ -449,7 +452,9 @@ async fn send_xudp_datagram(
         }
     });
 
-    let _ = socket.send_to(payload, target).await;
+    if let Ok(sent) = socket.send_to(payload, target).await {
+        dialer.record_udp(context, sent as u64, 0);
+    }
     sockets.insert(
         map_key,
         BoundSocket {

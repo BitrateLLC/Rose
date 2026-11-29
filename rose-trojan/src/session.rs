@@ -113,7 +113,7 @@ where
     match req.command {
         Command::Tcp => {
             let target = dialer
-                .connect_tcp(&context, &req.destination.to_endpoint())
+                .connect_tcp_metered(&context, &req.destination.to_endpoint())
                 .await?;
             relay_tcp(prefixed, writer, target).await
         }
@@ -216,7 +216,7 @@ where
     Ok(())
 }
 
-async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: TcpStream) -> Result<()>
+async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: rose_core::MeteredTcpStream) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
@@ -293,7 +293,8 @@ where
                     *slot = Some(Arc::clone(&created));
                     created
                 };
-                if socket.send_to(&payload, address).await.is_ok() {
+                if let Ok(sent) = socket.send_to(&payload, address).await {
+                    dialer.record_udp(context, sent as u64, 0);
                     break;
                 }
             }
@@ -350,10 +351,16 @@ where
                 }
                 res = async { v4.as_ref().expect("v4 bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    if let Ok((len, _)) = &res {
+                        dialer.record_udp(context, 0, *len as u64);
+                    }
                     handle_udp_recv(res, &v4_buf, &mut writer).await?;
                 }
                 res = async { v6.as_ref().expect("v6 bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    if let Ok((len, _)) = &res {
+                        dialer.record_udp(context, 0, *len as u64);
+                    }
                     handle_udp_recv(res, &v6_buf, &mut writer).await?;
                 }
                 else => return Ok(()),

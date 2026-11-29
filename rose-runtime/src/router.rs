@@ -315,6 +315,34 @@ impl Dialer for RouterDialer {
         }
     }
 
+    fn open_session(
+        &self,
+        context: &SessionContext,
+    ) -> rose_core::Result<Option<Arc<dyn rose_core::TrafficHook>>> {
+        self.default_dialer.open_session(context)
+    }
+
+    fn connect_tcp_metered<'a>(
+        &'a self,
+        context: &'a SessionContext,
+        destination: &'a Endpoint,
+    ) -> BoxFuture<'a, rose_core::Result<rose_core::MeteredTcpStream>> {
+        match self.resolve_action(context, destination) {
+            Some(RouteAction::Reject) => Box::pin(async move {
+                Err(rose_core::Error::PolicyDenied(destination.to_string()))
+            }),
+            Some(RouteAction::Dial(dialer)) => {
+                let dialer = Arc::clone(dialer);
+                Box::pin(async move { dialer.connect_tcp_metered(context, destination).await })
+            }
+            None => self.default_dialer.connect_tcp_metered(context, destination),
+        }
+    }
+
+    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
+        self.default_dialer.record_udp(context, up_bytes, down_bytes);
+    }
+
     fn resolve_udp<'a>(
         &'a self,
         context: &'a SessionContext,
@@ -363,6 +391,26 @@ impl Dialer for HookedDialer {
     ) -> BoxFuture<'a, rose_core::Result<TcpStream>> {
         (self.hook)(context, destination, "tcp");
         self.inner.connect_tcp(context, destination)
+    }
+
+    fn open_session(
+        &self,
+        context: &SessionContext,
+    ) -> rose_core::Result<Option<Arc<dyn rose_core::TrafficHook>>> {
+        self.inner.open_session(context)
+    }
+
+    fn connect_tcp_metered<'a>(
+        &'a self,
+        context: &'a SessionContext,
+        destination: &'a Endpoint,
+    ) -> BoxFuture<'a, rose_core::Result<rose_core::MeteredTcpStream>> {
+        (self.hook)(context, destination, "tcp");
+        self.inner.connect_tcp_metered(context, destination)
+    }
+
+    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
+        self.inner.record_udp(context, up_bytes, down_bytes);
     }
 
     fn resolve_udp<'a>(

@@ -981,6 +981,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "rose-agent"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "getrandom 0.4.3",
+ "rose-anytls",
+ "rose-core",
+ "rose-dokodemo",
+ "rose-grpc",
+ "rose-h2",
+ "rose-http",
+ "rose-httpupgrade",
+ "rose-hysteria",
+ "rose-hysteria2",
+ "rose-masque",
+ "rose-mixed",
+ "rose-mkcp",
+ "rose-naive",
+ "rose-obfs",
+ "rose-quic",
+ "rose-runtime",
+ "rose-shadowsocks",
+ "rose-shadowtls",
+ "rose-snell",
+ "rose-socks",
+ "rose-trojan",
+ "rose-tuic",
+ "rose-vless",
+ "rose-vmess",
+ "rose-ws",
+ "rose-xhttp",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rose-anytls"
 version = "0.1.0"
 dependencies = [
@@ -1213,6 +1251,7 @@ name = "rose-server"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rose-agent",
  "rose-anytls",
  "rose-core",
  "rose-dokodemo",

@@ -434,7 +434,7 @@ async fn handle_request(
         let Some(endpoint) = parse_connect_authority(&req) else {
             return plain_response(StatusCode::BAD_REQUEST, "invalid CONNECT authority");
         };
-        let target = match state.dialer.connect_tcp(&context, &endpoint).await {
+        let target = match state.dialer.connect_tcp_metered(&context, &endpoint).await {
             Ok(s) => s,
             Err(rose_core::Error::PolicyDenied(_)) => {
                 return plain_response(StatusCode::FORBIDDEN, "forbidden by policy");
@@ -459,7 +459,7 @@ async fn handle_request(
     let Some((endpoint, origin_uri, host_header)) = parse_forward_target(&req) else {
         return plain_response(StatusCode::BAD_REQUEST, "invalid or unsupported forward proxy URI");
     };
-    let target = match state.dialer.connect_tcp(&context, &endpoint).await {
+    let target = match state.dialer.connect_tcp_metered(&context, &endpoint).await {
         Ok(s) => s,
         Err(rose_core::Error::PolicyDenied(_)) => {
             return plain_response(StatusCode::FORBIDDEN, "forbidden by policy");

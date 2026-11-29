@@ -304,7 +304,7 @@ impl DokodemoServer {
     {
         let ctx = SessionContext { peer, user: None };
         let endpoint = destination.to_endpoint();
-        let upstream = self.state.dialer.connect_tcp(&ctx, &endpoint).await?;
+        let upstream = self.state.dialer.connect_tcp_metered(&ctx, &endpoint).await?;
         let _ = upstream.set_nodelay(true);
         let (up_r, up_w) = upstream.into_split();
         relay_tcp(reader, writer, up_r, up_w).await;
@@ -537,12 +537,15 @@ async fn run_udp_nat_session(
                 maybe_pkt = rx.recv() => {
                     let Some(pkt) = maybe_pkt else { break };
                     last_active = Instant::now();
-                    let _ = out_sock.send(&pkt).await;
+                    if let Ok(sent) = out_sock.send(&pkt).await {
+                        state.dialer.record_udp(&ctx, sent as u64, 0);
+                    }
                 }
                 recv_res = out_sock.recv(&mut rbuf) => {
                     match recv_res {
                         Ok(n) => {
                             last_active = Instant::now();
+                            state.dialer.record_udp(&ctx, 0, n as u64);
                             {
                                 let mut t = sessions
                                     .lock()

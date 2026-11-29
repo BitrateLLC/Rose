@@ -874,6 +874,8 @@ async fn handle_connect_udp(
     let up_conn = conn.clone();
     let up_dg_flag = Arc::clone(&peer_h3_datagram);
     let up_last = Arc::clone(&last_active);
+    let up_dialer = Arc::clone(&state.dialer);
+    let up_ctx = ctx.clone();
     let idle = state.udp_idle_timeout;
     let cap_out_clone = cap_out_tx.clone();
     let up_task = tokio::spawn(async move {
@@ -883,6 +885,7 @@ async fn handle_connect_udp(
             match tokio::time::timeout(poll_step, up_sock.recv(&mut buf)).await {
                 Ok(Ok(n)) => {
                     *up_last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    up_dialer.record_udp(&up_ctx, 0, n as u64);
                     if up_dg_flag.load(Ordering::Relaxed) {
                         // When SETTINGS_H3_DATAGRAM is negotiated, drop oversized UDP packets
                         // rather than degrading to reliable HTTP/3 DATA Capsules (avoids HoL blocking).
@@ -946,7 +949,9 @@ async fn handle_connect_udp(
             maybe_dg = dg_rx.recv() => {
                 let Some(payload) = maybe_dg else { break 'outer };
                 *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                let _ = udp_sock.send(&payload).await;
+                if let Ok(sent) = udp_sock.send(&payload).await {
+                    state.dialer.record_udp(&ctx, sent as u64, 0);
+                }
             }
             maybe_frame = data_rx.recv() => {
                 match maybe_frame {
@@ -961,7 +966,9 @@ async fn handle_connect_udp(
                                     cap_buf.drain(..consumed);
                                     if let Capsule::Datagram { context_id: 0, payload } = cap {
                                         *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                                        let _ = udp_sock.send(&payload).await;
+                                        if let Ok(sent) = udp_sock.send(&payload).await {
+                                            state.dialer.record_udp(&ctx, sent as u64, 0);
+                                        }
                                     }
                                 }
                                 Ok(None) => break,

@@ -9,8 +9,6 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
 
 pub(crate) trait InboundRecords: Send {
     fn next_record(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
@@ -90,7 +88,7 @@ where
         reusable |= request.command == COMMAND_CONNECT_V2;
         let destination = request.destination.ok_or(Error::InvalidRequest)?;
         let target = match dialer
-            .connect_tcp(&context, &destination)
+            .connect_tcp_metered(&context, &destination)
             .await
             .map_err(Error::from)
         {
@@ -118,7 +116,7 @@ enum DownloadOutcome {
 }
 
 async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
-    target: TcpStream,
+    target: rose_core::MeteredTcpStream,
     reader: &mut R,
     writer: &mut W,
     early: &[u8],
@@ -170,7 +168,7 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
 async fn copy_upload<R: InboundRecords>(
     reader: &mut R,
     early: &[u8],
-    target_write: &mut OwnedWriteHalf,
+    target_write: &mut rose_core::MeteredWriteHalf,
     reusable: bool,
 ) -> Result<()> {
     let mut draining = false;
@@ -223,7 +221,7 @@ async fn copy_upload<R: InboundRecords>(
 }
 
 async fn copy_download<W: OutboundRecords>(
-    target_read: &mut OwnedReadHalf,
+    target_read: &mut rose_core::MeteredReadHalf,
     writer: &mut W,
     reusable: bool,
     version: ProtocolVersion,

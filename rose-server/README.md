@@ -1,48 +1,31 @@
 # rose-server (`rose`)
 
-Deployable 100% pure-Rust async Tokio proxy server binary built on `rose-runtime`.
+Deployable 100% pure-Rust async Tokio proxy server binary built on `rose-runtime` and (optionally) `rose-agent`.
 
-## Quick Start
+## Two Modes (Compile-time & Runtime Pluggable)
 
-```bash
-# Validate configuration before starting
-/usr/local/bin/Rose/rose check -c /usr/local/bin/Rose/config.json
+1. **Standalone mode** (like `sing-box`, zero panel dependency; can be compiled standalone with `--no-default-features`):
+   ```bash
+   /usr/local/bin/Rose/rose check -c /usr/local/bin/Rose/config.json
+   /usr/local/bin/Rose/rose run -c /usr/local/bin/Rose/config.json
+   ```
+2. **Panel Agent mode** (like `xboard-node`, connects outbound to your panel over `wss://` / `ws://`, dynamically spawns/reloads nodes, reports per-node & per-user traffic/online IPs, enforces device & speed limits, and caches snapshot right inside `/usr/local/bin/Rose/snapshot.json`):
+   ```bash
+   /usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json
+   ```
 
-# Run the server (handles SIGINT / SIGTERM gracefully)
-/usr/local/bin/Rose/rose run -c /usr/local/bin/Rose/config.json
-```
-
-## One-Click Install / Upgrade / Uninstall (Linux x86-64 / ARM64)
-
-```bash
-# Install or upgrade to latest release into /usr/local/bin/Rose (auto-detects arch, glibc, and current user/group)
-curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash
-
-# Install a specific version
-curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash -s -- --version v0.1.0
-
-# Uninstall (keeps /usr/local/bin/Rose/config.json; add --purge to delete the whole directory)
-curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash -s -- uninstall
-```
-
-## Manual Deploy with systemd (Linux x86-64 / ARM64)
+## Deploy to `/usr/local/bin/Rose` with systemd (Linux x86-64 / ARM64)
 
 ```bash
 sudo mkdir -p /usr/local/bin/Rose
 sudo install -m 0755 rose /usr/local/bin/Rose/rose
 sudo install -m 0640 config.example.json /usr/local/bin/Rose/config.json
-sudo chown -R root:nogroup /usr/local/bin/Rose   # use root:nobody on RHEL/Rocky/CentOS
+sudo install -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
 sudo install -m 0644 rose.service /etc/systemd/system/rose.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now rose
 sudo systemctl status rose
 ```
-
-## Supported Protocols & Transports
-
-- **Protocols**: `vless` (including `xtls-rprx-vision`), `vmess`, `trojan`, `shadowsocks` (TCP + optional UDP), `snell` (v4/v5), `snell-v6`, `socks`, `http`, `mixed`, `dokodemo` (TCP + optional UDP), `anytls`, `naive`, `hysteria`, `hysteria2`, `tuic`, `masque`.
-- **Transports**: `tcp` (plain / TLS 1.3 / REALITY), `ws`, `grpc`, `xhttp`, `httpupgrade`, `h2`, `quic`, `mkcp`, `obfs`, `shadowtls`.
-- **Routing / ACL**: `cidr` (IPv4/IPv6 with IPv4-mapped IPv6 normalization), `domain_suffix`, `host`, `port`, `port_range`, `user`.
 
 ## License
 

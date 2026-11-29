@@ -1,0 +1,44 @@
+[package]
+name = "rose-agent"
+version = "0.1.0"
+edition = "2024"
+description = "Pluggable control-plane agent, declarative node reconciler, traffic accounting, and WSS panel client for Rose"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+include = ["/src/", "/tests/", "/LICENSE", "/README.md"]
+keywords = ["proxy", "agent", "panel", "telemetry", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+base64ct = { version = "1", features = ["alloc"] }
+getrandom = "0.4"
+rose-anytls = { version = "0.1.0", path = "../rose-anytls" }
+rose-core = { version = "0.1.0", path = "../rose-core", features = ["tls", "quic"] }
+rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo" }
+rose-grpc = { version = "0.1.0", path = "../rose-grpc" }
+rose-h2 = { version = "0.1.0", path = "../rose-h2" }
+rose-http = { version = "0.1.0", path = "../rose-http" }
+rose-httpupgrade = { version = "0.1.0", path = "../rose-httpupgrade" }
+rose-hysteria = { version = "0.1.0", path = "../rose-hysteria" }
+rose-hysteria2 = { version = "0.1.0", path = "../rose-hysteria2" }
+rose-masque = { version = "0.1.0", path = "../rose-masque" }
+rose-mixed = { version = "0.1.0", path = "../rose-mixed" }
+rose-mkcp = { version = "0.1.0", path = "../rose-mkcp" }
+rose-naive = { version = "0.1.0", path = "../rose-naive" }
+rose-obfs = { version = "0.1.0", path = "../rose-obfs" }
+rose-quic = { version = "0.1.0", path = "../rose-quic" }
+rose-runtime = { version = "0.1.0", path = "../rose-runtime", features = ["full"] }
+rose-shadowsocks = { version = "0.1.0", path = "../rose-shadowsocks" }
+rose-shadowtls = { version = "0.1.0", path = "../rose-shadowtls" }
+rose-snell = { version = "0.1.0", path = "../rose-snell" }
+rose-socks = { version = "0.1.0", path = "../rose-socks" }
+rose-trojan = { version = "0.1.0", path = "../rose-trojan" }
+rose-tuic = { version = "0.1.0", path = "../rose-tuic" }
+rose-vless = { version = "0.1.0", path = "../rose-vless" }
+rose-vmess = { version = "0.1.0", path = "../rose-vmess" }
+rose-ws = { version = "0.1.0", path = "../rose-ws" }
+rose-xhttp = { version = "0.1.0", path = "../rose-xhttp" }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-pki-types = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

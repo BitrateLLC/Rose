@@ -337,7 +337,7 @@ impl SocksServer {
         match self
             .state
             .dialer
-            .connect_tcp(&context, &destination.to_endpoint())
+            .connect_tcp_metered(&context, &destination.to_endpoint())
             .await
         {
             Ok(target) => {
@@ -454,7 +454,7 @@ impl SocksServer {
                 match self
                     .state
                     .dialer
-                    .connect_tcp(&context, &destination.to_endpoint())
+                    .connect_tcp_metered(&context, &destination.to_endpoint())
                     .await
                 {
                     Ok(target) => {
@@ -559,7 +559,7 @@ where
     }
 }
 
-async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: TcpStream) -> Result<()>
+async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: rose_core::MeteredTcpStream) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
@@ -608,6 +608,8 @@ struct UdpRelayShared {
     last_active: Mutex<Instant>,
     sockets: Mutex<UdpSockets>,
     shutdown_tx: watch::Sender<bool>,
+    dialer: Arc<dyn Dialer>,
+    context: SessionContext,
 }
 
 impl UdpRelayShared {
@@ -672,6 +674,7 @@ impl UdpRelayShared {
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(client_addr) = target_client {
                     *shared.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    shared.dialer.record_udp(&shared.context, 0, len as u64);
                     if let Ok(dgram) =
                         encode_udp_datagram(&Destination::from(canonical_address(src)), &buf[..len])
                     {
@@ -714,6 +717,8 @@ async fn relay_udp_associate<R: AsyncRead + Unpin>(
             v6: None,
         }),
         shutdown_tx,
+        dialer: Arc::clone(&dialer),
+        context: context.clone(),
     });
     let dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_DISPATCH));
     let ctx = Arc::new(context);
@@ -788,7 +793,8 @@ async fn relay_udp_associate<R: AsyncRead + Unpin>(
                         let Some(sock) = shared.get_or_spawn_upstream(address.is_ipv6()) else {
                             continue;
                         };
-                        if sock.send_to(&payload_owned, address).await.is_ok() {
+                        if let Ok(sent) = sock.send_to(&payload_owned, address).await {
+                            dialer.record_udp(&ctx, sent as u64, 0);
                             break;
                         }
                     }

@@ -1,0 +1,215 @@
+# Rose
+
+**English** | [简体中文](./README.zh-CN.md)
+
+A **100% pure-Rust**, modular, async Tokio proxy protocol, transport, runtime, and control-plane ecosystem — built with **zero C, OpenSSL, `ring`, or `aws-lc-rs` dependencies**.
+
+Rose is designed from the ground up with strict layered pluggability: you can use individual protocol/transport crates as standalone libraries, run `rose` as a self-contained single-binary server (like `sing-box` / `Xray-core`), or enable the optional `rose-agent` module to connect to a management panel (like `xboard-node`) with dynamic node orchestration, zero-downtime user hot-reload, traffic accounting, online IP tracking, device limits, and per-user rate limiting.
+
+---
+
+## Key Highlights
+
+- **100% Pure Rust Cryptography & Networking**: Pure-Rust TLS 1.3 (including RFC 8446 record AEAD & X.509 Ed25519 / ECDSA P-256 / ECDSA P-384 / RSA verification), XTLS-Vision, REALITY, QUIC (`quinn` + pure-Rust `rustls` `CryptoProvider`), AEAD/AEAD-2022, and WireGuard — zero `cc`/`cmake`/OpenSSL/`ring`/`aws-lc-rs`.
+- **Clean Layered Architecture**: Every proxy protocol and transport is an independent crate sharing only `rose-core`, composed dynamically via `rose-runtime`, and completely decoupled from business/control-plane logic in `rose-agent`.
+- **Dual-Mode Single Binary (`rose`)**:
+  - **Standalone mode** (`rose run -c config.json`): Zero control-plane overhead; can even be compiled completely without `rose-agent` via `--no-default-features`.
+  - **Panel Agent mode** (`rose agent -c agent.json`): Outbound `wss://` / `ws://` control channel to your panel, dynamic node create/update/delete, zero-downtime `update_users`, per-node & per-user TCP/UDP traffic reporting with ACK/rollback guarantees, device/IP limits, per-user TCP speed limits, and local `snapshot.json` disaster-recovery cache.
+- **Zero-Config Linux Releases**: Automated GitHub Actions CI & Release pipelines producing verified Linux `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` binaries with `sha256sum` checksums.
+
+---
+
+## Architecture & Module Hierarchy
+
+```text
+Layer 4  Executable / Deployment
+         └── rose-server (`rose` CLI binary; `agent` feature is compile-time optional)
+                 │
+Layer 3  Business Control Plane (optional, completely decoupled from protocols)
+         └── rose-agent  (ControlPlane trait, WS/WSS panel client, Reconciler,
+                          per-node/user telemetry, speed/device limits, snapshot cache)
+                 │
+Layer 2  Pluggable Composition & Hot-Reload Runtime
+         └── rose-runtime (BoxedStream, StreamProtocol, StreamUpgrade, StreamTransport,
+                           Inbound, Registry, RouterDialer ACL, Runtime hot-plugging)
+                 │
+Layer 1  Independent Protocol & Transport Crates (zero mutual dependencies)
+         ├── Protocols:  rose-vless, rose-vmess, rose-trojan, rose-shadowsocks,
+         │               rose-snell, rose-socks, rose-http, rose-mixed, rose-dokodemo,
+         │               rose-anytls, rose-naive, rose-hysteria, rose-hysteria2,
+         │               rose-tuic, rose-masque, rose-wireguard
+         └── Transports: rose-ws, rose-grpc, rose-xhttp, rose-httpupgrade, rose-h2,
+                         rose-quic, rose-mkcp, rose-obfs, rose-shadowtls
+                 │
+Layer 0  Shared Core Primitives
+         └── rose-core   (Address/Endpoint, UUID, Dialer & TrafficHook/MeteredTcpStream,
+                          TLS 1.3, REALITY, QUIC CryptoProvider, PacketAddr, XUDP, UDP relay)
+```
+
+---
+
+## Crate Catalog (29 Crates)
+
+### Core, Runtime, Agent & Server
+
+| Crate | Description |
+| :--- | :--- |
+| [`rose-core`](./rose-core) | Shared primitives: `Endpoint`/`Address`, `Dialer`, `TrafficHook` & `MeteredTcpStream`, pure-Rust TLS 1.3 & REALITY, pure-Rust `rustls`/QUIC `CryptoProvider` (Ed25519, ECDSA P-256/P-384, RSA), PacketAddr, XUDP, UDP relay |
+| [`rose-runtime`](./rose-runtime) | Pluggable composition layer: `StreamProtocol`, `StreamUpgrade`, `StreamTransport`, `Inbound`, `Registry`, `RouterDialer` (CIDR/domain/port/user ACL), and live hot-plugging `Runtime` |
+| [`rose-agent`](./rose-agent) | Pluggable control-plane agent: `ControlPlane` trait, cancel-safe `wss://`/`ws://` panel client, `Reconciler`, per-node/per-user traffic metering, online IP & device limits, TCP speed limits, host stats, and local snapshot cache |
+| [`rose-server`](./rose-server) | Deployable `rose` CLI binary (`run`, `check`, `agent`) with zero-dependency JSON loader and `systemd` unit |
+
+### Proxy Protocols (16 Crates)
+
+| Crate | Protocol / Features |
+| :--- | :--- |
+| [`rose-vless`](./rose-vless) | VLESS, XTLS-RPRX-Vision, TLS 1.3, REALITY, XUDP / Mux, runtime `update_users` |
+| [`rose-vmess`](./rose-vmess) | VMess AEAD (AES-128-GCM / ChaCha20-Poly1305 / Zero), TCP & UDP, runtime `update_users` |
+| [`rose-trojan`](./rose-trojan) | Trojan with SNI/ALPN/path fallback routing & PROXY protocol, TCP & UDP, runtime `update_users` |
+| [`rose-shadowsocks`](./rose-shadowsocks) | Shadowsocks AEAD & AEAD-2022 (BLAKE3), multi-user, TCP & UDP, runtime `update_users` |
+| [`rose-snell`](./rose-snell) | Snell v4 / v5 & v6, optional HTTP/TLS obfs, TCP & UDP, runtime `update_users` |
+| [`rose-socks`](./rose-socks) | SOCKS5 (CONNECT + UDP Associate, RFC 1929 auth), runtime `update_users` |
+| [`rose-http`](./rose-http) | HTTP/HTTPS CONNECT proxy with Basic Auth, runtime `update_users` |
+| [`rose-mixed`](./rose-mixed) | Auto-detecting SOCKS5 + HTTP proxy on a single port, runtime `update_users` |
+| [`rose-dokodemo`](./rose-dokodemo) | Dokodemo-door fixed-target TCP & UDP port forwarding |
+| [`rose-anytls`](./rose-anytls) | AnyTLS padding & multiplexed session protocol, runtime `update_users` |
+| [`rose-naive`](./rose-naive) | NaiveProxy HTTP/2 CONNECT with padding, runtime `update_users` |
+| [`rose-hysteria`](./rose-hysteria) | Hysteria v1 (QUIC, TCP & UDP, XPlus obfs), runtime `update_users` |
+| [`rose-hysteria2`](./rose-hysteria2) | Hysteria 2 (HTTP/3, Salamander obfs, masquerade, TCP & UDP), runtime `update_users` |
+| [`rose-tuic`](./rose-tuic) | TUIC v5 (QUIC, native/QUIC UDP relay, 0-RTT), runtime `update_users` |
+| [`rose-masque`](./rose-masque) | MASQUE (`connect-udp` over HTTP/3 datagrams & capsules), runtime `update_users` |
+| [`rose-wireguard`](./rose-wireguard) | Pure-Rust WireGuard (Noise_IKpsk2, ChaCha20-Poly1305, TAI64N) |
+
+### Transports & Obfuscators (9 Crates)
+
+| Crate | Transport |
+| :--- | :--- |
+| [`rose-ws`](./rose-ws) | WebSocket (RFC 6455, early-data support) |
+| [`rose-grpc`](./rose-grpc) | gRPC (HTTP/2 framing, service name routing) |
+| [`rose-xhttp`](./rose-xhttp) | XHTTP / SplitHTTP (`packet-up`, `stream-up`, `stream-one`) |
+| [`rose-httpupgrade`](./rose-httpupgrade) | HTTPUpgrade (`Connection: Upgrade`) |
+| [`rose-h2`](./rose-h2) | HTTP/2 stream transport |
+| [`rose-quic`](./rose-quic) | Standalone QUIC stream transport |
+| [`rose-mkcp`](./rose-mkcp) | mKCP (ARQ over UDP with AES-128-GCM / ChaCha20-Poly1305 / header disguises) |
+| [`rose-obfs`](./rose-obfs) | Simple-obfs (HTTP & TLS disguises) |
+| [`rose-shadowtls`](./rose-shadowtls) | ShadowTLS v3 (TLS 1.3 camouflage with real handshake relay) |
+
+---
+
+## Quick Start
+
+### 1. Download Release Binary (Linux x86-64 / ARM64)
+
+Download `rose-<version>-linux-amd64.tar.gz` or `rose-<version>-linux-arm64.tar.gz` from [GitHub Releases](../../releases), verify the `.sha256` checksum, and install into `/usr/local/bin/Rose`:
+
+```bash
+sudo mkdir -p /usr/local/bin/Rose
+tar -xzf rose-*-linux-amd64.tar.gz
+cd rose-*-linux-amd64
+
+sudo install -m 0755 rose /usr/local/bin/Rose/rose
+sudo install -m 0640 config.example.json /usr/local/bin/Rose/config.json
+sudo install -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
+sudo install -m 0644 rose.service /etc/systemd/system/rose.service
+```
+
+### 2. Standalone Mode (like `sing-box`)
+
+Edit `/usr/local/bin/Rose/config.json` (see [`rose-server/config.example.json`](./rose-server/config.example.json)), validate, and run:
+
+```bash
+/usr/local/bin/Rose/rose check -c /usr/local/bin/Rose/config.json
+/usr/local/bin/Rose/rose run -c /usr/local/bin/Rose/config.json
+```
+
+Or run under `systemd`:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now rose
+sudo systemctl status rose
+```
+
+### 3. Panel Agent Mode (like `xboard-node`)
+
+Edit `/usr/local/bin/Rose/agent.json`:
+
+```json
+{
+  "panel_url": "wss://panel.example.com/api/v1/agent/ws",
+  "machine_id": "hk-01",
+  "token": "replace-with-machine-secret-token",
+  "report_interval_secs": 30,
+  "snapshot_path": "/usr/local/bin/Rose/snapshot.json",
+  "ca_cert_path": null,
+  "insecure_skip_verify": false
+}
+```
+
+Then start in Agent mode:
+
+```bash
+/usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json
+```
+
+> To run Agent mode under `systemd`, switch `ExecStart` in `/etc/systemd/system/rose.service` to `/usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json`.
+> All runtime files and local snapshots remain self-contained under `/usr/local/bin/Rose`.
+
+---
+
+## Panel Control-Plane Protocol (WebSocket JSON)
+
+When running in `agent` mode, Rose opens a persistent outbound `wss://` (TLS 1.3) or `ws://` connection to your panel with headers:
+
+- `Authorization: Bearer <token>`
+- `X-Rose-Machine-Id: <machine_id>`
+
+### Agent → Panel Messages
+
+- **`hello`** *(always sent first upon connect/reconnect)*: Reports `machine_id`, `version`, `current_revision`, `os`, `arch`, `supported_protocols`, and `supported_transports`.
+- **`report_metrics`**: Reports `batch_id`, `timestamp`, `current_revision`, host `system` stats (uptime, load avg, memory, CPU count), and `nodes[]` containing per-node `status`, `error`, `active_conns`, `total_up`, `total_down`, and per-user `users[]` (`user`, `up`, `down`, `active_conns`, `online_ips`). Unacknowledged batches are automatically rolled back on reconnect with zero double-counting and zero lost bytes across node rebuilds or deletions.
+
+### Panel → Agent Messages
+
+- **`sync_nodes`**: Full desired state (`revision`, optional `routing`, `nodes[]`). Unchanged nodes are untouched; user-only changes hot-reload in place with zero downtime; structural changes rebuild cleanly; removed nodes flush their final traffic delta before stopping. State is atomically cached to `snapshot.json` for panel-offline restarts.
+- **`update_users`**: Instant zero-downtime user & policy (`speed_limit_bps`, `device_limit`) hot-reload for a specific `node_id`.
+- **`update_routing`**: Zero-downtime global ACL / routing rule hot-reload.
+- **`ack`**: Acknowledges `batch_id` so the Agent commits that metrics batch.
+- **`force_report`**: Triggers an immediate `report_metrics` flush.
+
+---
+
+## Building from Source
+
+Requires Rust stable (Edition 2024).
+
+```bash
+# Full binary (Standalone + Panel Agent)
+cargo build --manifest-path rose-server/Cargo.toml --release
+
+# Minimal standalone-only binary (compiles out rose-agent completely)
+cargo build --manifest-path rose-server/Cargo.toml --release --no-default-features
+
+# Run tests on core, runtime, agent, and server
+RUSTFLAGS="-D warnings" cargo test --manifest-path rose-core/Cargo.toml --all-features
+RUSTFLAGS="-D warnings" cargo test --manifest-path rose-runtime/Cargo.toml --all-features
+RUSTFLAGS="-D warnings" cargo test --manifest-path rose-agent/Cargo.toml
+RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
+```
+
+---
+
+## CI & Release
+
+Both workflows trigger on `v*` tag pushes (or manual `workflow_dispatch`) — pushes to `main` do not auto-trigger CI.
+
+- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml): Verifies pure-Rust zero-C dependency constraints, runs `cargo test` across `rose-core`, `rose-runtime`, `rose-agent`, and `rose-server` (both standalone and full builds) under `RUSTFLAGS="-D warnings"`, and cross-builds both Linux `amd64` and `arm64` variants.
+- [`.github/workflows/release.yml`](./.github/workflows/release.yml): Builds and publishes four Linux release archives per tag with ELF architecture checks, OpenSSL-absence checks, and `SHA256SUMS.txt`:
+  - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz` *(Full: Standalone + Panel Agent)*
+  - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz` *(Standalone-only, built with `--no-default-features`)*
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`).

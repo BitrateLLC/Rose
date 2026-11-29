@@ -296,7 +296,8 @@ impl UdpManager {
                 Ok(None) => return Ok(()),
                 Err(_) => continue,
             };
-            if sock.send_to(&payload, target).await.is_ok() {
+            if let Ok(sent) = sock.send_to(&payload, target).await {
+                self.dialer.record_udp(&ctx, sent as u64, 0);
                 return Ok(());
             }
         }
@@ -378,6 +379,11 @@ impl UdpManager {
                             break;
                         }
                     }
+                    let ctx = SessionContext {
+                        peer: Some(self.peer),
+                        user: self.user.clone(),
+                    };
+                    self.dialer.record_udp(&ctx, 0, n as u64);
                     let host = canonical.ip().to_string();
                     self.send_datagram_back(session_id, &host, canonical.port(), &buf[..n]);
                 }

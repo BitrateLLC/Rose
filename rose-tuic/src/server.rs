@@ -406,7 +406,7 @@ impl<D: Dialer + 'static> TuicServer<D> {
                     let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
                     let Ok(remote) = with_optional_timeout(
                         srv.dial_timeout,
-                        srv.dialer.connect_tcp(&ctx, &endpoint),
+                        srv.dialer.connect_tcp_metered(&ctx, &endpoint),
                     )
                     .await
                     else {

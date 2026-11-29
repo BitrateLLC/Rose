@@ -171,12 +171,14 @@ fn build_inbounds(
     let listen = Endpoint::new(listen_host, listen_port);
 
     let tls = match obj.get("tls") {
-        Some(v) => Some(parse_tls(v, &format!("{path}.tls"))?),
-        None => None,
+        Some(v) if !matches!(v, JsonValue::Null) => Some(parse_tls(v, &format!("{path}.tls"))?),
+        _ => None,
     };
     let reality = match obj.get("reality") {
-        Some(v) => Some(parse_reality(v, &format!("{path}.reality"))?),
-        None => None,
+        Some(v) if !matches!(v, JsonValue::Null) => {
+            Some(parse_reality(v, &format!("{path}.reality"))?)
+        }
+        _ => None,
     };
     if tls.is_some() && reality.is_some() {
         return Err(format!("{path}: cannot enable both 'tls' and 'reality'"));
@@ -260,28 +262,32 @@ fn build_inbounds(
         _ => {}
     }
 
-    // 2. Special fast-path: VLESS Vision over direct TCP+TLS/REALITY (no separate transport).
-    if proto_type == "vless" && obj.get("transport").is_none() {
+    // 2. Direct VLESS over TCP+TLS/REALITY (also handles `"transport": null` and preserves Vision).
+    let is_direct_tcp_transport = match obj.get("transport") {
+        None | Some(JsonValue::Null) => true,
+        Some(v) => v.as_object().is_some_and(|m| match m.get("type") {
+            None | Some(JsonValue::Null) => true,
+            Some(t) => t.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tcp")),
+        }),
+    };
+    if proto_type == "vless" && is_direct_tcp_transport && (tls.is_some() || reality.is_some()) {
         let users = parse_vless_users(obj, path)?;
-        let has_vision = users.iter().any(|u| u.flow == rose_vless::FLOW_VISION);
-        if has_vision && (tls.is_some() || reality.is_some()) {
-            let mut cfg = rose_vless::ServerConfig::new(listen.clone(), users);
-            if let Some(t) = tls {
-                cfg = cfg.with_tls(t);
-            } else if let Some(r) = reality {
-                cfg = cfg.with_reality(r);
-            }
-            cfg.dialer = Some(dialer);
-            if let Some(mc) = max_connections {
-                cfg.max_connections = Some(mc);
-            }
-            if let Some(ht) = handshake_timeout {
-                cfg.handshake_timeout = Some(ht);
-            }
-            let server = rose_vless::VlessServer::new(cfg).map_err(|e| format!("{path}: {e}"))?;
-            let summary = format!("{tag} (vless+vision @ {listen})");
-            return Ok(vec![(Arc::new(DirectVlessInbound { tag, server }), summary)]);
+        let mut cfg = rose_vless::ServerConfig::new(listen.clone(), users);
+        if let Some(t) = tls {
+            cfg = cfg.with_tls(t);
+        } else if let Some(r) = reality {
+            cfg = cfg.with_reality(r);
         }
+        cfg.dialer = Some(dialer);
+        if let Some(mc) = max_connections {
+            cfg.max_connections = Some(mc);
+        }
+        if let Some(ht) = handshake_timeout {
+            cfg.handshake_timeout = Some(ht);
+        }
+        let server = rose_vless::VlessServer::new(cfg).map_err(|e| format!("{path}: {e}"))?;
+        let summary = format!("{tag} (vless+tls/reality @ {listen})");
+        return Ok(vec![(Arc::new(DirectVlessInbound { tag, server }), summary)]);
     }
 
     // 3. Build StreamProtocol + optional paired UDP inbound (shadowsocks / dokodemo).
@@ -559,7 +565,10 @@ fn reject_transport_field(
     path: &str,
     proto: &str,
 ) -> ConfigResult<()> {
-    if obj.contains_key("transport") {
+    if obj
+        .get("transport")
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+    {
         return Err(format!(
             "{path}.transport: '{proto}' uses built-in QUIC transport and does not accept a 'transport' block"
         ));

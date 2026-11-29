@@ -300,7 +300,7 @@ impl ShadowsocksServer {
             let target = self
                 .state
                 .dialer
-                .connect_tcp(&context, &accepted.destination.to_endpoint())
+                .connect_tcp_metered(&context, &accepted.destination.to_endpoint())
                 .await?;
             relay_tcp(ss_reader, ss_writer, target).await
         } else {
@@ -323,7 +323,7 @@ impl ShadowsocksServer {
             let target = self
                 .state
                 .dialer
-                .connect_tcp(&context, &destination.to_endpoint())
+                .connect_tcp_metered(&context, &destination.to_endpoint())
                 .await?;
             relay_tcp(aead_reader, aead_writer, target).await
         }
@@ -436,6 +436,8 @@ impl ShadowsocksServer {
                 addresses,
                 &payload,
                 inbound,
+                dialer,
+                context,
                 move |source_addr, reply_payload| {
                     aead::encode_udp_packet(
                         method,
@@ -547,6 +549,8 @@ impl ShadowsocksServer {
                 addresses,
                 &payload,
                 inbound,
+                dialer,
+                context,
                 move |source_addr, reply_payload| {
                     let mut guard = session_for_enc
                         .ss2022
@@ -667,6 +671,8 @@ async fn send_via_udp_nat<F>(
     addresses: Vec<SocketAddr>,
     payload: &[u8],
     inbound: Arc<UdpSocket>,
+    dialer: Arc<dyn Dialer>,
+    context: SessionContext,
     encode_reply: F,
 ) where
     F: Fn(SocketAddr, &[u8]) -> Result<Vec<u8>> + Send + Sync + 'static,
@@ -693,6 +699,8 @@ async fn send_via_udp_nat<F>(
             let inbound_clone = Arc::clone(&inbound);
             let session_clone = Arc::clone(session);
             let encoder_clone = Arc::clone(&encoder);
+            let dialer_clone = Arc::clone(&dialer);
+            let ctx_clone = context.clone();
             let handle = tokio::spawn(async move {
                 let mut rbuf = vec![0u8; 65_535];
                 loop {
@@ -709,6 +717,7 @@ async fn send_via_udp_nat<F>(
                         Err(_) => break,
                     };
                     session_clone.touch();
+                    dialer_clone.record_udp(&ctx_clone, 0, n as u64);
                     if let Ok(encoded) = encoder_clone(canonical_address(src), &rbuf[..n]) {
                         let _ = inbound_clone
                             .send_to(&encoded, session_clone.client_addr())
@@ -728,13 +737,14 @@ async fn send_via_udp_nat<F>(
                 created
             }
         };
-        if socket.send_to(payload, address).await.is_ok() {
+        if let Ok(sent) = socket.send_to(payload, address).await {
+            dialer.record_udp(&context, sent as u64, 0);
             break;
         }
     }
 }
 
-async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: TcpStream) -> Result<()>
+async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: rose_core::MeteredTcpStream) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
