@@ -16,10 +16,71 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
 
 jobs:
+  test:
+    name: Test (core + runtime + agent + server)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rose-core/target
+            rose-runtime/target
+            rose-agent/target
+            rose-server/target
+          key: release-test-${{ runner.os }}-${{ hashFiles('rose-core/Cargo.lock', 'rose-runtime/Cargo.lock', 'rose-server/Cargo.lock') }}
+          restore-keys: |
+            release-test-${{ runner.os }}-
+
+      - name: Test rose-core (--all-features)
+        run: cargo test --manifest-path rose-core/Cargo.toml --all-features
+
+      - name: Test rose-runtime (--no-default-features)
+        run: cargo test --manifest-path rose-runtime/Cargo.toml --no-default-features
+
+      - name: Test rose-runtime (--all-features)
+        run: cargo test --manifest-path rose-runtime/Cargo.toml --all-features
+
+      - name: Test rose-agent
+        run: cargo test --manifest-path rose-agent/Cargo.toml
+
+      - name: Test rose-server (standalone without agent feature)
+        run: cargo test --manifest-path rose-server/Cargo.toml --no-default-features
+
+      - name: Test rose-server (full standalone + agent)
+        run: cargo test --manifest-path rose-server/Cargo.toml
+
+      - name: Verify pure-Rust zero C/OpenSSL/ring dependencies
+        shell: bash
+        run: |
+          if cargo tree --manifest-path rose-server/Cargo.toml | grep -E '\b(ring|aws-lc|openssl|boring|mbedtls|cc|cmake)\b'; then
+            echo "ERROR: forbidden C/crypto dependency found!"
+            exit 1
+          fi
+
+      - name: Smoke-check example configs with rose CLI (standalone + agent)
+        run: |
+          cargo run --manifest-path rose-server/Cargo.toml -- check -m standalone -c rose-server/config.example.json
+          cargo run --manifest-path rose-server/Cargo.toml -- check -m agent -c rose-server/agent.example.json
+
+      - name: Check install.sh syntax
+        shell: bash
+        run: bash -n install.sh
+
   build:
     name: Build rose (${{ matrix.arch }})
+    needs: test
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -74,7 +135,6 @@ jobs:
 
       - name: Build, verify, and package full (agent + standalone) release (${{ matrix.target }})
         env:
-          RUSTFLAGS: "-D warnings"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         shell: bash
         run: |
@@ -83,7 +143,7 @@ jobs:
           BIN="rose-server/target/${{ matrix.target }}/release/rose"
           INFO="$(file "$BIN")"
           echo "$INFO"
-          echo "$INFO" | grep -q "${{ matrix.expected_elf }}"
+          [[ "$INFO" == *"${{ matrix.expected_elf }}"* ]]
           echo "Dynamic dependencies (full/agent):"
           readelf -d "$BIN" | grep NEEDED || true
           if readelf -d "$BIN" | grep -E 'libssl|libcrypto'; then
@@ -106,7 +166,6 @@ jobs:
 
       - name: Build, verify, and package standalone-only release (${{ matrix.target }})
         env:
-          RUSTFLAGS: "-D warnings"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         shell: bash
         run: |
@@ -115,7 +174,7 @@ jobs:
           BIN="rose-server/target/${{ matrix.target }}/release/rose"
           INFO="$(file "$BIN")"
           echo "$INFO"
-          echo "$INFO" | grep -q "${{ matrix.expected_elf }}"
+          [[ "$INFO" == *"${{ matrix.expected_elf }}"* ]]
           echo "Dynamic dependencies (standalone):"
           readelf -d "$BIN" | grep NEEDED || true
           if readelf -d "$BIN" | grep -E 'libssl|libcrypto'; then

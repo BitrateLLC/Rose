@@ -74,9 +74,23 @@ pub struct WsPanelProvider {
 
 impl WsPanelProvider {
     pub fn new(config: WsPanelConfig) -> Result<Self> {
-        let _ = ParsedWsUrl::parse(&config.url)?;
+        let parsed = ParsedWsUrl::parse(&config.url)?;
         if config.machine_id.trim().is_empty() {
             return Err(Error::Config("machine_id must not be empty".into()));
+        }
+        if config.token.trim().is_empty() {
+            return Err(Error::Config("token must not be empty".into()));
+        }
+        if parsed.use_tls && !config.insecure_skip_verify {
+            if let Some(ca_path) = config.ca_cert_path.as_deref() {
+                // Validate explicit custom CA bundle eagerly (so `rose check -m agent` catches bad PEMs).
+                let _ = build_tls_client_config(Some(ca_path), false)?;
+            } else {
+                #[cfg(unix)]
+                {
+                    let _ = build_tls_client_config(None, false)?;
+                }
+            }
         }
         Ok(Self { config })
     }
@@ -846,36 +860,48 @@ fn build_tls_client_config(
     }
 
     let mut roots = RootCertStore::empty();
-    let candidate_paths: Vec<&str> = match ca_cert_path {
-        Some(p) => vec![p],
-        None => vec![
+    let mut loaded_any = false;
+
+    if let Some(path) = ca_cert_path {
+        let pem = std::fs::read_to_string(path)
+            .map_err(|e| Error::Tls(format!("failed to read ca_cert_path '{path}': {e}")))?;
+        let certs = rose_core::tls::parse_pem_certificates(&pem)
+            .map_err(|e| Error::Tls(format!("invalid PEM in ca_cert_path '{path}': {e}")))?;
+        for der in certs {
+            if roots.add(CertificateDer::from(der)).is_ok() {
+                loaded_any = true;
+            }
+        }
+        if !loaded_any {
+            return Err(Error::Tls(format!(
+                "ca_cert_path '{path}' did not contain any valid X.509 certificates"
+            )));
+        }
+    } else {
+        for path in [
             "/etc/ssl/certs/ca-certificates.crt",
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/ca-bundle.pem",
             "/etc/ssl/cert.pem",
-        ],
-    };
-
-    let mut loaded_any = false;
-    for path in candidate_paths {
-        if let Ok(pem) = std::fs::read_to_string(path)
-            && let Ok(certs) = rose_core::tls::parse_pem_certificates(&pem)
-        {
-            for der in certs {
-                if roots.add(CertificateDer::from(der)).is_ok() {
-                    loaded_any = true;
+        ] {
+            if let Ok(pem) = std::fs::read_to_string(path)
+                && let Ok(certs) = rose_core::tls::parse_pem_certificates(&pem)
+            {
+                for der in certs {
+                    if roots.add(CertificateDer::from(der)).is_ok() {
+                        loaded_any = true;
+                    }
+                }
+                if loaded_any {
+                    break;
                 }
             }
-            if loaded_any && ca_cert_path.is_none() {
-                break;
-            }
         }
-    }
-
-    if !loaded_any {
-        return Err(Error::Tls(
-            "no CA certificates found; specify 'ca_cert_path' or set 'insecure_skip_verify: true' for dev panels".into(),
-        ));
+        if !loaded_any {
+            return Err(Error::Tls(
+                "no CA certificates found; specify 'ca_cert_path' or set 'insecure_skip_verify: true' for dev panels".into(),
+            ));
+        }
     }
 
     let cfg = builder.with_root_certificates(roots).with_no_client_auth();

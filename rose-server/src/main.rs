@@ -1,5 +1,6 @@
 mod config;
 mod json;
+mod manage;
 
 #[cfg(feature = "agent")]
 use std::path::Path;
@@ -9,15 +10,26 @@ use std::process::ExitCode;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum Command {
-    Run(PathBuf),
-    Check(PathBuf),
+    RunStandalone(PathBuf),
+    CheckStandalone(PathBuf),
     #[cfg(feature = "agent")]
-    Agent(AgentCliArgs),
+    RunAgent(AgentCliArgs),
+    #[cfg(feature = "agent")]
+    CheckAgent(AgentCliArgs),
+    Upgrade(manage::UpgradeArgs),
+    Uninstall(manage::UninstallArgs),
     Version,
     Help,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    Standalone,
+    Agent,
+}
+
 #[cfg(feature = "agent")]
+#[derive(Debug)]
 struct AgentCliArgs {
     config: Option<PathBuf>,
     panel: Option<String>,
@@ -29,10 +41,26 @@ struct AgentCliArgs {
     insecure_skip_verify: bool,
 }
 
+fn parse_mode_value(raw: &str) -> Result<RunMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "standalone" => Ok(RunMode::Standalone),
+        "agent" => Ok(RunMode::Agent),
+        other => Err(format!(
+            "invalid mode '{other}': expected 'standalone' or 'agent'"
+        )),
+    }
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
     let mut iter = args.into_iter().skip(1).peekable();
-    let mut mode: Option<&'static str> = None;
+    let mut action: Option<&'static str> = None;
+    let mut run_mode: Option<RunMode> = None;
     let mut config_path: Option<PathBuf> = None;
+    let mut upgrade_version: Option<String> = None;
+    let mut upgrade_repo = manage::DEFAULT_REPO.to_owned();
+    let mut upgrade_edition: Option<String> = None;
+    let mut manage_dir: Option<PathBuf> = None;
+    let mut upgrade_force = false;
 
     #[cfg(feature = "agent")]
     let mut panel: Option<String> = None;
@@ -52,18 +80,56 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" | "help" => return Ok(Command::Help),
-            "-V" | "--version" | "version" => return Ok(Command::Version),
-            "run" if mode.is_none() => mode = Some("run"),
-            "check" if mode.is_none() => mode = Some("check"),
-            #[cfg(feature = "agent")]
-            "agent" if mode.is_none() => mode = Some("agent"),
-            "-c" | "--config" => {
+            "-V" | "--version" | "version" if action.is_none() => return Ok(Command::Version),
+            "run" if action.is_none() => action = Some("run"),
+            "check" if action.is_none() => action = Some("check"),
+            "upgrade" if action.is_none() => action = Some("upgrade"),
+            "uninstall" if action.is_none() => action = Some("uninstall"),
+            "-v" | "--version" if action == Some("upgrade") => {
+                upgrade_version = Some(
+                    iter.next()
+                        .ok_or_else(|| format!("missing release tag after '{arg}'"))?,
+                );
+            }
+            "-r" | "--repo" if action == Some("upgrade") => {
+                upgrade_repo = iter
+                    .next()
+                    .ok_or_else(|| format!("missing owner/repo after '{arg}'"))?;
+            }
+            "--edition" if action == Some("upgrade") => {
+                upgrade_edition = Some(
+                    iter.next()
+                        .ok_or_else(|| "missing value after '--edition' (full|standalone)".to_owned())?,
+                );
+            }
+            "--force" if action == Some("upgrade") => {
+                upgrade_force = true;
+            }
+            "-d" | "--dir" if matches!(action, Some("upgrade" | "uninstall")) => {
+                manage_dir = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| format!("missing directory path after '{arg}'"))?,
+                ));
+            }
+            "-m" | "--mode" if matches!(action, None | Some("run" | "check")) => {
+                let m = iter
+                    .next()
+                    .ok_or_else(|| format!("missing mode after '{arg}' (standalone|agent)"))?;
+                run_mode = Some(parse_mode_value(&m)?);
+            }
+            other if other.starts_with("--mode=") && matches!(action, None | Some("run" | "check")) => {
+                run_mode = Some(parse_mode_value(&other["--mode=".len()..])?);
+            }
+            other if other.starts_with("-m=") && matches!(action, None | Some("run" | "check")) => {
+                run_mode = Some(parse_mode_value(&other["-m=".len()..])?);
+            }
+            "-c" | "--config" if matches!(action, None | Some("run" | "check")) => {
                 let p = iter
                     .next()
                     .ok_or_else(|| format!("missing path argument after '{arg}'"))?;
                 config_path = Some(PathBuf::from(p));
             }
-            other if other.starts_with("--config=") => {
+            other if other.starts_with("--config=") && matches!(action, None | Some("run" | "check")) => {
                 let p = &other["--config=".len()..];
                 if p.is_empty() {
                     return Err("empty path in --config=".to_owned());
@@ -71,35 +137,35 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
                 config_path = Some(PathBuf::from(p));
             }
             #[cfg(feature = "agent")]
-            "--panel" => {
+            "--panel" | "--panel-url" if matches!(action, None | Some("run" | "check")) => {
                 panel = Some(
                     iter.next()
-                        .ok_or_else(|| "missing URL after '--panel'".to_owned())?,
+                        .ok_or_else(|| format!("missing URL after '{arg}'"))?,
                 );
             }
             #[cfg(feature = "agent")]
-            "--token" => {
+            "--token" if matches!(action, None | Some("run" | "check")) => {
                 token = Some(
                     iter.next()
                         .ok_or_else(|| "missing value after '--token'".to_owned())?,
                 );
             }
             #[cfg(feature = "agent")]
-            "--machine-id" => {
+            "--machine-id" if matches!(action, None | Some("run" | "check")) => {
                 machine_id = Some(
                     iter.next()
                         .ok_or_else(|| "missing value after '--machine-id'".to_owned())?,
                 );
             }
             #[cfg(feature = "agent")]
-            "--snapshot" => {
+            "--snapshot" if matches!(action, None | Some("run" | "check")) => {
                 snapshot_path = Some(PathBuf::from(
                     iter.next()
                         .ok_or_else(|| "missing path after '--snapshot'".to_owned())?,
                 ));
             }
             #[cfg(feature = "agent")]
-            "--report-interval" => {
+            "--report-interval" if matches!(action, None | Some("run" | "check")) => {
                 let s = iter
                     .next()
                     .ok_or_else(|| "missing seconds after '--report-interval'".to_owned())?;
@@ -109,14 +175,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
                 report_interval_secs = Some(secs.max(1));
             }
             #[cfg(feature = "agent")]
-            "--ca-cert" => {
+            "--ca-cert" if matches!(action, None | Some("run" | "check")) => {
                 ca_cert_path = Some(
                     iter.next()
                         .ok_or_else(|| "missing path after '--ca-cert'".to_owned())?,
                 );
             }
             #[cfg(feature = "agent")]
-            "--insecure" => {
+            "--insecure" | "--insecure-skip-verify" if matches!(action, None | Some("run" | "check")) => {
                 insecure_skip_verify = true;
             }
             other => {
@@ -125,47 +191,126 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
         }
     }
 
-    match mode.unwrap_or("run") {
-        "check" => {
-            let path = config_path.ok_or_else(|| {
-                "missing config file: pass `-c <config.json>` (run `rose --help`)".to_owned()
-            })?;
-            Ok(Command::Check(path))
+    let action = action.unwrap_or("run");
+    if matches!(action, "upgrade" | "uninstall") {
+        let has_unrelated = run_mode.is_some() || config_path.is_some() || {
+            #[cfg(feature = "agent")]
+            {
+                panel.is_some()
+                    || token.is_some()
+                    || machine_id.is_some()
+                    || snapshot_path.is_some()
+                    || report_interval_secs.is_some()
+                    || ca_cert_path.is_some()
+                    || insecure_skip_verify
+            }
+            #[cfg(not(feature = "agent"))]
+            {
+                false
+            }
+        };
+        if has_unrelated {
+            return Err(format!(
+                "unsupported options passed to `rose {action}` (run `rose --help`)"
+            ));
         }
-        #[cfg(feature = "agent")]
-        "agent" => Ok(Command::Agent(AgentCliArgs {
-            config: config_path,
-            panel,
-            token,
-            machine_id,
-            snapshot_path,
-            report_interval_secs,
-            ca_cert_path,
-            insecure_skip_verify,
-        })),
-        _ => {
+    }
+    if action == "upgrade" {
+        return Ok(Command::Upgrade(manage::UpgradeArgs {
+            version: upgrade_version,
+            repo: upgrade_repo,
+            edition: upgrade_edition,
+            install_dir: manage_dir,
+            force: upgrade_force,
+        }));
+    }
+    if action == "uninstall" {
+        return Ok(Command::Uninstall(manage::UninstallArgs {
+            install_dir: manage_dir,
+        }));
+    }
+
+    let mode = run_mode.unwrap_or(RunMode::Standalone);
+
+    match mode {
+        RunMode::Standalone => {
+            #[cfg(feature = "agent")]
+            if panel.is_some()
+                || token.is_some()
+                || machine_id.is_some()
+                || snapshot_path.is_some()
+                || report_interval_secs.is_some()
+                || ca_cert_path.is_some()
+                || insecure_skip_verify
+            {
+                return Err(
+                    "agent-specific options (--panel/--token/--machine-id/...) require `-m agent`"
+                        .to_owned(),
+                );
+            }
             let path = config_path.ok_or_else(|| {
                 "missing config file: pass `-c <config.json>` (run `rose --help`)".to_owned()
             })?;
-            Ok(Command::Run(path))
+            match action {
+                "check" => Ok(Command::CheckStandalone(path)),
+                _ => Ok(Command::RunStandalone(path)),
+            }
+        }
+        RunMode::Agent => {
+            #[cfg(feature = "agent")]
+            {
+                let cli = AgentCliArgs {
+                    config: config_path,
+                    panel,
+                    token,
+                    machine_id,
+                    snapshot_path,
+                    report_interval_secs,
+                    ca_cert_path,
+                    insecure_skip_verify,
+                };
+                match action {
+                    "check" => Ok(Command::CheckAgent(cli)),
+                    _ => Ok(Command::RunAgent(cli)),
+                }
+            }
+            #[cfg(not(feature = "agent"))]
+            {
+                let _ = (action, config_path);
+                Err(
+                    "agent mode is not enabled in this standalone binary (use the full release binary or recompile with `--features agent`)"
+                        .to_owned(),
+                )
+            }
         }
     }
 }
 
 fn print_help() {
     #[cfg(feature = "agent")]
-    let agent_usage = "\n    rose agent -c <AGENT.json>\n    rose agent --panel <wss://...> --token <TOKEN> --machine-id <ID> [--snapshot <PATH>]";
+    let mode_hint = "[-m standalone|agent]";
     #[cfg(not(feature = "agent"))]
-    let agent_usage = "";
+    let mode_hint = "[-m standalone]";
+
+    #[cfg(feature = "agent")]
+    let agent_extra = "\n    rose run -m agent --panel <wss://...> --token <TOKEN> --machine-id <ID> [--snapshot <PATH>]";
+    #[cfg(not(feature = "agent"))]
+    let agent_extra = "";
 
     println!(
         "rose {VERSION} — Pure-Rust async proxy server\n\
          \n\
          USAGE:\n\
-         \x20   rose [run] -c <CONFIG.json>\n\
-         \x20   rose check -c <CONFIG.json>{agent_usage}\n\
+         \x20   rose [run] {mode_hint} -c <CONFIG.json>\n\
+         \x20   rose check {mode_hint} -c <CONFIG.json>{agent_extra}\n\
+         \x20   rose upgrade [-v <vX.Y.Z>] [--edition full|standalone] [--force]\n\
+         \x20   rose uninstall [-d <INSTALL_DIR>]\n\
          \x20   rose --version\n\
          \x20   rose --help\n\
+         \n\
+         MODES:\n\
+         \x20   standalone   Local JSON config server (default)\n\
+         \x20   agent        Panel-managed node agent (requires full build with `agent` feature)\n\
          \n\
          PROTOCOLS:\n\
          \x20   vless, vmess, trojan, shadowsocks, snell, snell-v6, socks, http,\n\
@@ -286,9 +431,20 @@ fn build_agent_from_cli(
         }
     }
 
-    let url = url.ok_or_else(|| "missing 'panel_url' (or --panel)".to_owned())?;
-    let token = token.ok_or_else(|| "missing 'token' (or --token)".to_owned())?;
-    let machine_id = machine_id.ok_or_else(|| "missing 'machine_id' (or --machine-id)".to_owned())?;
+    let url = url
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing 'panel_url' (or --panel)".to_owned())?;
+    let token = token
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing 'token' (or --token)".to_owned())?;
+    let machine_id = machine_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing 'machine_id' (or --machine-id)".to_owned())?;
+
+    if let Some(ca_path) = &ca_cert_path {
+        std::fs::read(ca_path)
+            .map_err(|e| format!("failed to read ca_cert_path '{ca_path}': {e}"))?;
+    }
 
     let resolved_snapshot =
         snapshot_path.unwrap_or_else(|| default_snapshot_path(cli.config.as_deref()));
@@ -324,7 +480,21 @@ async fn main() -> ExitCode {
             println!("rose {VERSION}");
             ExitCode::SUCCESS
         }
-        Command::Check(path) => match config::load_file(&path) {
+        Command::Upgrade(args) => match manage::run_upgrade(args, VERSION) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("upgrade error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Uninstall(args) => match manage::run_uninstall(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("uninstall error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckStandalone(path) => match config::load_file(&path) {
             Ok(loaded) => {
                 println!(
                     "configuration OK ({} inbound(s)):",
@@ -340,7 +510,7 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Run(path) => {
+        Command::RunStandalone(path) => {
             let loaded = match config::load_file(&path) {
                 Ok(l) => l,
                 Err(err) => {
@@ -365,7 +535,29 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         #[cfg(feature = "agent")]
-        Command::Agent(cli) => {
+        Command::CheckAgent(cli) => {
+            let (agent_cfg, ws_cfg) = match build_agent_from_cli(cli) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("agent configuration error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = rose_agent::WsPanelProvider::new(ws_cfg.clone()) {
+                eprintln!("agent configuration error: {err}");
+                return ExitCode::FAILURE;
+            }
+            println!("agent configuration OK:");
+            println!("  - panel: {}", ws_cfg.url);
+            println!("  - machine_id: {}", agent_cfg.machine_id);
+            if let Some(snap) = &agent_cfg.snapshot_path {
+                println!("  - snapshot: {}", snap.display());
+            }
+            println!("  - report_interval: {}s", agent_cfg.report_interval.as_secs());
+            ExitCode::SUCCESS
+        }
+        #[cfg(feature = "agent")]
+        Command::RunAgent(cli) => {
             let (agent_cfg, ws_cfg) = match build_agent_from_cli(cli) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -406,5 +598,115 @@ async fn main() -> ExitCode {
             println!("rose agent stopped cleanly.");
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_standalone_run_and_check_modes() {
+        assert!(matches!(
+            parse_args(args(&["rose", "run", "-c", "config.json"])),
+            Ok(Command::RunStandalone(p)) if p == PathBuf::from("config.json")
+        ));
+        assert!(matches!(
+            parse_args(args(&["rose", "run", "-m", "standalone", "-c", "config.json"])),
+            Ok(Command::RunStandalone(p)) if p == PathBuf::from("config.json")
+        ));
+        assert!(matches!(
+            parse_args(args(&["rose", "check", "--mode=standalone", "-c", "config.json"])),
+            Ok(Command::CheckStandalone(p)) if p == PathBuf::from("config.json")
+        ));
+        assert!(parse_args(args(&["rose", "run", "-m", "bogus", "-c", "config.json"])).is_err());
+    }
+
+    #[test]
+    fn parses_upgrade_and_uninstall_commands() {
+        assert!(matches!(
+            parse_args(args(&["rose", "upgrade"])),
+            Ok(Command::Upgrade(a)) if a.version.is_none() && !a.force
+        ));
+        assert!(matches!(
+            parse_args(args(&[
+                "rose",
+                "upgrade",
+                "-v",
+                "v0.2.0",
+                "--edition",
+                "full",
+                "--force"
+            ])),
+            Ok(Command::Upgrade(a))
+                if a.version.as_deref() == Some("v0.2.0")
+                    && a.edition.as_deref() == Some("full")
+                    && a.force
+        ));
+        assert!(matches!(
+            parse_args(args(&["rose", "uninstall"])),
+            Ok(Command::Uninstall(a)) if a.install_dir.is_none()
+        ));
+        assert!(matches!(
+            parse_args(args(&["rose", "uninstall", "-d", "/opt/Rose"])),
+            Ok(Command::Uninstall(a)) if a.install_dir == Some(PathBuf::from("/opt/Rose"))
+        ));
+        // Unrelated run/check/agent flags must be rejected instead of silently ignored.
+        assert!(parse_args(args(&["rose", "upgrade", "-c", "agent.json"])).is_err());
+        assert!(parse_args(args(&["rose", "uninstall", "-m", "agent"])).is_err());
+        assert!(parse_args(args(&["rose", "-c", "config.json", "upgrade"])).is_err());
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn parses_and_validates_agent_mode_and_example_config() {
+        assert!(matches!(
+            parse_args(args(&["rose", "run", "-m", "agent", "-c", "agent.json"])),
+            Ok(Command::RunAgent(cli)) if cli.config == Some(PathBuf::from("agent.json"))
+        ));
+        assert!(matches!(
+            parse_args(args(&["rose", "check", "-m", "agent", "-c", "agent.example.json"])),
+            Ok(Command::CheckAgent(cli)) if cli.config == Some(PathBuf::from("agent.example.json"))
+        ));
+        // Agent flags without `-m agent` must fail cleanly.
+        assert!(
+            parse_args(args(&[
+                "rose",
+                "run",
+                "-c",
+                "config.json",
+                "--panel",
+                "wss://panel.example.com/ws"
+            ]))
+            .is_err()
+        );
+
+        let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("agent.example.json");
+        let cli = AgentCliArgs {
+            config: Some(example_path),
+            panel: None,
+            token: None,
+            machine_id: None,
+            snapshot_path: None,
+            report_interval_secs: None,
+            ca_cert_path: None,
+            insecure_skip_verify: false,
+        };
+        let (agent_cfg, ws_cfg) = build_agent_from_cli(cli).unwrap();
+        assert_eq!(agent_cfg.machine_id, "hk-01");
+        rose_agent::WsPanelProvider::new(ws_cfg).unwrap();
+    }
+
+    #[cfg(not(feature = "agent"))]
+    #[test]
+    fn rejects_agent_mode_in_standalone_build() {
+        let err = parse_args(args(&["rose", "run", "-m", "agent", "-c", "agent.json"]))
+            .err()
+            .expect("agent mode must fail in standalone-only build");
+        assert!(err.contains("agent mode is not enabled"));
     }
 }

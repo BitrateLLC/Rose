@@ -1,9 +1,6 @@
 name: CI
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 concurrency:
@@ -65,8 +62,14 @@ jobs:
             exit 1
           fi
 
-      - name: Smoke-check example config with rose CLI
-        run: cargo run --manifest-path rose-server/Cargo.toml -- check -c rose-server/config.example.json
+      - name: Smoke-check example configs with rose CLI (standalone + agent)
+        run: |
+          cargo run --manifest-path rose-server/Cargo.toml -- check -m standalone -c rose-server/config.example.json
+          cargo run --manifest-path rose-server/Cargo.toml -- check -m agent -c rose-server/agent.example.json
+
+      - name: Check install.sh syntax
+        shell: bash
+        run: bash -n install.sh
 
   build-linux:
     name: Build (${{ matrix.arch }} standalone + agent)

@@ -13,8 +13,8 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 - **100% 纯 Rust 密码学与网络栈**：纯 Rust 实现 TLS 1.3（含 RFC 8446 记录层 AEAD 与 X.509 Ed25519 / ECDSA P-256 / ECDSA P-384 / RSA 验签）、XTLS-Vision、REALITY、QUIC（`quinn` + 纯 Rust `rustls` `CryptoProvider`）、AEAD / AEAD-2022 与 WireGuard，完全不依赖 `cc`/`cmake`/OpenSSL/`ring`/`aws-lc-rs`。
 - **清晰的五层可插拔架构**：底层协议与传输层彼此零耦合（仅依赖 `rose-core`），由 `rose-runtime` 统一组装热插拔，业务控制面完全隔离在 `rose-agent` 中。
 - **双模式单二进制（`rose`）**：
-  - **独立服务端模式**（`rose run -c config.json`）：零面板依赖；甚至可以通过 `--no-default-features` 在编译期完全裁剪掉 `rose-agent`。
-  - **面板 Agent 模式**（`rose agent -c agent.json`）：主动向自研面板发起 `wss://` / `ws://` 长连接，支持节点动态增删改、用户零停机 `update_users`、TCP/UDP 按节点与按用户流量上报（带 ACK 与断线回滚不丢不重）、在线 IP / 设备数限制、单用户 TCP 限速以及本地 `snapshot.json` 断网容灾缓存。
+  - **独立服务端模式**（`rose run -m standalone -c config.json` / `rose check -m standalone -c config.json`）：默认模式，零面板依赖；并可通过 `--no-default-features` 在编译期完全裁剪掉 `rose-agent`。
+  - **面板 Agent 模式**（`rose run -m agent -c agent.json` / `rose check -m agent -c agent.json`）：主动向自研面板发起 `wss://` / `ws://` 长连接，支持节点动态增删改、用户零停机 `update_users`、TCP/UDP 按节点与按用户流量上报（带 ACK 与断线回滚不丢不重）、在线 IP / 设备数限制、单用户 TCP 限速以及本地 `snapshot.json` 断网容灾缓存。
 - **开箱即用的 Linux CI 与发布**：内置 GitHub Actions CI 与 Release 流水线，自动编译并校验 Linux `x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu` 成品压缩包及 `.sha256` 校验文件。
 
 ---
@@ -57,7 +57,7 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 | [`rose-core`](./rose-core) | 共享底层原语：`Endpoint`/`Address`、`Dialer`、`TrafficHook` 与 `MeteredTcpStream`、纯 Rust TLS 1.3 & REALITY、纯 Rust `rustls`/QUIC `CryptoProvider`（Ed25519 / ECDSA P-256 & P-384 / RSA）、PacketAddr、XUDP、UDP 转发 |
 | [`rose-runtime`](./rose-runtime) | 可插拔组装层：`StreamProtocol`、`StreamUpgrade`、`StreamTransport`、`Inbound`、`Registry`、`RouterDialer`（CIDR/域名/端口/用户 ACL）与支持运行期热插拔的 `Runtime` |
 | [`rose-agent`](./rose-agent) | 可插拔面板控制面：`ControlPlane` trait、取消安全的 `wss://`/`ws://` 面板客户端、`Reconciler`、单节点/单用户流量统计、在线 IP 与设备数限制、TCP 限速、宿主机监控与本地快照缓存 |
-| [`rose-server`](./rose-server) | 可部署的 `rose` CLI 二进制（`run`、`check`、`agent`），内置零依赖 JSON 解析器与 `systemd` 服务模板 |
+| [`rose-server`](./rose-server) | 可部署的 `rose` CLI 二进制（`rose run/check -m standalone\|agent`），内置零依赖 JSON 解析器与 `systemd` 服务模板 |
 
 ### 代理协议（16 个 Crate）
 
@@ -98,9 +98,34 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 
 ## 快速开始
 
-### 1. 下载成品二进制（Linux x86-64 / ARM64）
+### 1. 一键安装脚本（Linux x86-64 / ARM64）
 
-从 [GitHub Releases](../../releases) 下载对应架构的 `rose-<version>-linux-amd64.tar.gz` 或 `rose-<version>-linux-arm64.tar.gz`，核对 `.sha256` 后统一安装到 `/usr/local/bin/Rose`：
+**独立服务端模式**（默认拉取精简版 `rose-standalone-*`，安装到 `/usr/local/bin/Rose` 并配置 `systemd`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash
+```
+
+**面板 Agent 模式**（自动拉取完整版 `rose-*`，生成 `/usr/local/bin/Rose/agent.json` 并立即启动服务）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash -s -- \
+  --mode agent \
+  --panel-url wss://panel.example.com/api/v1/agent/ws \
+  --machine-id hk-01 \
+  --token replace-with-machine-secret-token
+```
+
+**内置一键升级与彻底卸载**（安装脚本会自动创建 `/usr/local/bin/rose -> /usr/local/bin/Rose/rose` 软链，安装后可直接在任意目录执行 `rose` 命令）：
+
+```bash
+sudo rose upgrade      # 自动检测并下载最新 Release、校验 SHA256、预检配置并重启服务
+sudo rose uninstall    # 停止并删除 systemd 服务、软链及整个 /usr/local/bin/Rose（含所有配置与快照）
+```
+
+### 2. 手动下载 Release 安装
+
+从 [GitHub Releases](../../releases) 下载 `rose-<version>-linux-{amd64,arm64}.tar.gz`（完整版）或 `rose-standalone-<version>-linux-{amd64,arm64}.tar.gz`（纯独立版），校验 `SHA256SUMS.txt` 后安装到 `/usr/local/bin/Rose`：
 
 ```bash
 sudo mkdir -p /usr/local/bin/Rose
@@ -113,47 +138,23 @@ sudo install -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
 sudo install -m 0644 rose.service /etc/systemd/system/rose.service
 ```
 
-### 2. 独立服务端模式（类似 `sing-box`）
+### 3. 手动 CLI 启动
 
-编辑 `/usr/local/bin/Rose/config.json`（参考 [`rose-server/config.example.json`](./rose-server/config.example.json)），校验并启动：
-
-```bash
-/usr/local/bin/Rose/rose check -c /usr/local/bin/Rose/config.json
-/usr/local/bin/Rose/rose run -c /usr/local/bin/Rose/config.json
-```
-
-或使用 `systemd` 托管：
+**独立模式**（配置示例见 [`rose-server/config.example.json`](./rose-server/config.example.json)）：
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now rose
-sudo systemctl status rose
+/usr/local/bin/Rose/rose check -m standalone -c /usr/local/bin/Rose/config.json
+/usr/local/bin/Rose/rose run -m standalone -c /usr/local/bin/Rose/config.json
 ```
 
-### 3. 面板 Agent 模式（类似 `xboard-node`）
-
-编辑 `/usr/local/bin/Rose/agent.json`：
-
-```json
-{
-  "panel_url": "wss://panel.example.com/api/v1/agent/ws",
-  "machine_id": "hk-01",
-  "token": "replace-with-machine-secret-token",
-  "report_interval_secs": 30,
-  "snapshot_path": "/usr/local/bin/Rose/snapshot.json",
-  "ca_cert_path": null,
-  "insecure_skip_verify": false
-}
-```
-
-以 Agent 模式启动：
+**面板 Agent 模式**（配置示例见 [`rose-server/agent.example.json`](./rose-server/agent.example.json)）：
 
 ```bash
-/usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json
+/usr/local/bin/Rose/rose check -m agent -c /usr/local/bin/Rose/agent.json
+/usr/local/bin/Rose/rose run -m agent -c /usr/local/bin/Rose/agent.json
 ```
 
-> 若通过 `systemd` 运行 Agent 模式，只需把 `/etc/systemd/system/rose.service` 中的 `ExecStart` 切换为 `/usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json`。  
-> 所有配置与本地缓存快照均集中存放在 `/usr/local/bin/Rose` 目录下。
+> 所有配置文件及本地快照 `snapshot.json` 均集中保存在 `/usr/local/bin/Rose` 目录下。
 
 ---
 

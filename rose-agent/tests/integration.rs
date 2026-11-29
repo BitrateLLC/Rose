@@ -631,6 +631,19 @@ async fn json_snowflake_ids_null_transport_vless_vision_hot_reload_and_udp_devic
         "malformed string transport must error instead of silently becoming direct TCP"
     );
 
+    // 5. WsPanelProvider::new eagerly rejects blank token and missing/invalid PEM ca_cert_path.
+    assert!(WsPanelProvider::new(WsPanelConfig::new("ws://127.0.0.1:8080/ws", "   ", "m1")).is_err());
+    let mut bad_ca_cfg = WsPanelConfig::new("wss://panel.example.com/ws", "tok", "m1");
+    bad_ca_cfg.ca_cert_path = Some("/nonexistent/path/to/ca.pem".into());
+    assert!(WsPanelProvider::new(bad_ca_cfg).is_err());
+
+    let bad_pem_path = std::env::temp_dir().join(format!("rose-bad-ca-{}.pem", std::process::id()));
+    std::fs::write(&bad_pem_path, b"not a valid pem certificate").unwrap();
+    let mut bad_pem_cfg = WsPanelConfig::new("wss://panel.example.com/ws", "tok", "m1");
+    bad_pem_cfg.ca_cert_path = Some(bad_pem_path.display().to_string());
+    assert!(WsPanelProvider::new(bad_pem_cfg).is_err());
+    let _ = std::fs::remove_file(&bad_pem_path);
+
     handle.shutdown().await.unwrap();
 }
 

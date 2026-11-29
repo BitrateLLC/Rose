@@ -13,8 +13,8 @@ Rose is designed from the ground up with strict layered pluggability: you can us
 - **100% Pure Rust Cryptography & Networking**: Pure-Rust TLS 1.3 (including RFC 8446 record AEAD & X.509 Ed25519 / ECDSA P-256 / ECDSA P-384 / RSA verification), XTLS-Vision, REALITY, QUIC (`quinn` + pure-Rust `rustls` `CryptoProvider`), AEAD/AEAD-2022, and WireGuard — zero `cc`/`cmake`/OpenSSL/`ring`/`aws-lc-rs`.
 - **Clean Layered Architecture**: Every proxy protocol and transport is an independent crate sharing only `rose-core`, composed dynamically via `rose-runtime`, and completely decoupled from business/control-plane logic in `rose-agent`.
 - **Dual-Mode Single Binary (`rose`)**:
-  - **Standalone mode** (`rose run -c config.json`): Zero control-plane overhead; can even be compiled completely without `rose-agent` via `--no-default-features`.
-  - **Panel Agent mode** (`rose agent -c agent.json`): Outbound `wss://` / `ws://` control channel to your panel, dynamic node create/update/delete, zero-downtime `update_users`, per-node & per-user TCP/UDP traffic reporting with ACK/rollback guarantees, device/IP limits, per-user TCP speed limits, and local `snapshot.json` disaster-recovery cache.
+  - **Standalone mode** (`rose run -m standalone -c config.json` / `rose check -m standalone -c config.json`): Zero control-plane overhead; `-m standalone` is the default, and `rose-agent` can be compiled out completely via `--no-default-features`.
+  - **Panel Agent mode** (`rose run -m agent -c agent.json` / `rose check -m agent -c agent.json`): Outbound `wss://` / `ws://` control channel to your panel, dynamic node create/update/delete, zero-downtime `update_users`, per-node & per-user TCP/UDP traffic reporting with ACK/rollback guarantees, device/IP limits, per-user TCP speed limits, and local `snapshot.json` disaster-recovery cache.
 - **Zero-Config Linux Releases**: Automated GitHub Actions CI & Release pipelines producing verified Linux `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` binaries with `sha256sum` checksums.
 
 ---
@@ -57,7 +57,7 @@ Layer 0  Shared Core Primitives
 | [`rose-core`](./rose-core) | Shared primitives: `Endpoint`/`Address`, `Dialer`, `TrafficHook` & `MeteredTcpStream`, pure-Rust TLS 1.3 & REALITY, pure-Rust `rustls`/QUIC `CryptoProvider` (Ed25519, ECDSA P-256/P-384, RSA), PacketAddr, XUDP, UDP relay |
 | [`rose-runtime`](./rose-runtime) | Pluggable composition layer: `StreamProtocol`, `StreamUpgrade`, `StreamTransport`, `Inbound`, `Registry`, `RouterDialer` (CIDR/domain/port/user ACL), and live hot-plugging `Runtime` |
 | [`rose-agent`](./rose-agent) | Pluggable control-plane agent: `ControlPlane` trait, cancel-safe `wss://`/`ws://` panel client, `Reconciler`, per-node/per-user traffic metering, online IP & device limits, TCP speed limits, host stats, and local snapshot cache |
-| [`rose-server`](./rose-server) | Deployable `rose` CLI binary (`run`, `check`, `agent`) with zero-dependency JSON loader and `systemd` unit |
+| [`rose-server`](./rose-server) | Deployable `rose` CLI binary (`rose run/check -m standalone\|agent`) with zero-dependency JSON loader and `systemd` unit |
 
 ### Proxy Protocols (16 Crates)
 
@@ -98,9 +98,34 @@ Layer 0  Shared Core Primitives
 
 ## Quick Start
 
-### 1. Download Release Binary (Linux x86-64 / ARM64)
+### 1. One-Click Install Script (Linux x86-64 / ARM64)
 
-Download `rose-<version>-linux-amd64.tar.gz` or `rose-<version>-linux-arm64.tar.gz` from [GitHub Releases](../../releases), verify the `.sha256` checksum, and install into `/usr/local/bin/Rose`:
+**Standalone mode** (downloads slim `rose-standalone-*`, installs into `/usr/local/bin/Rose`, configures `systemd`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash
+```
+
+**Panel Agent mode** (downloads full `rose-*`, generates `/usr/local/bin/Rose/agent.json`, configures `systemd` & starts immediately):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Rose/main/install.sh | sudo bash -s -- \
+  --mode agent \
+  --panel-url wss://panel.example.com/api/v1/agent/ws \
+  --machine-id hk-01 \
+  --token replace-with-machine-secret-token
+```
+
+**In-place upgrade & complete uninstall** (the installer symlinks `/usr/local/bin/rose -> /usr/local/bin/Rose/rose`, so `rose` is immediately available in `$PATH`):
+
+```bash
+sudo rose upgrade      # download latest release, verify SHA256, check config & restart service
+sudo rose uninstall    # stop/disable systemd service and remove rose.service, symlink & /usr/local/bin/Rose
+```
+
+### 2. Manual Installation from Releases
+
+Download `rose-<version>-linux-{amd64,arm64}.tar.gz` (Full) or `rose-standalone-<version>-linux-{amd64,arm64}.tar.gz` (Standalone-only) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and install into `/usr/local/bin/Rose`:
 
 ```bash
 sudo mkdir -p /usr/local/bin/Rose
@@ -113,47 +138,23 @@ sudo install -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
 sudo install -m 0644 rose.service /etc/systemd/system/rose.service
 ```
 
-### 2. Standalone Mode (like `sing-box`)
+### 3. Manual CLI Usage
 
-Edit `/usr/local/bin/Rose/config.json` (see [`rose-server/config.example.json`](./rose-server/config.example.json)), validate, and run:
-
-```bash
-/usr/local/bin/Rose/rose check -c /usr/local/bin/Rose/config.json
-/usr/local/bin/Rose/rose run -c /usr/local/bin/Rose/config.json
-```
-
-Or run under `systemd`:
+**Standalone mode** (see [`rose-server/config.example.json`](./rose-server/config.example.json)):
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now rose
-sudo systemctl status rose
+/usr/local/bin/Rose/rose check -m standalone -c /usr/local/bin/Rose/config.json
+/usr/local/bin/Rose/rose run -m standalone -c /usr/local/bin/Rose/config.json
 ```
 
-### 3. Panel Agent Mode (like `xboard-node`)
-
-Edit `/usr/local/bin/Rose/agent.json`:
-
-```json
-{
-  "panel_url": "wss://panel.example.com/api/v1/agent/ws",
-  "machine_id": "hk-01",
-  "token": "replace-with-machine-secret-token",
-  "report_interval_secs": 30,
-  "snapshot_path": "/usr/local/bin/Rose/snapshot.json",
-  "ca_cert_path": null,
-  "insecure_skip_verify": false
-}
-```
-
-Then start in Agent mode:
+**Panel Agent mode** (see [`rose-server/agent.example.json`](./rose-server/agent.example.json)):
 
 ```bash
-/usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json
+/usr/local/bin/Rose/rose check -m agent -c /usr/local/bin/Rose/agent.json
+/usr/local/bin/Rose/rose run -m agent -c /usr/local/bin/Rose/agent.json
 ```
 
-> To run Agent mode under `systemd`, switch `ExecStart` in `/etc/systemd/system/rose.service` to `/usr/local/bin/Rose/rose agent -c /usr/local/bin/Rose/agent.json`.
-> All runtime files and local snapshots remain self-contained under `/usr/local/bin/Rose`.
+> All configs and local `snapshot.json` caches remain self-contained under `/usr/local/bin/Rose`.
 
 ---
 
