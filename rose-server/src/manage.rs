@@ -477,7 +477,7 @@ fn rollback_upgrade(
     if !backup_path.exists() {
         return;
     }
-    eprintln!("Rolling back to previous rose binary...");
+    eprintln!("[WARN] Rolling back to previous rose binary...");
     let rb = install_dir.join("rose.rollback");
     if std::fs::copy(backup_path, &rb).is_ok() {
         let _ = std::fs::set_permissions(&rb, std::fs::Permissions::from_mode(0o755));
@@ -485,6 +485,8 @@ fn rollback_upgrade(
         if std::fs::rename(&rb, bin_path).is_ok() && restart_service && has_systemd() {
             let _ = std::process::Command::new("systemctl")
                 .args(["restart", SERVICE_NAME])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status();
         }
     }
@@ -534,18 +536,19 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     let target_tag = match args.version {
         Some(v) => v,
         None => {
-            println!("Checking latest release for {}...", args.repo);
+            println!("[INFO] Checking latest release for {}...", args.repo);
             resolve_latest_tag(&args.repo, tmp.path())?
         }
     };
 
-    let current_tag = format!("v{current_version}");
+    let norm_current = current_version.trim_start_matches('v');
+    let current_tag = format!("v{norm_current}");
     if !args.force
         && edition == current_edition
-        && (target_tag == current_tag || target_tag == current_version)
+        && (target_tag == current_tag || target_tag == norm_current)
     {
         println!(
-            "rose is already up to date ({current_tag}, edition: {current_edition}). Pass `--force` to reinstall."
+            "[INFO] rose is already up to date ({current_tag}, edition: {current_edition}). Pass `--force` to reinstall."
         );
         return Ok(());
     }
@@ -561,10 +564,10 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     };
     let mut archive_path = tmp.path().join(&archive_name);
 
-    println!("Downloading {base_url}/{archive_name}...");
+    println!("[INFO] Downloading {base_url}/{archive_name}...");
     if let Err(first_err) = http_download(&format!("{base_url}/{archive_name}"), &archive_path) {
         if edition == "standalone" && !explicit_edition {
-            eprintln!("warn: {archive_name} not found; falling back to full edition...");
+            eprintln!("[WARN] {archive_name} not found; falling back to full edition...");
             archive_name = format!("rose-{target_tag}-{pkg_arch}.tar.gz");
             archive_path = tmp.path().join(&archive_name);
             http_download(&format!("{base_url}/{archive_name}"), &archive_path)?;
@@ -588,10 +591,10 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
                     "SHA256 mismatch for {archive_name}: expected {expected}, got {actual}"
                 ));
             }
-            println!("SHA256 verified: {archive_name}");
+            println!("[INFO] SHA256 verified: {archive_name}");
         }
     } else {
-        eprintln!("warn: checksum file not found in release {target_tag}; skipping verification");
+        eprintln!("[WARN] Checksum file not found in release {target_tag}; skipping verification.");
     }
 
     // Extract archive
@@ -667,14 +670,23 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
         let check_res = std::process::Command::new(&staging_path)
             .args(["check", "-m", mode, "-c"])
             .arg(cfg_path)
-            .status();
+            .output();
         match check_res {
-            Ok(s) if s.success() => {}
-            Ok(s) => {
+            Ok(o) if o.status.success() => {
+                println!("[INFO] Configuration validated ({mode}).");
+            }
+            Ok(o) => {
                 let _ = std::fs::remove_file(&staging_path);
+                let detail = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                };
                 return Err(format!(
-                    "staged binary failed `rose check -m {mode} -c {}` ({s}); existing binary untouched",
-                    cfg_path.display()
+                    "staged binary failed `rose check -m {mode} -c {}` ({}){suffix}; existing binary untouched",
+                    cfg_path.display(),
+                    o.status
                 ));
             }
             Err(e) => {
@@ -699,7 +711,7 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     std::fs::rename(&staging_path, &bin_path)
         .map_err(|e| format!("failed to replace '{}': {e}", bin_path.display()))?;
     ensure_symlink(&bin_path);
-    println!("Upgraded binary: {} -> {}", bin_path.display(), ver_out);
+    println!("[INFO] Upgraded binary: {} ({ver_out})", bin_path.display());
 
     if has_systemd() && Path::new(SERVICE_FILE).exists() {
         let was_active = std::process::Command::new("systemctl")
@@ -707,7 +719,7 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
             .status()
             .is_ok_and(|s| s.success());
         if was_active {
-            println!("Restarting systemd service '{SERVICE_NAME}'...");
+            println!("[INFO] Restarting systemd service '{SERVICE_NAME}'...");
             let restart_ok = std::process::Command::new("systemctl")
                 .args(["restart", SERVICE_NAME])
                 .status()
@@ -726,11 +738,11 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
                     "service '{SERVICE_NAME}' failed to stay active after upgrade; rolled back to previous binary"
                 ));
             }
-            println!("Service '{SERVICE_NAME}' restarted and active.");
+            println!("[INFO] Service '{SERVICE_NAME}' restarted and active.");
         }
     }
 
-    println!("Rose upgrade complete!");
+    println!("[INFO] Rose upgrade complete!");
     Ok(())
 }
 
@@ -758,15 +770,19 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<(), String> {
         }
     };
 
-    println!("Uninstalling Rose from {}...", install_dir.display());
+    println!("[INFO] Uninstalling Rose from {}...", install_dir.display());
 
     // 1. Stop and disable systemd service + remove unit file
     if has_systemd() {
         let _ = std::process::Command::new("systemctl")
             .args(["stop", SERVICE_NAME])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         let _ = std::process::Command::new("systemctl")
             .args(["disable", SERVICE_NAME])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
 
@@ -774,15 +790,19 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<(), String> {
     if svc.exists() {
         std::fs::remove_file(svc)
             .map_err(|e| format!("failed to remove '{SERVICE_FILE}': {e}"))?;
-        println!("Removed {SERVICE_FILE}");
+        println!("[INFO] Removed {SERVICE_FILE}");
     }
 
     if has_systemd() {
         let _ = std::process::Command::new("systemctl")
             .arg("daemon-reload")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         let _ = std::process::Command::new("systemctl")
             .args(["reset-failed", SERVICE_NAME])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
 
@@ -793,7 +813,7 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<(), String> {
     {
         std::fs::remove_file(link)
             .map_err(|e| format!("failed to remove '{SYMLINK_PATH}': {e}"))?;
-        println!("Removed {SYMLINK_PATH}");
+        println!("[INFO] Removed {SYMLINK_PATH}");
     }
 
     // 3. Remove ONLY known Rose files inside `install_dir`, and remove `install_dir`
@@ -801,19 +821,19 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<(), String> {
     if install_dir.exists() {
         let (removed, dir_removed) = remove_rose_install_files(&install_dir)?;
         for f in &removed {
-            println!("Removed {}/{}", install_dir.display(), f);
+            println!("[INFO] Removed {}/{}", install_dir.display(), f);
         }
         if dir_removed {
-            println!("Removed directory {}", install_dir.display());
+            println!("[INFO] Removed directory {}", install_dir.display());
         } else {
             eprintln!(
-                "warn: kept non-empty directory '{}' because it contains non-Rose files",
+                "[WARN] Kept non-empty directory '{}' because it contains non-Rose files.",
                 install_dir.display()
             );
         }
     }
 
-    println!("Rose has been completely uninstalled.");
+    println!("[INFO] Rose has been completely uninstalled.");
     Ok(())
 }
 

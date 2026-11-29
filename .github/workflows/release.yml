@@ -139,6 +139,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          export ROSE_BUILD_VERSION="${VERSION#v}"
           cargo build --manifest-path rose-server/Cargo.toml --release --target ${{ matrix.target }}
           BIN="rose-server/target/${{ matrix.target }}/release/rose"
           INFO="$(file "$BIN")"
@@ -151,7 +153,6 @@ jobs:
             exit 1
           fi
 
-          VERSION="${{ steps.meta.outputs.version }}"
           PKG="rose-${VERSION}-${{ matrix.arch }}"
           mkdir -p "dist/${PKG}" release-assets
           cp "$BIN" "dist/${PKG}/rose"
@@ -170,6 +171,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          export ROSE_BUILD_VERSION="${VERSION#v}"
           cargo build --manifest-path rose-server/Cargo.toml --release --no-default-features --target ${{ matrix.target }}
           BIN="rose-server/target/${{ matrix.target }}/release/rose"
           INFO="$(file "$BIN")"
@@ -182,7 +185,6 @@ jobs:
             exit 1
           fi
 
-          VERSION="${{ steps.meta.outputs.version }}"
           PKG="rose-standalone-${VERSION}-${{ matrix.arch }}"
           mkdir -p "dist/${PKG}" release-assets
           cp "$BIN" "dist/${PKG}/rose"

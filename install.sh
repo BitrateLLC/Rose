@@ -56,9 +56,9 @@ else
 fi
 
 info()  { printf "%b[INFO]%b %s\n" "${C_BLUE}" "${C_RESET}" "$*"; }
-ok()    { printf "%b[OK]%b   %s\n" "${C_GREEN}" "${C_RESET}" "$*"; }
+ok()    { printf "%b[INFO]%b %s\n" "${C_GREEN}" "${C_RESET}" "$*"; }
 warn()  { printf "%b[WARN]%b %s\n" "${C_YELLOW}" "${C_RESET}" "$*" >&2; }
-err()   { printf "%b[ERR]%b  %s\n" "${C_RED}" "${C_RESET}" "$*" >&2; }
+err()   { printf "%b[ERROR]%b %s\n" "${C_RED}" "${C_RESET}" "$*" >&2; }
 die()   { err "$*"; exit 1; }
 
 cleanup() {
@@ -670,8 +670,10 @@ do_install() {
       [[ -n "${PANEL_TOKEN}" ]] || { rollback_binary "${is_upgrade}" "${backup_bin}"; die "Agent mode setup requires --token when writing agent.json."; }
       # Stage & validate into a temp file BEFORE overwriting any existing working agent.json.
       local staged_agent="${TMP_DIR}/agent.json.new"
+      local check_out=""
       write_agent_config_to "${staged_agent}" "${PANEL_URL}" "${MACHINE_ID}" "${PANEL_TOKEN}"
-      if ! "${BIN_PATH}" check -m agent -c "${staged_agent}"; then
+      if ! check_out="$("${BIN_PATH}" check -m agent -c "${staged_agent}" 2>&1)"; then
+        [[ -n "${check_out}" ]] && err "${check_out}"
         rollback_binary "${is_upgrade}" "${backup_bin}"
         die "Agent configuration check failed; existing ${AGENT_CONFIG_FILE} was left untouched."
       fi
@@ -681,7 +683,9 @@ do_install() {
       ok "Validated and wrote agent configuration: ${AGENT_CONFIG_FILE} (snapshot: ${SNAPSHOT_FILE})"
     elif [[ -f "${AGENT_CONFIG_FILE}" ]]; then
       info "Preserving existing agent config: ${AGENT_CONFIG_FILE}"
-      if ! "${BIN_PATH}" check -m agent -c "${AGENT_CONFIG_FILE}"; then
+      local check_out=""
+      if ! check_out="$("${BIN_PATH}" check -m agent -c "${AGENT_CONFIG_FILE}" 2>&1)"; then
+        [[ -n "${check_out}" ]] && err "${check_out}"
         rollback_binary "${is_upgrade}" "${backup_bin}"
         die "Agent configuration check failed for ${AGENT_CONFIG_FILE}. Fix the config and re-run."
       fi
@@ -725,7 +729,9 @@ EOF
 
     # Validate standalone configuration before restarting service; rollback binary if upgrade broke check
     if [[ -f "${CONFIG_FILE}" ]]; then
-      if ! "${BIN_PATH}" check -m standalone -c "${CONFIG_FILE}"; then
+      local check_out=""
+      if ! check_out="$("${BIN_PATH}" check -m standalone -c "${CONFIG_FILE}" 2>&1)"; then
+        [[ -n "${check_out}" ]] && err "${check_out}"
         rollback_binary "${is_upgrade}" "${backup_bin}"
         die "Configuration check failed for ${CONFIG_FILE}. Fix the config and re-run."
       fi
@@ -736,7 +742,7 @@ EOF
   if has_systemd; then
     write_systemd_unit
     systemctl daemon-reload
-    systemctl enable "${SERVICE_NAME}" >/dev/null
+    systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1
     if [[ "${NO_START}" -eq 1 ]]; then
       info "Skipping service start (--no-start)."
     elif [[ "${created_placeholder_agent_config}" -eq 1 ]]; then
@@ -761,34 +767,19 @@ EOF
     fi
   fi
 
-  echo ""
   ok "Rose installation complete! (mode: ${MODE})"
   if [[ "${MODE}" == "agent" ]]; then
     if [[ "${created_placeholder_agent_config}" -eq 1 ]]; then
-      echo "  Next steps:"
-      echo "    sudo \${EDITOR:-vi} ${AGENT_CONFIG_FILE}"
-      echo "    sudo ${BIN_PATH} check -m agent -c ${AGENT_CONFIG_FILE} && sudo systemctl restart ${SERVICE_NAME}"
+      info "Next steps: edit ${AGENT_CONFIG_FILE}, then run: sudo rose check -m agent -c ${AGENT_CONFIG_FILE} && sudo systemctl restart ${SERVICE_NAME}"
     fi
-    echo "  Useful commands:"
-    echo "    sudo systemctl status ${SERVICE_NAME}"
-    echo "    sudo journalctl -u ${SERVICE_NAME} -f"
-    echo "    sudo rose check -m agent -c ${AGENT_CONFIG_FILE}"
-    echo "    sudo rose upgrade"
-    echo "    sudo rose uninstall"
+    info "Commands: systemctl status ${SERVICE_NAME} | journalctl -u ${SERVICE_NAME} -f | rose check -m agent -c ${AGENT_CONFIG_FILE} | rose upgrade | rose uninstall"
   else
     if [[ "${created_default_config}" -eq 1 ]]; then
       info "Initial config has an empty 'inbounds' list (no ports opened by default)."
-      info "Reference examples are saved at: ${INSTALL_DIR}/config.example.json"
-      echo "  Add your own nodes, then validate and restart:"
-      echo "    sudo \${EDITOR:-vi} ${CONFIG_FILE}"
-      echo "    sudo rose check -m standalone -c ${CONFIG_FILE} && sudo systemctl restart ${SERVICE_NAME}"
+      info "Reference examples: ${INSTALL_DIR}/config.example.json"
+      info "Edit config & restart: sudo \${EDITOR:-vi} ${CONFIG_FILE} && sudo rose check -m standalone -c ${CONFIG_FILE} && sudo systemctl restart ${SERVICE_NAME}"
     fi
-    echo "  Useful commands:"
-    echo "    sudo systemctl status ${SERVICE_NAME}"
-    echo "    sudo journalctl -u ${SERVICE_NAME} -f"
-    echo "    sudo rose check -m standalone -c ${CONFIG_FILE}"
-    echo "    sudo rose upgrade"
-    echo "    sudo rose uninstall"
+    info "Commands: systemctl status ${SERVICE_NAME} | journalctl -u ${SERVICE_NAME} -f | rose check -m standalone -c ${CONFIG_FILE} | rose upgrade | rose uninstall"
   fi
 }
 
@@ -820,8 +811,8 @@ do_uninstall() {
 
   if has_systemd; then
     if systemctl list-unit-files "${SERVICE_NAME}.service" >/dev/null 2>&1; then
-      systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-      systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+      systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
+      systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
     fi
   fi
 

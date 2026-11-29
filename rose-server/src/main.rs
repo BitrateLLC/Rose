@@ -7,7 +7,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = match option_env!("ROSE_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 enum Command {
     RunStandalone(PathBuf),
@@ -483,25 +486,29 @@ async fn main() -> ExitCode {
         Command::Upgrade(args) => match manage::run_upgrade(args, VERSION) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("upgrade error: {err}");
+                eprintln!("[ERROR] upgrade failed: {err}");
                 ExitCode::FAILURE
             }
         },
         Command::Uninstall(args) => match manage::run_uninstall(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("uninstall error: {err}");
+                eprintln!("[ERROR] uninstall failed: {err}");
                 ExitCode::FAILURE
             }
         },
         Command::CheckStandalone(path) => match config::load_file(&path) {
             Ok(loaded) => {
-                println!(
-                    "configuration OK ({} inbound(s)):",
-                    loaded.inbound_summaries.len()
-                );
-                for s in loaded.inbound_summaries {
-                    println!("  - {s}");
+                if loaded.inbound_summaries.is_empty() {
+                    println!("configuration OK (0 inbound(s))");
+                } else {
+                    println!(
+                        "configuration OK ({} inbound(s)):",
+                        loaded.inbound_summaries.len()
+                    );
+                    for s in loaded.inbound_summaries {
+                        println!("  - {s}");
+                    }
                 }
                 ExitCode::SUCCESS
             }
