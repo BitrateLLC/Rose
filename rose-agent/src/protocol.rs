@@ -1,8 +1,9 @@
 //! Control-plane JSON wire protocol schema shared between Rose Agent and Panel.
 
 use crate::error::{Error, Result};
+use crate::host::{HostInfo, SystemStats};
 use crate::json::{self, obj, JsonValue};
-use crate::telemetry::{NodeMetricsDelta, SystemStats};
+use crate::telemetry::NodeMetricsDelta;
 use crate::traits::ControlEvent;
 use std::collections::BTreeMap;
 
@@ -164,6 +165,7 @@ pub enum AgentMessage {
         current_revision: u64,
         os: &'static str,
         arch: &'static str,
+        host_info: HostInfo,
     },
     ReportMetrics {
         batch_id: u64,
@@ -183,33 +185,69 @@ impl AgentMessage {
                 current_revision,
                 os,
                 arch,
-            } => obj([
-                ("type", JsonValue::String("hello".into())),
-                ("machine_id", JsonValue::String(machine_id.clone())),
-                ("version", JsonValue::String(version.clone())),
-                ("current_revision", JsonValue::UInt(*current_revision)),
-                ("os", JsonValue::String((*os).into())),
-                ("arch", JsonValue::String((*arch).into())),
-                (
-                    "protocols",
-                    JsonValue::Array(
-                        SUPPORTED_PROTOCOLS
-                            .iter()
-                            .map(|p| JsonValue::String((*p).into()))
-                            .collect(),
+                host_info,
+            } => {
+                let mut hi = BTreeMap::new();
+                hi.insert("os".to_owned(), JsonValue::String(host_info.os.into()));
+                hi.insert("arch".to_owned(), JsonValue::String(host_info.arch.into()));
+                hi.insert(
+                    "cpu_cores".to_owned(),
+                    JsonValue::UInt(host_info.cpu_cores as u64),
+                );
+                if let Some(os_name) = &host_info.os_name {
+                    hi.insert("os_name".to_owned(), JsonValue::String(os_name.clone()));
+                }
+                if let Some(kernel) = &host_info.kernel_version {
+                    hi.insert(
+                        "kernel_version".to_owned(),
+                        JsonValue::String(kernel.clone()),
+                    );
+                }
+                if let Some(cpu_model) = &host_info.cpu_model {
+                    hi.insert("cpu_model".to_owned(), JsonValue::String(cpu_model.clone()));
+                }
+                if let Some(virt) = &host_info.virtualization {
+                    hi.insert("virtualization".to_owned(), JsonValue::String(virt.clone()));
+                }
+                if let Some(v) = host_info.mem_total_bytes {
+                    hi.insert("mem_total_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = host_info.swap_total_bytes {
+                    hi.insert("swap_total_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = host_info.disk_total_bytes {
+                    hi.insert("disk_total_bytes".to_owned(), JsonValue::UInt(v));
+                }
+
+                obj([
+                    ("type", JsonValue::String("hello".into())),
+                    ("machine_id", JsonValue::String(machine_id.clone())),
+                    ("version", JsonValue::String(version.clone())),
+                    ("current_revision", JsonValue::UInt(*current_revision)),
+                    ("os", JsonValue::String((*os).into())),
+                    ("arch", JsonValue::String((*arch).into())),
+                    ("host_info", JsonValue::Object(hi)),
+                    (
+                        "protocols",
+                        JsonValue::Array(
+                            SUPPORTED_PROTOCOLS
+                                .iter()
+                                .map(|p| JsonValue::String((*p).into()))
+                                .collect(),
+                        ),
                     ),
-                ),
-                (
-                    "transports",
-                    JsonValue::Array(
-                        SUPPORTED_TRANSPORTS
-                            .iter()
-                            .map(|t| JsonValue::String((*t).into()))
-                            .collect(),
+                    (
+                        "transports",
+                        JsonValue::Array(
+                            SUPPORTED_TRANSPORTS
+                                .iter()
+                                .map(|t| JsonValue::String((*t).into()))
+                                .collect(),
+                        ),
                     ),
-                ),
-            ])
-            .to_json_string(),
+                ])
+                .to_json_string()
+            }
 
             Self::ReportMetrics {
                 batch_id,
@@ -220,16 +258,67 @@ impl AgentMessage {
             } => {
                 let mut sys_map = BTreeMap::new();
                 sys_map.insert("uptime_secs".to_owned(), JsonValue::UInt(system.uptime_secs));
+                if let Some(v) = system.host_uptime_secs {
+                    sys_map.insert("host_uptime_secs".to_owned(), JsonValue::UInt(v));
+                }
                 sys_map.insert("os".to_owned(), JsonValue::String(system.os.into()));
                 sys_map.insert("arch".to_owned(), JsonValue::String(system.arch.into()));
+                if let Some(v) = system.cpu_percent {
+                    sys_map.insert("cpu_percent".to_owned(), JsonValue::Float(v));
+                }
                 if let Some(load) = system.load_1m {
                     sys_map.insert("load_1m".to_owned(), JsonValue::Float(load));
+                }
+                if let Some(load) = system.load_5m {
+                    sys_map.insert("load_5m".to_owned(), JsonValue::Float(load));
+                }
+                if let Some(load) = system.load_15m {
+                    sys_map.insert("load_15m".to_owned(), JsonValue::Float(load));
+                }
+                if let Some(v) = system.processes {
+                    sys_map.insert("processes".to_owned(), JsonValue::UInt(v as u64));
                 }
                 if let Some(mem_t) = system.mem_total_kb {
                     sys_map.insert("mem_total_kb".to_owned(), JsonValue::UInt(mem_t));
                 }
                 if let Some(mem_a) = system.mem_avail_kb {
                     sys_map.insert("mem_avail_kb".to_owned(), JsonValue::UInt(mem_a));
+                }
+                if let Some(v) = system.mem_total_bytes {
+                    sys_map.insert("mem_total_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.mem_used_bytes {
+                    sys_map.insert("mem_used_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.swap_total_bytes {
+                    sys_map.insert("swap_total_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.swap_used_bytes {
+                    sys_map.insert("swap_used_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.disk_total_bytes {
+                    sys_map.insert("disk_total_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.disk_used_bytes {
+                    sys_map.insert("disk_used_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.net_rx_bps {
+                    sys_map.insert("net_rx_bps".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.net_tx_bps {
+                    sys_map.insert("net_tx_bps".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.net_total_rx_bytes {
+                    sys_map.insert("net_total_rx_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.net_total_tx_bytes {
+                    sys_map.insert("net_total_tx_bytes".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.tcp_conns {
+                    sys_map.insert("tcp_conns".to_owned(), JsonValue::UInt(v));
+                }
+                if let Some(v) = system.udp_conns {
+                    sys_map.insert("udp_conns".to_owned(), JsonValue::UInt(v));
                 }
 
                 let node_vals: Vec<JsonValue> = nodes

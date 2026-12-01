@@ -7,6 +7,7 @@
 
 pub mod builder;
 pub mod error;
+pub mod host;
 pub mod json;
 pub mod protocol;
 pub mod reconciler;
@@ -16,11 +17,12 @@ pub mod traits;
 pub mod ws_client;
 
 pub use error::{Error, Result};
+pub use host::{HostCollector, HostInfo, SystemStats};
 pub use protocol::{AgentMessage, DesiredState, NodeSpec, SUPPORTED_PROTOCOLS, SUPPORTED_TRANSPORTS};
 pub use reconciler::Reconciler;
 pub use runner::{AgentConfig, AgentRunner};
 pub use telemetry::{
-    NodeAccountingDialer, NodeMetrics, NodeMetricsDelta, SystemStats, UserPolicy, UserTrafficDelta,
+    NodeAccountingDialer, NodeMetrics, NodeMetricsDelta, UserPolicy, UserTrafficDelta,
 };
 pub use traits::{ControlEvent, ControlPlane, DynamicRouterDialer};
 pub use ws_client::{WsPanelConfig, WsPanelProvider};

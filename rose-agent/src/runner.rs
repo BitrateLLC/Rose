@@ -3,9 +3,10 @@
 //! deleted-node carry-over), and graceful final-batch flushing on shutdown.
 
 use crate::error::Result;
+use crate::host::HostCollector;
 use crate::protocol::AgentMessage;
 use crate::reconciler::Reconciler;
-use crate::telemetry::{NodeMetricsDelta, SystemStats};
+use crate::telemetry::NodeMetricsDelta;
 use crate::traits::{ControlEvent, ControlPlane, DynamicRouterDialer};
 use rose_runtime::{Runtime, ShutdownSignal};
 use std::collections::BTreeMap;
@@ -50,6 +51,7 @@ impl AgentRunner {
     /// and runs until `shutdown` triggers.
     pub async fn run(self, mut shutdown: ShutdownSignal) -> Result<()> {
         let started_at = Instant::now();
+        let mut host_collector = HostCollector::new(started_at);
         let runtime_handle = Runtime::new().start();
         let router = DynamicRouterDialer::default();
         let mut reconciler = Reconciler::new(
@@ -88,6 +90,7 @@ impl AgentRunner {
                 .await
         });
 
+        let mut has_connected = false;
         let mut next_batch_id: u64 = 1;
         let mut pending_batches: BTreeMap<u64, Vec<NodeMetricsDelta>> = BTreeMap::new();
         let mut carry_flushed: BTreeMap<u64, NodeMetricsDelta> = BTreeMap::new();
@@ -98,44 +101,46 @@ impl AgentRunner {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
-                    // Collect all remaining live + deleted-node traffic and enqueue it
-                    // BEFORE dropping `outbound_tx` so the provider flushes it cleanly.
-                    let final_nodes = combine_live_and_carry_deltas(
-                        reconciler.collect_metrics_deltas().await,
-                        &mut carry_flushed,
-                    );
-                    if !final_nodes.is_empty() {
-                        let batch_id = next_batch_id;
-                        let msg = AgentMessage::ReportMetrics {
-                            batch_id,
-                            timestamp: unix_timestamp(),
-                            current_revision: reconciler.current_revision(),
-                            system: SystemStats::collect(started_at),
-                            nodes: final_nodes,
-                        };
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            outbound_tx.send(msg),
-                        )
-                        .await;
+                    if has_connected {
+                        // Collect all remaining live + deleted-node traffic and enqueue it
+                        // BEFORE dropping `outbound_tx` so the provider flushes it cleanly.
+                        let final_nodes = combine_live_and_carry_deltas(
+                            reconciler.collect_metrics_deltas().await,
+                            &mut carry_flushed,
+                        );
+                        if !final_nodes.is_empty() {
+                            let batch_id = next_batch_id;
+                            let msg = AgentMessage::ReportMetrics {
+                                batch_id,
+                                timestamp: unix_timestamp(),
+                                current_revision: reconciler.current_revision(),
+                                system: host_collector.collect(),
+                                nodes: final_nodes,
+                            };
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                outbound_tx.send(msg),
+                            )
+                            .await;
+                        }
                     }
                     break;
                 }
                 _ = report_timer.tick() => {
+                    if !has_connected {
+                        continue;
+                    }
                     let deltas = combine_live_and_carry_deltas(
                         reconciler.collect_metrics_deltas().await,
                         &mut carry_flushed,
                     );
-                    if deltas.is_empty() && reconciler.node_count() == 0 {
-                        continue;
-                    }
                     send_metrics_batch(
                         &outbound_tx,
                         &mut next_batch_id,
                         &mut pending_batches,
                         &mut carry_flushed,
                         &reconciler,
-                        started_at,
+                        &mut host_collector,
                         deltas,
                     );
                 }
@@ -145,6 +150,7 @@ impl AgentRunner {
                     };
                     match event {
                         ControlEvent::Connected => {
+                            has_connected = true;
                             // Roll back any unacked batches from before disconnect: live nodes
                             // go back into their live counters, and deleted nodes return to
                             // `carry_flushed` so ZERO traffic is lost across reconnects.
@@ -158,6 +164,7 @@ impl AgentRunner {
                                 current_revision: reconciler.current_revision(),
                                 os: std::env::consts::OS,
                                 arch: std::env::consts::ARCH,
+                                host_info: host_collector.host_info().clone(),
                             };
                             let _ = outbound_tx.try_send(hello);
                         }
@@ -175,7 +182,7 @@ impl AgentRunner {
                                 &mut pending_batches,
                                 &mut carry_flushed,
                                 &reconciler,
-                                started_at,
+                                &mut host_collector,
                                 deltas,
                             );
                         }
@@ -203,7 +210,7 @@ impl AgentRunner {
                                 &mut pending_batches,
                                 &mut carry_flushed,
                                 &reconciler,
-                                started_at,
+                                &mut host_collector,
                                 deltas,
                             );
                         }
@@ -212,12 +219,15 @@ impl AgentRunner {
             }
         }
 
-        // Drop `outbound_tx` FIRST so `WsPanelProvider` drains the final metrics batch and
-        // sends a clean WebSocket Close frame; only signal `provider_shutdown_tx` if it
-        // hasn't finished within 1.5s (e.g. while offline in reconnect backoff).
+        // Drop `outbound_tx` FIRST so a connected provider drains the final metrics batch
+        // and sends a clean WebSocket Close frame. If we never connected to the panel at all,
+        // signal `provider_shutdown_tx` immediately so offline shutdown exits without waiting.
         drop(outbound_tx);
         let mut provider_task = provider_task;
-        if tokio::time::timeout(Duration::from_millis(1500), &mut provider_task)
+        if !has_connected {
+            let _ = provider_shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(1), provider_task).await;
+        } else if tokio::time::timeout(Duration::from_millis(1500), &mut provider_task)
             .await
             .is_err()
         {
@@ -236,7 +246,7 @@ fn send_metrics_batch(
     pending_batches: &mut BTreeMap<u64, Vec<NodeMetricsDelta>>,
     carry_flushed: &mut BTreeMap<u64, NodeMetricsDelta>,
     reconciler: &Reconciler,
-    started_at: Instant,
+    host_collector: &mut HostCollector,
     deltas: Vec<NodeMetricsDelta>,
 ) {
     let batch_id = *next_batch_id;
@@ -245,12 +255,14 @@ fn send_metrics_batch(
         batch_id,
         timestamp: unix_timestamp(),
         current_revision: reconciler.current_revision(),
-        system: SystemStats::collect(started_at),
+        system: host_collector.collect(),
         nodes: deltas.clone(),
     };
     if outbound_tx.try_send(msg).is_ok() {
-        pending_batches.insert(batch_id, deltas);
-    } else {
+        if !deltas.is_empty() {
+            pending_batches.insert(batch_id, deltas);
+        }
+    } else if !deltas.is_empty() {
         let orphaned = reconciler.rollback_metrics_deltas(&deltas);
         merge_carry_deltas(carry_flushed, orphaned);
     }

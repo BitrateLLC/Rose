@@ -1142,3 +1142,175 @@ async fn ws_provider_exits_cleanly_when_events_receiver_drops() {
         .unwrap();
     panel_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
+    use rose_agent::{AgentMessage, HostInfo, SystemStats};
+
+    // 1. Verify full serialization of populated HostInfo and SystemStats fields.
+    let sample_hello = AgentMessage::Hello {
+        machine_id: "sg-01".into(),
+        version: "0.1.5".into(),
+        current_revision: 0,
+        os: "linux",
+        arch: "x86_64",
+        host_info: HostInfo {
+            os: "linux",
+            arch: "x86_64",
+            os_name: Some("Debian GNU/Linux 12".into()),
+            kernel_version: Some("6.1.0-26-amd64".into()),
+            cpu_model: Some("AMD EPYC 7B13".into()),
+            cpu_cores: 4,
+            virtualization: Some("kvm".into()),
+            mem_total_bytes: Some(4 * 1024 * 1024 * 1024),
+            swap_total_bytes: Some(1024 * 1024 * 1024),
+            disk_total_bytes: Some(40 * 1024 * 1024 * 1024),
+        },
+    };
+    let parsed_hello = json::parse(&sample_hello.to_json_string()).unwrap();
+    let hi = parsed_hello.as_object().unwrap()["host_info"]
+        .as_object()
+        .unwrap();
+    assert_eq!(hi["os_name"].as_str(), Some("Debian GNU/Linux 12"));
+    assert_eq!(hi["cpu_model"].as_str(), Some("AMD EPYC 7B13"));
+    assert_eq!(hi["cpu_cores"].as_u64(), Some(4));
+    assert_eq!(hi["virtualization"].as_str(), Some("kvm"));
+    assert_eq!(hi["disk_total_bytes"].as_u64(), Some(40 * 1024 * 1024 * 1024));
+
+    let sample_report = AgentMessage::ReportMetrics {
+        batch_id: 1,
+        timestamp: 1_700_000_000,
+        current_revision: 0,
+        system: SystemStats {
+            uptime_secs: 60,
+            host_uptime_secs: Some(86_400),
+            os: "linux",
+            arch: "x86_64",
+            cpu_percent: Some(12.34),
+            load_1m: Some(0.5),
+            load_5m: Some(0.4),
+            load_15m: Some(0.3),
+            processes: Some(142),
+            mem_total_kb: Some(4_194_304),
+            mem_avail_kb: Some(2_097_152),
+            mem_total_bytes: Some(4 * 1024 * 1024 * 1024),
+            mem_used_bytes: Some(2 * 1024 * 1024 * 1024),
+            swap_total_bytes: Some(1024 * 1024 * 1024),
+            swap_used_bytes: Some(128 * 1024 * 1024),
+            disk_total_bytes: Some(40 * 1024 * 1024 * 1024),
+            disk_used_bytes: Some(10 * 1024 * 1024 * 1024),
+            net_rx_bps: Some(125_000),
+            net_tx_bps: Some(250_000),
+            net_total_rx_bytes: Some(50_000_000),
+            net_total_tx_bytes: Some(80_000_000),
+            tcp_conns: Some(320),
+            udp_conns: Some(24),
+        },
+        nodes: Vec::new(),
+    };
+    let parsed_report = json::parse(&sample_report.to_json_string()).unwrap();
+    let sys = parsed_report.as_object().unwrap()["system"]
+        .as_object()
+        .unwrap();
+    assert_eq!(sys["host_uptime_secs"].as_u64(), Some(86_400));
+    assert_eq!(sys["cpu_percent"], json::JsonValue::Float(12.34));
+    assert_eq!(sys["processes"].as_u64(), Some(142));
+    assert_eq!(sys["disk_used_bytes"].as_u64(), Some(10 * 1024 * 1024 * 1024));
+    assert_eq!(sys["net_rx_bps"].as_u64(), Some(125_000));
+    assert_eq!(sys["tcp_conns"].as_u64(), Some(320));
+    assert_eq!(sys["udp_conns"].as_u64(), Some(24));
+
+    // 2. Live WebSocket check: even with 0 proxy nodes, agent sends Hello(host_info)
+    //    and periodic ReportMetrics with host telemetry.
+    let panel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let panel_addr = panel_listener.local_addr().unwrap();
+    let (got_report_tx, mut got_report_rx) = mpsc::channel::<()>(1);
+
+    let panel_task = tokio::spawn(async move {
+        let (tcp, _) = panel_listener.accept().await.unwrap();
+        let (_, _, mut ws) = accept_mock_ws(tcp).await;
+
+        let hello_raw = mock_ws_read_text(&mut ws).await;
+        let hello = json::parse(&hello_raw).unwrap();
+        let h_obj = hello.as_object().unwrap();
+        assert_eq!(h_obj["type"].as_str(), Some("hello"));
+        let host_info = h_obj["host_info"].as_object().unwrap();
+        assert!(host_info["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+
+        let report_raw = tokio::time::timeout(Duration::from_secs(3), mock_ws_read_text(&mut ws))
+            .await
+            .expect("idle machine should still send periodic host metrics");
+        let report = json::parse(&report_raw).unwrap();
+        let r_obj = report.as_object().unwrap();
+        assert_eq!(r_obj["type"].as_str(), Some("report_metrics"));
+        assert!(r_obj["nodes"].as_array().unwrap().is_empty());
+        assert!(r_obj["system"].as_object().unwrap().contains_key("uptime_secs"));
+        let _ = got_report_tx.send(()).await;
+    });
+
+    let mut agent_cfg = AgentConfig::new("idle-machine-01", "0.1.5");
+    agent_cfg.report_interval = Duration::from_millis(80);
+    let ws_cfg = WsPanelConfig::new(
+        format!("ws://{panel_addr}/agent/ws"),
+        "secret",
+        "idle-machine-01",
+    );
+    let provider = Arc::new(WsPanelProvider::new(ws_cfg).unwrap());
+    let (shutdown_tx, shutdown_sig) = ShutdownSignal::channel();
+    let runner_task = tokio::spawn(async move {
+        AgentRunner::new(agent_cfg, provider)
+            .run(shutdown_sig)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), got_report_rx.recv())
+        .await
+        .expect("expected periodic idle host report")
+        .unwrap();
+
+    let _ = shutdown_tx.send(true);
+    runner_task.await.unwrap();
+    panel_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_offline_shutdown_exits_promptly_without_waiting_drain_timeout() {
+    // Bind and immediately drop a TCP listener to obtain an unreachable local port.
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let agent_cfg = AgentConfig::new("offline-machine", "0.1.5");
+    let mut ws_cfg = WsPanelConfig::new(
+        format!("ws://127.0.0.1:{dead_port}/agent/ws"),
+        "secret",
+        "offline-machine",
+    );
+    ws_cfg.initial_reconnect_delay = Duration::from_secs(30);
+    let provider = Arc::new(WsPanelProvider::new(ws_cfg).unwrap());
+    let (shutdown_tx, shutdown_sig) = ShutdownSignal::channel();
+
+    let runner_task = tokio::spawn(async move {
+        AgentRunner::new(agent_cfg, provider)
+            .run(shutdown_sig)
+            .await
+            .unwrap();
+    });
+
+    // Give the provider a moment to hit connection refused and enter reconnect backoff.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let t0 = Instant::now();
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_millis(700), runner_task)
+        .await
+        .expect("offline agent shutdown must not block on 1.5s drain timeout")
+        .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(700),
+        "offline shutdown took too long: {:?}",
+        t0.elapsed()
+    );
+}
