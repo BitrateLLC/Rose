@@ -1162,6 +1162,9 @@ async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
             cpu_model: Some("AMD EPYC 7B13".into()),
             cpu_cores: 4,
             virtualization: Some("kvm".into()),
+            tcp_cc: Some("bbr".into()),
+            ipv4: Some("203.0.113.10".into()),
+            ipv6: Some("2001:db8::10".into()),
             mem_total_bytes: Some(4 * 1024 * 1024 * 1024),
             swap_total_bytes: Some(1024 * 1024 * 1024),
             disk_total_bytes: Some(40 * 1024 * 1024 * 1024),
@@ -1175,6 +1178,9 @@ async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
     assert_eq!(hi["cpu_model"].as_str(), Some("AMD EPYC 7B13"));
     assert_eq!(hi["cpu_cores"].as_u64(), Some(4));
     assert_eq!(hi["virtualization"].as_str(), Some("kvm"));
+    assert_eq!(hi["tcp_cc"].as_str(), Some("bbr"));
+    assert_eq!(hi["ipv4"].as_str(), Some("203.0.113.10"));
+    assert_eq!(hi["ipv6"].as_str(), Some("2001:db8::10"));
     assert_eq!(hi["disk_total_bytes"].as_u64(), Some(40 * 1024 * 1024 * 1024));
 
     let sample_report = AgentMessage::ReportMetrics {

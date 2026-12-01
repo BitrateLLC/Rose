@@ -209,6 +209,15 @@ impl AgentMessage {
                 if let Some(virt) = &host_info.virtualization {
                     hi.insert("virtualization".to_owned(), JsonValue::String(virt.clone()));
                 }
+                if let Some(tcp_cc) = &host_info.tcp_cc {
+                    hi.insert("tcp_cc".to_owned(), JsonValue::String(tcp_cc.clone()));
+                }
+                if let Some(ipv4) = &host_info.ipv4 {
+                    hi.insert("ipv4".to_owned(), JsonValue::String(ipv4.clone()));
+                }
+                if let Some(ipv6) = &host_info.ipv6 {
+                    hi.insert("ipv6".to_owned(), JsonValue::String(ipv6.clone()));
+                }
                 if let Some(v) = host_info.mem_total_bytes {
                     hi.insert("mem_total_bytes".to_owned(), JsonValue::UInt(v));
                 }

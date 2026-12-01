@@ -37,6 +37,9 @@ pub struct HostInfo {
     pub cpu_model: Option<String>,
     pub cpu_cores: u32,
     pub virtualization: Option<String>,
+    pub tcp_cc: Option<String>,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
     pub mem_total_bytes: Option<u64>,
     pub swap_total_bytes: Option<u64>,
     pub disk_total_bytes: Option<u64>,
@@ -195,6 +198,9 @@ impl HostCollector {
             cpu_model: None,
             cpu_cores: detected_cores.unwrap_or(1),
             virtualization: None,
+            tcp_cc: None,
+            ipv4: probe_primary_ipv4(),
+            ipv6: probe_primary_ipv6(),
             mem_total_bytes: None,
             swap_total_bytes: None,
             disk_total_bytes: None,
@@ -211,6 +217,12 @@ impl HostCollector {
                 let k = buf.trim();
                 if !k.is_empty() {
                     host_info.kernel_version = Some(k.to_owned());
+                }
+            }
+            if read_file_into(&mut buf, "/proc/sys/net/ipv4/tcp_congestion_control") {
+                let cc = buf.trim();
+                if !cc.is_empty() {
+                    host_info.tcp_cc = Some(cc.to_owned());
                 }
             }
             let mut cpuinfo_has_hypervisor = false;
@@ -389,6 +401,30 @@ impl HostCollector {
         }
 
         stats
+    }
+}
+
+fn probe_primary_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+            Some(ip.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn probe_primary_ipv6() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("[::]:0").ok()?;
+    sock.connect("[2606:4700:4700::1111]:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(ip)
+            if !ip.is_loopback() && !ip.is_unspecified() && (ip.segments()[0] & 0xffc0) != 0xfe80 =>
+        {
+            Some(ip.to_string())
+        }
+        _ => None,
     }
 }
 
