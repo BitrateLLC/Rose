@@ -4,11 +4,16 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 const DATA_CHANNEL_CAPACITY: usize = 16;
 const CTRL_CHANNEL_CAPACITY: usize = 8;
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+
+enum DataMsg {
+    Data(Bytes),
+    Flush(oneshot::Sender<io::Result<()>>),
+}
 
 enum CtrlMsg {
     Pong(Bytes),
@@ -50,19 +55,23 @@ impl AsyncRead for WsReader {
 
 type PendingPermit = Pin<
     Box<
-        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<Bytes>, mpsc::error::SendError<()>>>
-            + Send,
+        dyn Future<
+                Output = std::result::Result<mpsc::OwnedPermit<DataMsg>, mpsc::error::SendError<()>>,
+            > + Send,
     >,
 >;
+
+type PendingFlush = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 type PendingCloseSend =
     Pin<Box<dyn Future<Output = std::result::Result<(), mpsc::error::SendError<CtrlMsg>>> + Send>>;
 
 /// Write half of a [`WsStream`].
 pub struct WsWriter {
-    data_tx: Option<mpsc::Sender<Bytes>>,
+    data_tx: Option<mpsc::Sender<DataMsg>>,
     ctrl_tx: Option<mpsc::Sender<CtrlMsg>>,
     pending_permit: Option<PendingPermit>,
+    pending_flush: Option<PendingFlush>,
     pending_close: Option<PendingCloseSend>,
 }
 
@@ -72,6 +81,7 @@ impl AsyncWrite for WsWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.pending_flush = None;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -82,7 +92,7 @@ impl AsyncWrite for WsWriter {
                     self.pending_permit = None;
                     let chunk = Bytes::copy_from_slice(buf);
                     let len = chunk.len();
-                    permit.send(chunk);
+                    permit.send(DataMsg::Data(chunk));
                     return Poll::Ready(Ok(len));
                 }
                 Poll::Ready(Err(_)) => {
@@ -104,7 +114,7 @@ impl AsyncWrite for WsWriter {
             Ok(permit) => {
                 let chunk = Bytes::copy_from_slice(buf);
                 let len = chunk.len();
-                permit.send(chunk);
+                permit.send(DataMsg::Data(chunk));
                 Poll::Ready(Ok(len))
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
@@ -117,7 +127,7 @@ impl AsyncWrite for WsWriter {
                     Poll::Ready(Ok(permit)) => {
                         let chunk = Bytes::copy_from_slice(buf);
                         let len = chunk.len();
-                        permit.send(chunk);
+                        permit.send(DataMsg::Data(chunk));
                         Poll::Ready(Ok(len))
                     }
                     Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
@@ -133,13 +143,40 @@ impl AsyncWrite for WsWriter {
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.pending_permit = None;
+        if self.pending_flush.is_none() {
+            let Some(tx) = self.data_tx.clone() else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "websocket writer closed",
+                )));
+            };
+            let (ack_tx, ack_rx) = oneshot::channel();
+            self.pending_flush = Some(Box::pin(async move {
+                tx.send(DataMsg::Flush(ack_tx)).await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "websocket writer closed")
+                })?;
+                ack_rx.await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "websocket writer closed")
+                })?
+            }));
+        }
+        if let Some(fut) = self.pending_flush.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.pending_flush = None;
+                    return Poll::Ready(res);
+                }
+            }
+        }
         Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.pending_permit = None;
+        self.pending_flush = None;
         // Drop data_tx so writer drains remaining data frames before processing Close.
         self.data_tx.take();
         if self.pending_close.is_none() {
@@ -175,7 +212,7 @@ impl WsStream {
     {
         let (io_read, mut io_write) = tokio::io::split(io);
         let (in_tx, in_rx) = mpsc::channel::<io::Result<Bytes>>(DATA_CHANNEL_CAPACITY);
-        let (data_tx, mut data_rx) = mpsc::channel::<Bytes>(DATA_CHANNEL_CAPACITY);
+        let (data_tx, mut data_rx) = mpsc::channel::<DataMsg>(DATA_CHANNEL_CAPACITY);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlMsg>(CTRL_CHANNEL_CAPACITY);
 
         let reader_ctrl_tx = ctrl_tx.clone();
@@ -315,10 +352,11 @@ impl WsStream {
             while data_open || ctrl_open {
                 wire_buf.clear();
                 let mut should_close = false;
+                let mut flush_acks: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
 
                 enum NextOut {
                     Ctrl(CtrlMsg),
-                    Data(Bytes),
+                    Data(DataMsg),
                 }
 
                 let next = tokio::select! {
@@ -331,7 +369,7 @@ impl WsStream {
                         }
                     },
                     res = data_rx.recv(), if data_open => match res {
-                        Some(data) => NextOut::Data(data),
+                        Some(msg) => NextOut::Data(msg),
                         None => {
                             data_open = false;
                             if !ctrl_open {
@@ -345,14 +383,24 @@ impl WsStream {
                 };
 
                 match next {
-                    NextOut::Data(data) => encode_server_frame_into(0x82, &data, &mut wire_buf),
+                    NextOut::Data(DataMsg::Data(data)) => {
+                        encode_server_frame_into(0x82, &data, &mut wire_buf)
+                    }
+                    NextOut::Data(DataMsg::Flush(ack)) => {
+                        flush_acks.push(ack);
+                    }
                     NextOut::Ctrl(CtrlMsg::Pong(data)) => {
                         encode_server_frame_into(0x8a, &data, &mut wire_buf)
                     }
                     NextOut::Ctrl(CtrlMsg::Close) => {
                         // Drain any remaining queued data frames before emitting Close
-                        while let Ok(data) = data_rx.try_recv() {
-                            encode_server_frame_into(0x82, &data, &mut wire_buf);
+                        while let Ok(msg) = data_rx.try_recv() {
+                            match msg {
+                                DataMsg::Data(data) => {
+                                    encode_server_frame_into(0x82, &data, &mut wire_buf)
+                                }
+                                DataMsg::Flush(ack) => flush_acks.push(ack),
+                            }
                         }
                         encode_server_frame_into(0x88, &[], &mut wire_buf);
                         should_close = true;
@@ -367,27 +415,60 @@ impl WsStream {
                                     encode_server_frame_into(0x8a, &d, &mut wire_buf)
                                 }
                                 CtrlMsg::Close => {
-                                    while let Ok(data) = data_rx.try_recv() {
-                                        encode_server_frame_into(0x82, &data, &mut wire_buf);
+                                    while let Ok(dmsg) = data_rx.try_recv() {
+                                        match dmsg {
+                                            DataMsg::Data(data) => {
+                                                encode_server_frame_into(0x82, &data, &mut wire_buf)
+                                            }
+                                            DataMsg::Flush(ack) => flush_acks.push(ack),
+                                        }
                                     }
                                     encode_server_frame_into(0x88, &[], &mut wire_buf);
                                     should_close = true;
                                     break;
                                 }
                             }
-                        } else if let Ok(data) = data_rx.try_recv() {
-                            encode_server_frame_into(0x82, &data, &mut wire_buf);
+                        } else if let Ok(dmsg) = data_rx.try_recv() {
+                            match dmsg {
+                                DataMsg::Data(data) => {
+                                    encode_server_frame_into(0x82, &data, &mut wire_buf)
+                                }
+                                DataMsg::Flush(ack) => flush_acks.push(ack),
+                            }
                         } else {
                             break;
                         }
                     }
                 }
 
-                if io_write.write_all(&wire_buf).await.is_err() {
-                    return;
-                }
-                if io_write.flush().await.is_err() {
-                    return;
+                let io_res = if !wire_buf.is_empty() {
+                    match io_write.write_all(&wire_buf).await {
+                        Ok(()) => io_write.flush().await,
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    io_write.flush().await
+                };
+
+                match io_res {
+                    Ok(()) => {
+                        for ack in flush_acks {
+                            let _ = ack.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let kind = err.kind();
+                        let msg = err.to_string();
+                        for ack in flush_acks {
+                            let _ = ack.send(Err(io::Error::new(kind, msg.clone())));
+                        }
+                        while let Ok(dmsg) = data_rx.try_recv() {
+                            if let DataMsg::Flush(ack) = dmsg {
+                                let _ = ack.send(Err(io::Error::new(kind, msg.clone())));
+                            }
+                        }
+                        return;
+                    }
                 }
                 if should_close {
                     let _ = io_write.shutdown().await;
@@ -411,6 +492,7 @@ impl WsStream {
                 data_tx: Some(data_tx),
                 ctrl_tx: Some(ctrl_tx),
                 pending_permit: None,
+                pending_flush: None,
                 pending_close: None,
             },
         }

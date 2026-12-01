@@ -150,6 +150,9 @@ impl UdpState {
         if frag.payload.len() > MAX_REASSEMBLED_PACKET_BYTES {
             return None;
         }
+        if frag.frag_total == 0 || frag.frag_id >= frag.frag_total {
+            return None;
+        }
         if frag.frag_total == 1 {
             let dest = frag.destination?;
             return Some(((frag.assoc_id, dest), frag.payload));
@@ -159,14 +162,23 @@ impl UdpState {
         let now = Instant::now();
         let key = (frag.assoc_id, frag.pkt_id);
 
+        // Expire stale, count-mismatched, or destination-conflicting entries first.
+        // Identical duplicate fragments are ignored idempotently so sibling fragments
+        // (and fragment 0's destination) survive; conflicting payload/destination indicates pkt_id reuse.
         if let Some(existing) = cache.entries.get(&key) {
+            let dest_conflict = match (&existing.destination, &frag.destination) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
             let stale_or_mismatch = now.duration_since(existing.created_at) >= FRAGMENT_TTL
                 || existing.frag_total != frag.frag_total
-                || existing
-                    .parts
-                    .get(frag.frag_id as usize)
-                    .is_some_and(Option::is_some);
+                || dest_conflict;
             if stale_or_mismatch {
+                cache.remove_entry(&key);
+            } else if let Some(Some(prev)) = existing.parts.get(frag.frag_id as usize) {
+                if prev.as_ref() == frag.payload.as_ref() {
+                    return None;
+                }
                 cache.remove_entry(&key);
             }
         }

@@ -381,7 +381,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 let users = parse_vless_users(&spec.users, &path)?;
                 let mut cfg = rose_vless::ServerConfig::new(listen.clone(), users);
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_vless::VlessServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -401,7 +403,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 let users = parse_vmess_users(&spec.users, &path)?;
                 let mut cfg = rose_vmess::ServerConfig::new(listen.clone(), users);
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_vmess::VmessServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -421,7 +425,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 let users = parse_trojan_users(&spec.users, &path)?;
                 let mut cfg = rose_trojan::ServerConfig::new(listen.clone(), users);
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 if let Some(fb_val) = obj.get("fallbacks") {
                     let fb_arr = expect_array(fb_val, &format!("{path}.fallbacks"))?;
                     let mut fallbacks = Vec::with_capacity(fb_arr.len());
@@ -475,7 +481,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     cfg = cfg.with_users(users);
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_shadowsocks::ShadowsocksServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 if opt_bool(obj, "udp", &path)?.unwrap_or(false) {
@@ -515,7 +523,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     };
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_snell::SnellServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -548,7 +558,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     };
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_snell::SnellV6Server::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -574,7 +586,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     cfg = cfg.with_users(users);
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_socks::SocksServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -603,7 +617,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     cfg = cfg.with_users(users);
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_http::HttpProxyServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -632,7 +648,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     cfg = cfg.with_users(users);
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_mixed::MixedServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 let updater_srv = server.clone();
@@ -662,7 +680,9 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     cfg = cfg.with_target(addr, ep.port);
                 }
                 cfg.dialer = Some(dialer);
-                cfg.handshake_timeout = handshake_timeout;
+                if let Some(ht) = handshake_timeout {
+                    cfg.handshake_timeout = Some(ht);
+                }
                 let server = rose_dokodemo::DokodemoServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 if opt_bool(obj, "udp", &path)?.unwrap_or(false) {
@@ -928,7 +948,9 @@ fn build_transport(
             }
             cfg.tls = tls;
             cfg.reality = reality;
-            cfg.handshake_timeout = handshake_timeout;
+            if let Some(ht) = handshake_timeout {
+                cfg.handshake_timeout = Some(ht);
+            }
             if let Some(mc) = max_connections {
                 cfg.max_connections = Some(mc);
             }
@@ -948,6 +970,11 @@ fn build_transport(
             Ok(Arc::new(QuicTransport::new(server)))
         }
         "mkcp" => {
+            if tls.is_some() || reality.is_some() {
+                return Err(Error::Config(format!(
+                    "{path}: mkcp transport does not support top-level 'tls' or 'reality'"
+                )));
+            }
             let mut cfg = rose_mkcp::MkcpConfig::new(listen);
             if let Some(sec) = opt_str(obj, "security", path)? {
                 let security = match sec.to_ascii_lowercase().as_str() {
@@ -990,6 +1017,11 @@ fn build_transport(
             Ok(Arc::new(MkcpTransport::new(server)))
         }
         "obfs" => {
+            if tls.is_some() || reality.is_some() {
+                return Err(Error::Config(format!(
+                    "{path}: obfs transport does not support top-level 'tls' or 'reality'"
+                )));
+            }
             let mode = match opt_str(obj, "mode", path)?
                 .unwrap_or("http")
                 .to_ascii_lowercase()
@@ -1015,6 +1047,11 @@ fn build_transport(
             Ok(Arc::new(ObfsTransport::new(server)))
         }
         "shadowtls" => {
+            if tls.is_some() || reality.is_some() {
+                return Err(Error::Config(format!(
+                    "{path}: shadowtls transport does not support top-level 'tls' or 'reality'"
+                )));
+            }
             let version = match opt_u64(obj, "version", path)?.unwrap_or(3) {
                 1 => rose_shadowtls::ShadowTlsVersion::V1,
                 2 => rose_shadowtls::ShadowTlsVersion::V2,

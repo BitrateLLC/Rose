@@ -121,13 +121,15 @@ impl Runtime {
     /// [`RuntimeHandle`] supporting graceful shutdown and dynamic hot-plugging.
     pub fn start(self) -> RuntimeHandle {
         let (global_tx, _global_rx) = ShutdownSignal::channel();
+        let (error_tx, _error_rx) = watch::channel::<Option<(String, String)>>(None);
         let mut tasks = BTreeMap::new();
         for (tag, inbound) in self.inbounds {
-            let entry = spawn_inbound_task(inbound, &global_tx);
+            let entry = spawn_inbound_task(inbound, &global_tx, &error_tx);
             tasks.insert(tag, entry);
         }
         RuntimeHandle {
             global_shutdown: global_tx,
+            fatal_error: error_tx,
             tasks: Arc::new(Mutex::new(tasks)),
         }
     }
@@ -136,12 +138,14 @@ impl Runtime {
 struct RunningInbound {
     kind: &'static str,
     stop_tx: watch::Sender<bool>,
+    exit_error: Arc<std::sync::Mutex<Option<String>>>,
     handle: JoinHandle<Result<()>>,
 }
 
 fn spawn_inbound_task(
     inbound: Arc<dyn Inbound>,
     global_shutdown: &watch::Sender<bool>,
+    fatal_error: &watch::Sender<Option<(String, String)>>,
 ) -> RunningInbound {
     let kind = inbound.kind();
     let tag = inbound.tag().to_owned();
@@ -163,16 +167,63 @@ fn spawn_inbound_task(
         }
     });
 
+    let exit_error = Arc::new(std::sync::Mutex::new(None));
+    let exit_error_task = Arc::clone(&exit_error);
+    let fatal_error_task = fatal_error.clone();
     let handle = tokio::spawn(async move {
-        inbound
+        struct PanicGuard {
+            tag: String,
+            exit_error: Arc<std::sync::Mutex<Option<String>>>,
+            fatal_error: watch::Sender<Option<(String, String)>>,
+            armed: bool,
+        }
+        impl Drop for PanicGuard {
+            fn drop(&mut self) {
+                if self.armed && std::thread::panicking() {
+                    let msg = format!("inbound '{}' task panicked", self.tag);
+                    *self.exit_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                    self.fatal_error.send_if_modified(|slot| {
+                        if slot.is_none() {
+                            *slot = Some((self.tag.clone(), msg));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            }
+        }
+
+        let mut guard = PanicGuard {
+            tag: tag.clone(),
+            exit_error: Arc::clone(&exit_error_task),
+            fatal_error: fatal_error_task.clone(),
+            armed: true,
+        };
+        let res = inbound
             .run(combined_sig)
             .await
-            .map_err(|err| Error::inbound(tag, err))
+            .map_err(|err| Error::inbound(tag.clone(), err));
+        guard.armed = false;
+        if let Err(ref err) = res {
+            let msg = err.to_string();
+            *exit_error_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+            fatal_error_task.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some((tag, msg));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        res
     });
 
     RunningInbound {
         kind,
         stop_tx,
+        exit_error,
         handle,
     }
 }
@@ -181,6 +232,7 @@ fn spawn_inbound_task(
 #[derive(Clone)]
 pub struct RuntimeHandle {
     global_shutdown: watch::Sender<bool>,
+    fatal_error: watch::Sender<Option<(String, String)>>,
     tasks: Arc<Mutex<BTreeMap<String, RunningInbound>>>,
 }
 
@@ -204,6 +256,9 @@ impl RuntimeHandle {
             return Err(Error::InvalidConfig("inbound tag must not be empty".into()));
         }
         let mut tasks = self.tasks.lock().await;
+        if *self.global_shutdown.borrow() {
+            return Err(Error::InvalidConfig("runtime is shutting down".into()));
+        }
         if let Some(existing) = tasks.get(&tag) {
             if existing.handle.is_finished() {
                 tasks.remove(&tag);
@@ -211,7 +266,7 @@ impl RuntimeHandle {
                 return Err(Error::DuplicateInbound(tag));
             }
         }
-        let entry = spawn_inbound_task(inbound, &self.global_shutdown);
+        let entry = spawn_inbound_task(inbound, &self.global_shutdown, &self.fatal_error);
         tasks.insert(tag, entry);
         Ok(())
     }
@@ -241,9 +296,41 @@ impl RuntimeHandle {
             .collect()
     }
 
+    /// Returns the captured exit error message for a failed inbound task, if any.
+    pub async fn inbound_error(&self, tag: &str) -> Option<String> {
+        let tasks = self.tasks.lock().await;
+        tasks.get(tag).and_then(|entry| {
+            entry
+                .exit_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
+    /// Waits until any inbound task exits with an error, or returns `None` if
+    /// global shutdown is triggered first.
+    pub async fn wait_for_error(&self) -> Option<(String, String)> {
+        let mut err_rx = self.fatal_error.subscribe();
+        let mut shutdown_sig = ShutdownSignal::from_receiver(self.global_shutdown.subscribe());
+        loop {
+            if let Some(err) = err_rx.borrow_and_update().clone() {
+                return Some(err);
+            }
+            tokio::select! {
+                _ = shutdown_sig.cancelled() => return None,
+                changed = err_rx.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Signals every running inbound to shut down cooperatively.
     pub fn trigger_shutdown(&self) {
-        let _ = self.global_shutdown.send(true);
+        self.global_shutdown.send_replace(true);
     }
 
     /// Triggers shutdown and waits for every running inbound task to exit cleanly.

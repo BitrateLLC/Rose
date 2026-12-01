@@ -532,10 +532,24 @@ async fn main() -> ExitCode {
             }
 
             let handle = loaded.runtime.start();
-            wait_shutdown_signal().await;
-            println!("shutdown signal received, stopping inbounds...");
-            if let Err(err) = handle.shutdown().await {
-                eprintln!("shutdown completed with error: {err}");
+            let mut fatal_inbound_error: Option<(String, String)> = None;
+            tokio::select! {
+                _ = wait_shutdown_signal() => {
+                    println!("shutdown signal received, stopping inbounds...");
+                }
+                err = handle.wait_for_error() => {
+                    if let Some((tag, msg)) = err {
+                        eprintln!("[ERROR] inbound '{tag}' failed: {msg}");
+                        fatal_inbound_error = Some((tag, msg));
+                    }
+                }
+            }
+            let shutdown_res = handle.shutdown().await;
+            if fatal_inbound_error.is_some() {
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = shutdown_res {
+                eprintln!("[ERROR] shutdown completed with error: {err}");
                 return ExitCode::FAILURE;
             }
             println!("rose stopped cleanly.");

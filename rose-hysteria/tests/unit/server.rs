@@ -48,7 +48,7 @@ async fn hysteria_v1_tcp_and_udp_relay_with_xplus_obfs() {
 
     let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa2; 32]);
     let tls = TlsConfig {
-        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&ed_key)],
         signing_key: crate::ServerSigningKey::Ed25519(ed_key),
         alpn: vec!["hysteria".into()],
         server_names: vec!["localhost".into()],

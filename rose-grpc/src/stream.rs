@@ -194,11 +194,29 @@ impl AsyncWrite for GrpcStream {
     }
 }
 
+fn varint_encoded_len(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn proto_field_wire_len(payload_len: usize) -> usize {
+    if payload_len == 0 {
+        0
+    } else {
+        1 + varint_encoded_len(payload_len) + payload_len
+    }
+}
+
 /// HTTP/2 response body that emits gRPC frames and terminates with a `grpc-status` trailer.
 pub enum GrpcResponseBody {
     Empty,
     Stream {
         rx: mpsc::Receiver<Bytes>,
+        stashed: Option<Bytes>,
         mode: GrpcMode,
         max_batch_bytes: usize,
         grpc_status: Arc<AtomicU8>,
@@ -218,6 +236,7 @@ impl Body for GrpcResponseBody {
             GrpcResponseBody::Empty => Poll::Ready(None),
             GrpcResponseBody::Stream {
                 rx,
+                stashed,
                 mode,
                 max_batch_bytes,
                 grpc_status,
@@ -226,21 +245,31 @@ impl Body for GrpcResponseBody {
                 if *trailers_sent {
                     return Poll::Ready(None);
                 }
-                match rx.poll_recv(cx) {
-                    Poll::Ready(Some(first)) => {
+                let first_opt = if let Some(chunk) = stashed.take() {
+                    Some(chunk)
+                } else {
+                    match rx.poll_recv(cx) {
+                        Poll::Ready(opt) => opt,
+                        Poll::Pending => return Poll::Pending,
+                    }
+                };
+                match first_opt {
+                    Some(first) => {
                         let encoded = match mode {
                             GrpcMode::Gun => encode_hunk_frame(&first),
                             GrpcMode::Multi => {
-                                let mut total = first.len() + 10;
+                                let mut total = proto_field_wire_len(first.len());
                                 let mut batch = vec![first];
                                 while batch.len() < 16 && total < *max_batch_bytes {
                                     match rx.try_recv() {
                                         Ok(next) => {
-                                            total += next.len() + 10;
-                                            batch.push(next);
-                                            if total >= *max_batch_bytes {
+                                            let next_wire = proto_field_wire_len(next.len());
+                                            if total.saturating_add(next_wire) > *max_batch_bytes {
+                                                *stashed = Some(next);
                                                 break;
                                             }
+                                            total += next_wire;
+                                            batch.push(next);
                                         }
                                         Err(_) => break,
                                     }
@@ -250,7 +279,7 @@ impl Body for GrpcResponseBody {
                         };
                         Poll::Ready(Some(Ok(Frame::data(encoded))))
                     }
-                    Poll::Ready(None) => {
+                    None => {
                         *trailers_sent = true;
                         let code = grpc_status.load(Ordering::Relaxed);
                         let code_val = HeaderValue::from_str(&code.to_string())
@@ -259,7 +288,6 @@ impl Body for GrpcResponseBody {
                         trailers.insert(HeaderName::from_static("grpc-status"), code_val);
                         Poll::Ready(Some(Ok(Frame::trailers(trailers))))
                     }
-                    Poll::Pending => Poll::Pending,
                 }
             }
         }
@@ -383,11 +411,8 @@ pub(crate) fn spawn_grpc_stream(
     let max_chunk_size = max_message_size
         .saturating_sub(16)
         .min(MAX_OUTBOUND_CHUNK)
-        .max(1024);
-    let max_batch_bytes = max_message_size
-        .saturating_sub(64)
-        .min(MAX_OUTBOUND_MULTI_BYTES)
-        .max(1024);
+        .max(1);
+    let max_batch_bytes = max_message_size.min(MAX_OUTBOUND_MULTI_BYTES).max(1);
 
     let stream = GrpcStream {
         reader: GrpcReader {
@@ -404,6 +429,7 @@ pub(crate) fn spawn_grpc_stream(
 
     let body = GrpcResponseBody::Stream {
         rx: out_rx,
+        stashed: None,
         mode,
         max_batch_bytes,
         grpc_status,

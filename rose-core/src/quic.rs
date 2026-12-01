@@ -1211,15 +1211,8 @@ impl fmt::Debug for RoseCertResolver {
 
 impl ResolvesServerCert for RoseCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if !self.server_names.is_empty() {
-            let sni = client_hello.server_name()?;
-            let matched = self
-                .server_names
-                .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(sni));
-            if !matched {
-                return None;
-            }
+        if !crate::tls::matches_server_names(&self.server_names, client_hello.server_name()) {
+            return None;
         }
         Some(Arc::clone(&self.certified))
     }
@@ -1983,7 +1976,7 @@ mod tests {
     async fn pure_rust_quic_handshake_stream_datagram_and_exporter() {
         let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0x91; 32]);
         let tls_cfg = TlsConfig {
-            certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+            certificate_chain: vec![crate::tls::build_test_ed25519_cert(&ed_key)],
             signing_key: ServerSigningKey::Ed25519(ed_key),
             alpn: vec!["h3".into()],
             server_names: vec!["quic.example.com".into()],

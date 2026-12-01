@@ -1279,6 +1279,7 @@ dependencies = [
  "rose-vmess",
  "rose-ws",
  "rose-xhttp",
+ "sha2",
  "tokio",
 ]
 

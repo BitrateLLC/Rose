@@ -54,6 +54,22 @@ jobs:
       - name: Test rose-server (full standalone + agent)
         run: cargo test --manifest-path rose-server/Cargo.toml
 
+      - name: Test all protocol and transport crates
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-crates
+        run: |
+          set -euo pipefail
+          for manifest in rose-*/Cargo.toml; do
+            case "$manifest" in
+              rose-core/Cargo.toml|rose-runtime/Cargo.toml|rose-agent/Cargo.toml|rose-server/Cargo.toml)
+                continue
+                ;;
+            esac
+            echo "=== Testing $manifest ==="
+            cargo test --manifest-path "$manifest" --all-features
+          done
+
       - name: Verify pure-Rust zero C/OpenSSL/ring dependencies
         shell: bash
         run: |

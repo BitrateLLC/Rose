@@ -1150,6 +1150,7 @@ async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
     // 1. Verify full serialization of populated HostInfo and SystemStats fields.
     let sample_hello = AgentMessage::Hello {
         machine_id: "sg-01".into(),
+        boot_id: "b-test-1".into(),
         version: "0.1.5".into(),
         current_revision: 0,
         os: "linux",
@@ -1185,6 +1186,7 @@ async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
 
     let sample_report = AgentMessage::ReportMetrics {
         batch_id: 1,
+        boot_id: "b-test-1".into(),
         timestamp: 1_700_000_000,
         current_revision: 0,
         system: SystemStats {

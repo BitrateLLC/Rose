@@ -38,7 +38,7 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
 
     let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa3; 32]);
     let tls = TlsConfig {
-        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&ed_key)],
         signing_key: crate::ServerSigningKey::Ed25519(ed_key),
         alpn: vec!["h3".into()],
         server_names: vec!["localhost".into()],
@@ -197,7 +197,7 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
 fn masque_auth_handles_multibyte_utf8_and_capsule_varint_overflow_returns_err() {
     let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa4; 32]);
     let tls = TlsConfig {
-        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&ed_key)],
         signing_key: crate::ServerSigningKey::Ed25519(ed_key),
         alpn: vec!["h3".into()],
         server_names: vec!["localhost".into()],

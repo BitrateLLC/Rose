@@ -125,17 +125,26 @@ sudo rose uninstall    # stop/disable systemd service and remove rose.service, s
 
 ### 2. Manual Installation from Releases
 
-Download `rose-<version>-linux-{amd64,arm64}.tar.gz` (Full) or `rose-standalone-<version>-linux-{amd64,arm64}.tar.gz` (Standalone-only) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and install into `/usr/local/bin/Rose`:
+Download `rose-<version>-linux-{amd64,arm64}.tar.gz` (Full) or `rose-standalone-<version>-linux-{amd64,arm64}.tar.gz` (Standalone-only) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and install into `/usr/local/bin/Rose` (use `nobody` instead of `nogroup` on RHEL/Fedora/Arch):
 
 ```bash
-sudo mkdir -p /usr/local/bin/Rose
+sudo install -d -o root -g root -m 0755 /usr/local/bin/Rose
 tar -xzf rose-*-linux-amd64.tar.gz
 cd rose-*-linux-amd64
 
-sudo install -m 0755 rose /usr/local/bin/Rose/rose
-sudo install -m 0640 config.example.json /usr/local/bin/Rose/config.json
-sudo install -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
-sudo install -m 0644 rose.service /etc/systemd/system/rose.service
+sudo install -o root -g root -m 0755 rose /usr/local/bin/Rose/rose
+sudo ln -sfn /usr/local/bin/Rose/rose /usr/local/bin/rose
+sudo install -o root -g nogroup -m 0640 config.example.json /usr/local/bin/Rose/config.example.json
+sudo install -o root -g nogroup -m 0640 config.example.json /usr/local/bin/Rose/config.json
+# Replace example credentials and listen addresses before starting!
+sudo ${EDITOR:-vi} /usr/local/bin/Rose/config.json
+
+# Full edition Agent mode only (agent.example.json is omitted from standalone archives):
+# sudo install -d -o nobody -g nogroup -m 0750 /usr/local/bin/Rose/state
+# sudo install -o root -g nogroup -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
+# sudo ${EDITOR:-vi} /usr/local/bin/Rose/agent.json
+
+sudo install -o root -g root -m 0644 rose.service /etc/systemd/system/rose.service
 ```
 
 ### 3. Manual CLI Usage
@@ -202,10 +211,10 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 
 ## CI & Release
 
-Both workflows trigger on `v*` tag pushes (or manual `workflow_dispatch`) — pushes to `main` do not auto-trigger CI.
+Pushes to `main` do not auto-trigger CI; `release.yml` runs automatically on `v*` tags (and manual `workflow_dispatch`), while `ci.yml` is available on demand via `workflow_dispatch`.
 
-- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml): Verifies pure-Rust zero-C dependency constraints, runs `cargo test` across `rose-core`, `rose-runtime`, `rose-agent`, and `rose-server` (both standalone and full builds) under `RUSTFLAGS="-D warnings"`, and cross-builds both Linux `amd64` and `arm64` variants.
-- [`.github/workflows/release.yml`](./.github/workflows/release.yml): Builds and publishes four Linux release archives per tag with ELF architecture checks, OpenSSL-absence checks, and `SHA256SUMS.txt`:
+- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml): Verifies pure-Rust zero-C dependency constraints, runs `cargo test` across all 29 crates (including `rose-core`, `rose-runtime`, `rose-agent`, `rose-server` standalone/full, and all protocol/transport crates) under `RUSTFLAGS="-D warnings"`, and cross-builds both Linux `amd64` and `arm64` variants.
+- [`.github/workflows/release.yml`](./.github/workflows/release.yml): Runs the full 29-crate test suite first, then builds and publishes four Linux release archives per tag with ELF architecture checks, OpenSSL-absence checks, and `SHA256SUMS.txt`:
   - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz` *(Full: Standalone + Panel Agent)*
   - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz` *(Standalone-only, built with `--no-default-features`)*
 

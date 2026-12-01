@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use chacha20poly1305::ChaCha20Poly1305;
-use ed25519_dalek::pkcs8::DecodePrivateKey;
+use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey as _};
 use ed25519_dalek::Signer as Ed25519Signer;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -14,6 +14,8 @@ use rsa::signature::SignatureEncoding;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -308,6 +310,155 @@ impl ServerSigningKey {
             }
         }
     }
+    fn matches_spki_der(&self, spki_der: &[u8]) -> bool {
+        match self {
+            Self::Ed25519(key) => ed25519_dalek::VerifyingKey::from_public_key_der(spki_der)
+                .is_ok_and(|pk| pk == key.verifying_key()),
+            Self::EcdsaP256(key) => p256::PublicKey::from_public_key_der(spki_der)
+                .is_ok_and(|pk| pk == p256::PublicKey::from(key.verifying_key())),
+            Self::Rsa(key) => rsa::RsaPublicKey::from_public_key_der(spki_der)
+                .is_ok_and(|pk| pk == rsa::RsaPublicKey::from(key)),
+        }
+    }
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (header_len, len) = if len_byte < 0x80 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_bytes = (len_byte & 0x7f) as usize;
+        if num_bytes == 0 || num_bytes > 4 || input.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        (2 + num_bytes, len)
+    };
+    let end = header_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[..end], &input[header_len..end], &input[end..]))
+}
+
+fn extract_leaf_spki(cert_der: &[u8]) -> Result<&[u8]> {
+    let (outer_tag, _, outer_val, outer_rest) = read_der_tlv(cert_der).ok_or_else(|| {
+        Error::InvalidTlsConfig("malformed leaf X.509 certificate DER".to_owned())
+    })?;
+    if outer_tag != 0x30 || !outer_rest.is_empty() {
+        return Err(Error::InvalidTlsConfig(
+            "leaf X.509 certificate is not a valid DER SEQUENCE".to_owned(),
+        ));
+    }
+    let (tbs_tag, _, mut tbs_val, _) = read_der_tlv(outer_val).ok_or_else(|| {
+        Error::InvalidTlsConfig("malformed X.509 tbsCertificate".to_owned())
+    })?;
+    if tbs_tag != 0x30 {
+        return Err(Error::InvalidTlsConfig(
+            "X.509 tbsCertificate is not a DER SEQUENCE".to_owned(),
+        ));
+    }
+    // Optional explicit [0] version
+    if let Some((0xa0, _, _, rest)) = read_der_tlv(tbs_val) {
+        tbs_val = rest;
+    }
+    // Skip: serialNumber, signature, issuer, validity, subject (5 elements)
+    for _ in 0..5 {
+        let (_, _, _, rest) = read_der_tlv(tbs_val).ok_or_else(|| {
+            Error::InvalidTlsConfig("truncated X.509 tbsCertificate fields".to_owned())
+        })?;
+        tbs_val = rest;
+    }
+    let (spki_tag, spki_tlv, _, _) = read_der_tlv(tbs_val).ok_or_else(|| {
+        Error::InvalidTlsConfig("missing X.509 subjectPublicKeyInfo".to_owned())
+    })?;
+    if spki_tag != 0x30 {
+        return Err(Error::InvalidTlsConfig(
+            "X.509 subjectPublicKeyInfo is not a DER SEQUENCE".to_owned(),
+        ));
+    }
+    Ok(spki_tlv)
+}
+
+/// Builds a minimal valid DER-encoded self-signed Ed25519 X.509 certificate
+/// matching `key`, intended for unit and integration tests.
+#[doc(hidden)]
+pub fn build_test_ed25519_cert(key: &ed25519_dalek::SigningKey) -> Vec<u8> {
+    fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+        let len = content.len();
+        let mut out = Vec::with_capacity(1 + 4 + len);
+        out.push(tag);
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut content = Vec::with_capacity(1 + bytes.len());
+        content.push(0x00);
+        content.extend_from_slice(bytes);
+        der_wrap(0x03, &content)
+    }
+
+    let ed25519_alg_id = der_wrap(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+    let version = der_wrap(0xa0, &der_wrap(0x02, &[0x02]));
+    let serial = der_wrap(0x02, &[0x01]);
+    let empty_name = der_wrap(0x30, &[]);
+    let mut validity_inner = Vec::new();
+    validity_inner.extend_from_slice(&der_wrap(0x17, b"200101000000Z"));
+    validity_inner.extend_from_slice(&der_wrap(0x17, b"491231235959Z"));
+    let validity = der_wrap(0x30, &validity_inner);
+
+    let pub_bytes = key.verifying_key().to_bytes();
+    let mut spki_inner = Vec::with_capacity(ed25519_alg_id.len() + 36);
+    spki_inner.extend_from_slice(&ed25519_alg_id);
+    spki_inner.extend_from_slice(&der_bit_string(&pub_bytes));
+    let spki = der_wrap(0x30, &spki_inner);
+
+    let mut tbs_inner = Vec::new();
+    tbs_inner.extend_from_slice(&version);
+    tbs_inner.extend_from_slice(&serial);
+    tbs_inner.extend_from_slice(&ed25519_alg_id);
+    tbs_inner.extend_from_slice(&empty_name);
+    tbs_inner.extend_from_slice(&validity);
+    tbs_inner.extend_from_slice(&empty_name);
+    tbs_inner.extend_from_slice(&spki);
+    let tbs = der_wrap(0x30, &tbs_inner);
+
+    let sig = key.sign(&tbs);
+    let sig_bits = der_bit_string(&sig.to_bytes());
+    let mut cert_inner = Vec::with_capacity(tbs.len() + ed25519_alg_id.len() + sig_bits.len());
+    cert_inner.extend_from_slice(&tbs);
+    cert_inner.extend_from_slice(&ed25519_alg_id);
+    cert_inner.extend_from_slice(&sig_bits);
+    der_wrap(0x30, &cert_inner)
+}
+
+/// Shared ASCII case-insensitive, trimmed DNS SNI matcher used consistently
+/// across TCP TLS, REALITY, and QUIC.
+pub(crate) fn matches_server_names(allowed_names: &[String], sni: Option<&str>) -> bool {
+    if !allowed_names.iter().any(|allowed| !allowed.trim().is_empty()) {
+        return true;
+    }
+    let Some(sni) = sni.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    allowed_names.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(sni)
+    })
 }
 
 /// Configuration for standard TLS 1.3 inbound termination.
@@ -331,12 +482,14 @@ impl TlsConfig {
             ));
         }
         let signing_key = ServerSigningKey::from_pem(private_key_pem)?;
-        Ok(Self {
+        let cfg = Self {
             certificate_chain,
             signing_key,
             alpn: Vec::new(),
             server_names: Vec::new(),
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     pub fn from_pem_files(
@@ -364,6 +517,12 @@ impl TlsConfig {
         {
             return Err(Error::InvalidTlsConfig(
                 "TLS certificate chain must not be empty".to_owned(),
+            ));
+        }
+        let spki = extract_leaf_spki(&self.certificate_chain[0])?;
+        if !self.signing_key.matches_spki_der(spki) {
+            return Err(Error::InvalidTlsConfig(
+                "TLS private key does not match leaf certificate public key".to_owned(),
             ));
         }
         Ok(())
@@ -634,14 +793,8 @@ pub async fn server_handshake(mut stream: TcpStream, config: &TlsConfig) -> Resu
             ))
         }
     };
-    if !config.server_names.is_empty() {
-        let matched = client_hello
-            .sni
-            .as_deref()
-            .is_some_and(|sni| config.server_names.iter().any(|allowed| allowed == sni));
-        if !matched {
-            return Err(Error::TlsHandshake("SNI not allowed".to_owned()));
-        }
+    if !matches_server_names(&config.server_names, client_hello.sni.as_deref()) {
+        return Err(Error::TlsHandshake("SNI not allowed".to_owned()));
     }
     complete_tls13_server_handshake(
         stream,
@@ -836,9 +989,18 @@ pub async fn complete_tls13_server_handshake(
     let server_app_secret = hash_alg.derive_secret(&master_secret, b"s ap traffic", &sf_hash);
 
     let (read_half, write_half) = stream.into_split();
+    let tx_key_update_requested = Arc::new(AtomicBool::new(false));
     Ok(TlsStream {
-        reader: TlsReader::new(read_half, TrafficCipher::new(suite, client_app_secret)),
-        writer: TlsWriter::new(write_half, TrafficCipher::new(suite, server_app_secret)),
+        reader: TlsReader::new(
+            read_half,
+            TrafficCipher::new(suite, client_app_secret),
+            Arc::clone(&tx_key_update_requested),
+        ),
+        writer: TlsWriter::new(
+            write_half,
+            TrafficCipher::new(suite, server_app_secret),
+            tx_key_update_requested,
+        ),
         negotiated_alpn: selected_alpn,
         server_name: client_hello.sni.clone(),
     })
@@ -1135,9 +1297,18 @@ pub async fn client_handshake_for_test(
     let server_app = hash_alg.derive_secret(&master, b"s ap traffic", &sf_hash);
 
     let (read_half, write_half) = stream.into_split();
+    let tx_key_update_requested = Arc::new(AtomicBool::new(false));
     Ok(ClientHandshakeResult {
-        reader: TlsReader::new(read_half, TrafficCipher::new(suite, server_app)),
-        writer: TlsWriter::new(write_half, TrafficCipher::new(suite, client_app)),
+        reader: TlsReader::new(
+            read_half,
+            TrafficCipher::new(suite, server_app),
+            Arc::clone(&tx_key_update_requested),
+        ),
+        writer: TlsWriter::new(
+            write_half,
+            TrafficCipher::new(suite, client_app),
+            tx_key_update_requested,
+        ),
         server_certs,
         negotiated_alpn,
     })
@@ -1484,21 +1655,76 @@ pub struct TlsReader<R: AsyncRead + Unpin> {
     record_state: ReadRecordState,
     plaintext: Vec<u8>,
     plaintext_pos: usize,
+    post_hs_buf: Vec<u8>,
+    tx_key_update_requested: Arc<AtomicBool>,
     direct: bool,
     eof: bool,
 }
 
 impl<R: AsyncRead + Unpin> TlsReader<R> {
-    pub(crate) fn new(inner: R, cipher: TrafficCipher) -> Self {
+    pub(crate) fn new(
+        inner: R,
+        cipher: TrafficCipher,
+        tx_key_update_requested: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             inner,
             cipher,
             record_state: ReadRecordState::Header { buf: [0; 5], pos: 0 },
             plaintext: Vec::new(),
             plaintext_pos: 0,
+            post_hs_buf: Vec::new(),
+            tx_key_update_requested,
             direct: false,
             eof: false,
         }
+    }
+
+    fn handle_post_handshake_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        const MAX_POST_HS_BUF: usize = 65_536;
+        if self.post_hs_buf.len().saturating_add(bytes.len()) > MAX_POST_HS_BUF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "post-handshake TLS buffer exceeded limit",
+            ));
+        }
+        self.post_hs_buf.extend_from_slice(bytes);
+        while self.post_hs_buf.len() >= 4 {
+            let msg_type = self.post_hs_buf[0];
+            let msg_len = ((self.post_hs_buf[1] as usize) << 16)
+                | ((self.post_hs_buf[2] as usize) << 8)
+                | (self.post_hs_buf[3] as usize);
+            let total_len = 4 + msg_len;
+            if self.post_hs_buf.len() < total_len {
+                break;
+            }
+            if msg_type == HANDSHAKE_KEY_UPDATE {
+                if msg_len != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed TLS 1.3 KeyUpdate length",
+                    ));
+                }
+                let request_update = self.post_hs_buf[4];
+                match request_update {
+                    0 => {
+                        self.cipher.update_traffic_secret();
+                    }
+                    1 => {
+                        self.cipher.update_traffic_secret();
+                        self.tx_key_update_requested.store(true, Ordering::Release);
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("illegal TLS 1.3 KeyUpdate request value {request_update}"),
+                        ));
+                    }
+                }
+            }
+            self.post_hs_buf.drain(..total_len);
+        }
+        Ok(())
     }
 }
 
@@ -1632,10 +1858,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for TlsReader<R> {
                                     )));
                                 }
                                 RECORD_HANDSHAKE => {
-                                    if plaintext.len() >= 5 && plaintext[0] == HANDSHAKE_KEY_UPDATE
-                                    {
-                                        this.cipher.update_traffic_secret();
-                                    }
+                                    this.handle_post_handshake_bytes(&plaintext)?;
                                 }
                                 _ => {}
                             }
@@ -1658,18 +1881,40 @@ pub struct TlsWriter<W: AsyncWrite + Unpin> {
     cipher: TrafficCipher,
     pending: Vec<u8>,
     pending_pos: usize,
+    tx_key_update_requested: Arc<AtomicBool>,
     direct: bool,
+    close_notify_sent: bool,
 }
 
 impl<W: AsyncWrite + Unpin> TlsWriter<W> {
-    pub(crate) fn new(inner: W, cipher: TrafficCipher) -> Self {
+    pub(crate) fn new(
+        inner: W,
+        cipher: TrafficCipher,
+        tx_key_update_requested: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             inner,
             cipher,
             pending: Vec::new(),
             pending_pos: 0,
+            tx_key_update_requested,
             direct: false,
+            close_notify_sent: false,
         }
+    }
+
+    fn maybe_enqueue_key_update(&mut self) -> io::Result<()> {
+        if self.direct || self.close_notify_sent {
+            return Ok(());
+        }
+        if self.tx_key_update_requested.swap(false, Ordering::AcqRel) {
+            let msg = [HANDSHAKE_KEY_UPDATE, 0x00, 0x00, 0x01, 0x00];
+            self.cipher
+                .encrypt_record(RECORD_HANDSHAKE, &msg, &mut self.pending)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.cipher.update_traffic_secret();
+        }
+        Ok(())
     }
 
     fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1704,6 +1949,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.close_notify_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream already shut down",
+            )));
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -1716,6 +1967,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
 
+        this.maybe_enqueue_key_update()?;
         let chunk = &buf[..buf.len().min(MAX_PLAINTEXT_RECORD)];
         this.cipher
             .encrypt_record(RECORD_APPLICATION_DATA, chunk, &mut this.pending)
@@ -1730,11 +1982,25 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
         if let Poll::Pending = this.poll_drain_pending(cx)? {
             return Poll::Pending;
         }
+        this.maybe_enqueue_key_update()?;
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        if !this.direct && !this.close_notify_sent {
+            this.maybe_enqueue_key_update()?;
+            this.close_notify_sent = true;
+            this.cipher
+                .encrypt_record(RECORD_ALERT, &[1, 0], &mut this.pending)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
         if let Poll::Pending = this.poll_drain_pending(cx)? {
             return Poll::Pending;
         }

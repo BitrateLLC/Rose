@@ -13,7 +13,8 @@ BIN_PATH="${INSTALL_DIR}/rose"
 SYMLINK_PATH="/usr/local/bin/rose"
 CONFIG_FILE="${INSTALL_DIR}/config.json"
 AGENT_CONFIG_FILE="${INSTALL_DIR}/agent.json"
-SNAPSHOT_FILE="${INSTALL_DIR}/snapshot.json"
+STATE_DIR="${INSTALL_DIR}/state"
+SNAPSHOT_FILE="${STATE_DIR}/snapshot.json"
 SERVICE_NAME="rose"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 MIN_GLIBC_MAJOR=2
@@ -138,7 +139,8 @@ update_install_paths() {
   BIN_PATH="${INSTALL_DIR}/rose"
   CONFIG_FILE="${INSTALL_DIR}/config.json"
   AGENT_CONFIG_FILE="${INSTALL_DIR}/agent.json"
-  SNAPSHOT_FILE="${INSTALL_DIR}/snapshot.json"
+  STATE_DIR="${INSTALL_DIR}/state"
+  SNAPSHOT_FILE="${STATE_DIR}/snapshot.json"
 }
 
 parse_args() {
@@ -454,12 +456,13 @@ verify_sha256() {
     actual="$(sha256sum "${archive}" | awk '{print $1}')"
   elif need_cmd shasum; then
     actual="$(shasum -a 256 "${archive}" | awk '{print $1}')"
+  elif need_cmd openssl; then
+    actual="$(openssl dgst -sha256 "${archive}" | awk '{print $NF}')"
   else
-    warn "Neither 'sha256sum' nor 'shasum' found; skipping checksum verification."
-    return
+    die "No SHA256 tool found ('sha256sum', 'shasum', or 'openssl' is required to verify release integrity)."
   fi
 
-  if [[ "${actual}" != "${expected}" ]]; then
+  if [[ "${actual,,}" != "${expected,,}" ]]; then
     die "SHA256 mismatch for ${archive_name}: expected ${expected}, got ${actual}"
   fi
   ok "SHA256 verified: ${archive_name}"
@@ -497,7 +500,7 @@ download_release() {
   elif http_get "${base_url}/${archive_name}.sha256" "${sums_path}" 2>/dev/null; then
     verify_sha256 "${archive_path}" "${sums_path}"
   else
-    warn "Checksum file not found in release ${VERSION}; continuing without SHA256 verification."
+    die "Failed to download SHA256 checksum manifest for release ${VERSION}; aborting installation."
   fi
 
   DOWNLOADED_ARCHIVE="${archive_path}"
@@ -576,14 +579,56 @@ EOF
   ok "Wrote systemd unit: ${SERVICE_FILE} (Mode=${MODE}, User=${RUN_USER}, Group=${RUN_GROUP})"
 }
 
-rollback_binary() {
+replace_literal_in_file() {
+  local file="$1"
+  local find_str="$2"
+  local repl_str="$3"
+  local out_tmp="${TMP_DIR}/literal_replace.tmp"
+  FIND_STR="${find_str}" REPL_STR="${repl_str}" awk '
+    BEGIN { f = ENVIRON["FIND_STR"]; r = ENVIRON["REPL_STR"]; fl = length(f); }
+    {
+      line = $0; out = "";
+      while (fl > 0 && (i = index(line, f)) > 0) {
+        out = out substr(line, 1, i - 1) r;
+        line = substr(line, i + fl);
+      }
+      print out line;
+    }
+  ' "${file}" > "${out_tmp}"
+  mv -f "${out_tmp}" "${file}"
+}
+
+rollback_upgrade() {
   local is_upgrade="$1"
   local backup_bin="$2"
-  if [[ "${is_upgrade}" -eq 1 && -n "${backup_bin}" && -f "${backup_bin}" ]]; then
-    warn "Rolling back to previous rose binary..."
-    install -m 0755 "${backup_bin}" "${BIN_PATH}.rollback"
-    chown "${RUN_USER}:${RUN_GROUP}" "${BIN_PATH}.rollback"
+  local backup_service="${3:-}"
+  local backup_agent="${4:-}"
+  local was_active="${5:-0}"
+  local orig_dir_owner="${6:-}"
+  if [[ "${is_upgrade}" -ne 1 ]]; then
+    return
+  fi
+  warn "Rolling back previous Rose installation..."
+  if [[ -n "${backup_bin}" && -f "${backup_bin}" ]]; then
+    install -o root -g root -m 0755 "${backup_bin}" "${BIN_PATH}.rollback"
     mv -f "${BIN_PATH}.rollback" "${BIN_PATH}"
+  fi
+  if [[ -n "${backup_agent}" && -f "${backup_agent}" ]]; then
+    install -o root -g "${RUN_GROUP}" -m 0640 "${backup_agent}" "${AGENT_CONFIG_FILE}.rollback"
+    mv -f "${AGENT_CONFIG_FILE}.rollback" "${AGENT_CONFIG_FILE}"
+  fi
+  if [[ -n "${orig_dir_owner}" && -d "${INSTALL_DIR}" ]]; then
+    chown "${orig_dir_owner}" "${INSTALL_DIR}" 2>/dev/null || true
+  fi
+  if [[ -n "${backup_service}" && -f "${backup_service}" ]]; then
+    install -o root -g root -m 0644 "${backup_service}" "${SERVICE_FILE}.rollback"
+    mv -f "${SERVICE_FILE}.rollback" "${SERVICE_FILE}"
+    if has_systemd; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "${was_active}" -eq 1 ]] && has_systemd; then
+    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
   fi
 }
 
@@ -618,22 +663,42 @@ do_install() {
   found_example="$(find "${extract_dir}" -maxdepth 3 -type f -name "config.example.json" | head -n 1 || true)"
   found_agent_example="$(find "${extract_dir}" -maxdepth 3 -type f -name "agent.example.json" | head -n 1 || true)"
 
-  # Backup existing binary for rollback on failure
+  # Backup existing binary, unit, directory owner, and agent config for full transactional rollback on failure
   local backup_bin=""
+  local backup_service=""
+  local backup_agent=""
+  local orig_dir_owner=""
+  local was_active=0
   local is_upgrade=0
+  local migrated_legacy_snapshot=0
   if [[ -x "${BIN_PATH}" ]]; then
     is_upgrade=1
     backup_bin="${TMP_DIR}/rose.backup"
     cp -p "${BIN_PATH}" "${backup_bin}"
+    if [[ -d "${INSTALL_DIR}" ]]; then
+      orig_dir_owner="$(stat -c '%u:%g' "${INSTALL_DIR}" 2>/dev/null || true)"
+    fi
+    if [[ -f "${SERVICE_FILE}" ]]; then
+      backup_service="${TMP_DIR}/rose.service.backup"
+      cp -p "${SERVICE_FILE}" "${backup_service}"
+    fi
+    if [[ -f "${AGENT_CONFIG_FILE}" ]]; then
+      backup_agent="${TMP_DIR}/agent.json.backup"
+      cp -p "${AGENT_CONFIG_FILE}" "${backup_agent}"
+    fi
+    if has_systemd && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+      was_active=1
+    fi
     info "Existing installation detected; performing in-place upgrade."
   fi
 
+  # Keep install directory and binary owned by root:root (0755) so non-root service accounts
+  # cannot replace the binary invoked by root-run maintenance commands.
   mkdir -p "${INSTALL_DIR}"
-  chown "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}"
+  chown root:root "${INSTALL_DIR}"
   chmod 0755 "${INSTALL_DIR}"
 
-  install -m 0755 "${found_bin}" "${BIN_PATH}.new"
-  chown "${RUN_USER}:${RUN_GROUP}" "${BIN_PATH}.new"
+  install -o root -g root -m 0755 "${found_bin}" "${BIN_PATH}.new"
   mv -f "${BIN_PATH}.new" "${BIN_PATH}"
   ok "Installed binary: ${BIN_PATH} ($("${BIN_PATH}" --version 2>/dev/null || echo 'unknown'))"
 
@@ -644,49 +709,69 @@ do_install() {
   fi
 
   if [[ -n "${found_example}" ]]; then
-    install -m 0640 "${found_example}" "${INSTALL_DIR}/config.example.json"
-    chown "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}/config.example.json"
+    install -o root -g "${RUN_GROUP}" -m 0640 "${found_example}" "${INSTALL_DIR}/config.example.json"
   fi
   if [[ -n "${found_agent_example}" ]]; then
-    install -m 0640 "${found_agent_example}" "${INSTALL_DIR}/agent.example.json"
-    chown "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}/agent.example.json"
+    install -o root -g "${RUN_GROUP}" -m 0640 "${found_agent_example}" "${INSTALL_DIR}/agent.example.json"
   fi
 
   local created_default_config=0
   local created_placeholder_agent_config=0
 
   if [[ "${MODE}" == "agent" ]]; then
+    # Dedicated writable state directory for agent snapshots (0750, owned by service account).
+    mkdir -p "${STATE_DIR}"
+    chown "${RUN_USER}:${RUN_GROUP}" "${STATE_DIR}"
+    chmod 0750 "${STATE_DIR}"
+    # Copy legacy snapshot into STATE_DIR first; only delete the legacy file AFTER upgrade/restart succeeds.
+    if [[ -f "${INSTALL_DIR}/snapshot.json" && ! -f "${SNAPSHOT_FILE}" ]]; then
+      install -o "${RUN_USER}" -g "${RUN_GROUP}" -m 0600 "${INSTALL_DIR}/snapshot.json" "${SNAPSHOT_FILE}"
+      migrated_legacy_snapshot=1
+    elif [[ -f "${SNAPSHOT_FILE}" ]]; then
+      chown "${RUN_USER}:${RUN_GROUP}" "${SNAPSHOT_FILE}"
+      chmod 0600 "${SNAPSHOT_FILE}"
+    fi
+
     # Verify the installed binary actually includes the `agent` feature (avoid SIGPIPE under pipefail).
     local help_out
     help_out="$("${BIN_PATH}" --help 2>/dev/null || true)"
     if [[ "${help_out}" != *"standalone|agent"* ]]; then
-      rollback_binary "${is_upgrade}" "${backup_bin}"
+      rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"
       die "Installed rose binary was built without the 'agent' feature (standalone-only). Use the full release archive for agent mode."
     fi
 
     if [[ -n "${PANEL_URL}" || -n "${MACHINE_ID}" || -n "${PANEL_TOKEN}" ]]; then
-      [[ -n "${PANEL_URL}" ]]   || { rollback_binary "${is_upgrade}" "${backup_bin}"; die "Agent mode setup requires --panel-url when writing agent.json."; }
-      [[ -n "${MACHINE_ID}" ]]  || { rollback_binary "${is_upgrade}" "${backup_bin}"; die "Agent mode setup requires --machine-id when writing agent.json."; }
-      [[ -n "${PANEL_TOKEN}" ]] || { rollback_binary "${is_upgrade}" "${backup_bin}"; die "Agent mode setup requires --token when writing agent.json."; }
+      [[ -n "${PANEL_URL}" ]]   || { rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"; die "Agent mode setup requires --panel-url when writing agent.json."; }
+      [[ -n "${MACHINE_ID}" ]]  || { rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"; die "Agent mode setup requires --machine-id when writing agent.json."; }
+      [[ -n "${PANEL_TOKEN}" ]] || { rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"; die "Agent mode setup requires --token when writing agent.json."; }
       # Stage & validate into a temp file BEFORE overwriting any existing working agent.json.
       local staged_agent="${TMP_DIR}/agent.json.new"
       local check_out=""
       write_agent_config_to "${staged_agent}" "${PANEL_URL}" "${MACHINE_ID}" "${PANEL_TOKEN}"
       if ! check_out="$("${BIN_PATH}" check -m agent -c "${staged_agent}" 2>&1)"; then
         [[ -n "${check_out}" ]] && err "${check_out}"
-        rollback_binary "${is_upgrade}" "${backup_bin}"
+        rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"
         die "Agent configuration check failed; existing ${AGENT_CONFIG_FILE} was left untouched."
       fi
-      install -m 0640 "${staged_agent}" "${AGENT_CONFIG_FILE}.new"
-      chown "${RUN_USER}:${RUN_GROUP}" "${AGENT_CONFIG_FILE}.new"
+      install -o root -g "${RUN_GROUP}" -m 0640 "${staged_agent}" "${AGENT_CONFIG_FILE}.new"
       mv -f "${AGENT_CONFIG_FILE}.new" "${AGENT_CONFIG_FILE}"
       ok "Validated and wrote agent configuration: ${AGENT_CONFIG_FILE} (snapshot: ${SNAPSHOT_FILE})"
     elif [[ -f "${AGENT_CONFIG_FILE}" ]]; then
       info "Preserving existing agent config: ${AGENT_CONFIG_FILE}"
+      # Migrate legacy snapshot_path pointing at root-owned INSTALL_DIR to writable STATE_DIR
+      # using literal replacement (safe for any path characters like '.', '&', '|', '\').
+      local legacy_snap_esc new_snap_esc
+      legacy_snap_esc="$(json_escape "${INSTALL_DIR}/snapshot.json")"
+      new_snap_esc="$(json_escape "${SNAPSHOT_FILE}")"
+      if grep -Fq "\"${legacy_snap_esc}\"" "${AGENT_CONFIG_FILE}"; then
+        replace_literal_in_file "${AGENT_CONFIG_FILE}" "\"${legacy_snap_esc}\"" "\"${new_snap_esc}\""
+        chown root:"${RUN_GROUP}" "${AGENT_CONFIG_FILE}"
+        chmod 0640 "${AGENT_CONFIG_FILE}"
+      fi
       local check_out=""
       if ! check_out="$("${BIN_PATH}" check -m agent -c "${AGENT_CONFIG_FILE}" 2>&1)"; then
         [[ -n "${check_out}" ]] && err "${check_out}"
-        rollback_binary "${is_upgrade}" "${backup_bin}"
+        rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"
         die "Agent configuration check failed for ${AGENT_CONFIG_FILE}. Fix the config and re-run."
       fi
       ok "Agent configuration validated."
@@ -697,8 +782,7 @@ do_install() {
         "wss://panel.example.com/api/v1/agent/ws" \
         "node-01" \
         "replace-with-machine-secret-token"
-      install -m 0640 "${staged_agent}" "${AGENT_CONFIG_FILE}.new"
-      chown "${RUN_USER}:${RUN_GROUP}" "${AGENT_CONFIG_FILE}.new"
+      install -o root -g "${RUN_GROUP}" -m 0640 "${staged_agent}" "${AGENT_CONFIG_FILE}.new"
       mv -f "${AGENT_CONFIG_FILE}.new" "${AGENT_CONFIG_FILE}"
       created_placeholder_agent_config=1
       warn "Created template agent config: ${AGENT_CONFIG_FILE}"
@@ -720,7 +804,7 @@ do_install() {
 }
 EOF
       chmod 0640 "${CONFIG_FILE}"
-      chown "${RUN_USER}:${RUN_GROUP}" "${CONFIG_FILE}"
+      chown root:"${RUN_GROUP}" "${CONFIG_FILE}"
       created_default_config=1
       ok "Created empty initial config (no exposed nodes): ${CONFIG_FILE}"
     else
@@ -732,7 +816,7 @@ EOF
       local check_out=""
       if ! check_out="$("${BIN_PATH}" check -m standalone -c "${CONFIG_FILE}" 2>&1)"; then
         [[ -n "${check_out}" ]] && err "${check_out}"
-        rollback_binary "${is_upgrade}" "${backup_bin}"
+        rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"
         die "Configuration check failed for ${CONFIG_FILE}. Fix the config and re-run."
       fi
       ok "Configuration validated."
@@ -748,13 +832,17 @@ EOF
     elif [[ "${created_placeholder_agent_config}" -eq 1 ]]; then
       info "Skipping service start until ${AGENT_CONFIG_FILE} is configured."
     else
-      systemctl restart "${SERVICE_NAME}"
+      local restart_ok=1
+      if ! systemctl restart "${SERVICE_NAME}"; then
+        restart_ok=0
+      fi
       sleep 1
-      if systemctl is-active --quiet "${SERVICE_NAME}"; then
+      if [[ "${restart_ok}" -eq 1 ]] && systemctl is-active --quiet "${SERVICE_NAME}"; then
         ok "Service '${SERVICE_NAME}' is active and running."
       else
         err "Service '${SERVICE_NAME}' failed to stay active. Recent logs:"
         journalctl -u "${SERVICE_NAME}" -n 30 --no-pager >&2 || true
+        rollback_upgrade "${is_upgrade}" "${backup_bin}" "${backup_service}" "${backup_agent}" "${was_active}" "${orig_dir_owner}"
         exit 1
       fi
     fi
@@ -765,6 +853,11 @@ EOF
     else
       info "Run manually with: ${BIN_PATH} run -m standalone -c ${CONFIG_FILE}"
     fi
+  fi
+
+  # Remove legacy root-dir snapshot only after upgrade & service restart have fully succeeded.
+  if [[ "${migrated_legacy_snapshot}" -eq 1 ]]; then
+    rm -f "${INSTALL_DIR}/snapshot.json" "${INSTALL_DIR}/snapshot.json.tmp"
   fi
 
   ok "Rose installation complete! (mode: ${MODE})"

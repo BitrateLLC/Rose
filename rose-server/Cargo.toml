@@ -44,6 +44,7 @@ rose-vless = { version = "0.1.0", path = "../rose-vless" }
 rose-vmess = { version = "0.1.0", path = "../rose-vmess" }
 rose-ws = { version = "0.1.0", path = "../rose-ws" }
 rose-xhttp = { version = "0.1.0", path = "../rose-xhttp" }
+sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]

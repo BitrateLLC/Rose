@@ -168,6 +168,24 @@ pub fn remove_rose_install_files(dir: &Path) -> Result<(Vec<String>, bool), Stri
             std::fs::remove_file(&path)
                 .map_err(|e| format!("failed to remove '{}': {e}", path.display()))?;
             removed.push(name);
+        } else if meta.is_dir() && name == "state" {
+            for state_file in ["snapshot.json", "snapshot.json.tmp"] {
+                let sp = path.join(state_file);
+                if let Ok(sm) = std::fs::symlink_metadata(&sp)
+                    && (sm.is_file() || sm.file_type().is_symlink())
+                {
+                    std::fs::remove_file(&sp)
+                        .map_err(|e| format!("failed to remove '{}': {e}", sp.display()))?;
+                    removed.push(format!("state/{state_file}"));
+                }
+            }
+            if std::fs::read_dir(&path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+                && std::fs::remove_dir(&path).is_ok()
+            {
+                removed.push("state".to_owned());
+            }
         }
     }
     let dir_removed = if std::fs::read_dir(dir)
@@ -390,31 +408,31 @@ fn resolve_latest_tag(repo: &str, tmp_dir: &Path) -> Result<String, String> {
     })
 }
 
-#[cfg(unix)]
-fn compute_file_sha256(path: &Path) -> Result<Option<String>, String> {
-    let out = if command_exists("sha256sum") {
-        std::process::Command::new("sha256sum")
-            .arg(path)
-            .output()
-            .map_err(|e| format!("failed to run sha256sum: {e}"))?
-    } else if command_exists("shasum") {
-        std::process::Command::new("shasum")
-            .args(["-a", "256"])
-            .arg(path)
-            .output()
-            .map_err(|e| format!("failed to run shasum: {e}"))?
-    } else {
-        return Ok(None);
-    };
-    if !out.status.success() {
-        return Err("checksum command returned non-zero status".to_owned());
+#[cfg(any(unix, test))]
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open '{}' for SHA256: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read '{}' for SHA256: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let digest = text
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "unexpected checksum command output".to_owned())?;
-    Ok(Some(digest.to_ascii_lowercase()))
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 #[cfg(unix)]
@@ -576,26 +594,26 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
         }
     }
 
-    // Verify SHA-256 checksum
+    // Verify SHA-256 checksum (fail closed if checksum manifest is missing/unreachable).
     let sums_path = tmp.path().join("SHA256SUMS.txt");
     let sums_ok = http_download(&format!("{base_url}/SHA256SUMS.txt"), &sums_path).is_ok()
         || http_download(&format!("{base_url}/{archive_name}.sha256"), &sums_path).is_ok();
-    if sums_ok {
-        let sums_raw = std::fs::read_to_string(&sums_path)
-            .map_err(|e| format!("failed to read checksum file: {e}"))?;
-        let expected = parse_sha256_entry(&sums_raw, &archive_name)
-            .ok_or_else(|| format!("checksum entry for '{archive_name}' not found"))?;
-        if let Some(actual) = compute_file_sha256(&archive_path)? {
-            if actual != expected {
-                return Err(format!(
-                    "SHA256 mismatch for {archive_name}: expected {expected}, got {actual}"
-                ));
-            }
-            println!("[INFO] SHA256 verified: {archive_name}");
-        }
-    } else {
-        eprintln!("[WARN] Checksum file not found in release {target_tag}; skipping verification.");
+    if !sums_ok {
+        return Err(format!(
+            "failed to download SHA256 checksum manifest for release {target_tag}; aborting upgrade"
+        ));
     }
+    let sums_raw = std::fs::read_to_string(&sums_path)
+        .map_err(|e| format!("failed to read checksum file: {e}"))?;
+    let expected = parse_sha256_entry(&sums_raw, &archive_name)
+        .ok_or_else(|| format!("checksum entry for '{archive_name}' not found"))?;
+    let actual = compute_file_sha256(&archive_path)?;
+    if actual != expected {
+        return Err(format!(
+            "SHA256 mismatch for {archive_name}: expected {expected}, got {actual}"
+        ));
+    }
+    println!("[INFO] SHA256 verified: {archive_name}");
 
     // Extract archive
     let extract_dir = tmp.path().join("extract");
@@ -618,10 +636,15 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("failed to create '{}': {e}", install_dir.display()))?;
 
-    // Preserve original uid:gid ownership if an existing binary is present
-    let orig_owner = std::fs::metadata(&bin_path)
+    // Capture original install_dir ownership so we can harden it to root:root (0755)
+    // and migrate legacy non-root agent snapshots into a dedicated writable `state/` dir.
+    let orig_dir_owner = std::fs::metadata(&install_dir)
         .ok()
         .map(|m| (m.uid(), m.gid()));
+
+    // Always keep the installed executable owned by root:root (0755) so a non-root
+    // service account can never replace the binary that root-run admin commands invoke.
+    let bin_owner = Some((0u32, 0u32));
 
     // Stage the new binary and run pre-flight `check` BEFORE overwriting `bin_path`!
     let staging_path = install_dir.join("rose.new");
@@ -629,7 +652,7 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
         .map_err(|e| format!("failed to stage new binary: {e}"))?;
     std::fs::set_permissions(&staging_path, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("failed to chmod staged binary: {e}"))?;
-    apply_owner(&staging_path, orig_owner);
+    apply_owner(&staging_path, bin_owner);
 
     let service_mode = std::fs::read_to_string(SERVICE_FILE)
         .ok()
@@ -698,7 +721,7 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
         }
     }
 
-    // Back up existing binary so we can still roll back if `systemctl restart` fails
+    // Back up existing binary (and agent.json if migrated) so we can roll back if restart fails.
     let backup_path = tmp.path().join("rose.backup");
     let had_backup = if bin_path.exists() {
         std::fs::copy(&bin_path, &backup_path)
@@ -707,6 +730,60 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     } else {
         false
     };
+
+    // Harden legacy non-root `install_dir` to root:root (0755) so the service account cannot
+    // delete/replace `/usr/local/bin/Rose/rose`, migrating legacy agent snapshots to `state/`.
+    let agent_backup_path = tmp.path().join("agent.json.backup");
+    let mut agent_migrated = false;
+    let mut legacy_snapshot_copied = false;
+    let legacy_snapshot = install_dir.join("snapshot.json");
+    if let Some((orig_uid, orig_gid)) = orig_dir_owner
+        && (orig_uid != 0 || orig_gid != 0)
+    {
+        if agent_file.exists() {
+            let state_dir = install_dir.join("state");
+            let new_snapshot = state_dir.join("snapshot.json");
+            if std::fs::create_dir_all(&state_dir).is_ok() {
+                let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o750));
+                apply_owner(&state_dir, Some((orig_uid, orig_gid)));
+                if legacy_snapshot.exists() && !new_snapshot.exists() {
+                    if std::fs::copy(&legacy_snapshot, &new_snapshot).is_ok() {
+                        let _ = std::fs::set_permissions(
+                            &new_snapshot,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                        apply_owner(&new_snapshot, Some((orig_uid, orig_gid)));
+                        legacy_snapshot_copied = true;
+                    }
+                }
+                if let Ok(raw_agent) = std::fs::read_to_string(&agent_file) {
+                    let old_pat = format!("\"{}\"", legacy_snapshot.display());
+                    let new_pat = format!("\"{}\"", new_snapshot.display());
+                    if raw_agent.contains(&old_pat) {
+                        let _ = std::fs::copy(&agent_file, &agent_backup_path);
+                        let updated = raw_agent.replace(&old_pat, &new_pat);
+                        let tmp_agent = install_dir.join("agent.json.new");
+                        if std::fs::write(&tmp_agent, updated).is_ok() {
+                            let _ = std::fs::set_permissions(
+                                &tmp_agent,
+                                std::fs::Permissions::from_mode(0o640),
+                            );
+                            apply_owner(&tmp_agent, Some((0, orig_gid)));
+                            if std::fs::rename(&tmp_agent, &agent_file).is_ok() {
+                                agent_migrated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        apply_owner(&install_dir, bin_owner);
+        let _ = std::fs::set_permissions(&install_dir, std::fs::Permissions::from_mode(0o755));
+        println!(
+            "[INFO] Hardened directory ownership to root:root (0755): {}",
+            install_dir.display()
+        );
+    }
 
     std::fs::rename(&staging_path, &bin_path)
         .map_err(|e| format!("failed to replace '{}': {e}", bin_path.display()))?;
@@ -731,8 +808,14 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
                     .status()
                     .is_ok_and(|s| s.success());
             if !stayed_active {
+                if agent_migrated && agent_backup_path.exists() {
+                    let _ = std::fs::copy(&agent_backup_path, &agent_file);
+                }
+                if orig_dir_owner.is_some_and(|(u, g)| u != 0 || g != 0) {
+                    apply_owner(&install_dir, orig_dir_owner);
+                }
                 if had_backup {
-                    rollback_upgrade(&backup_path, &bin_path, &install_dir, orig_owner, true);
+                    rollback_upgrade(&backup_path, &bin_path, &install_dir, bin_owner, true);
                 }
                 return Err(format!(
                     "service '{SERVICE_NAME}' failed to stay active after upgrade; rolled back to previous binary"
@@ -740,6 +823,11 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
             }
             println!("[INFO] Service '{SERVICE_NAME}' restarted and active.");
         }
+    }
+
+    if legacy_snapshot_copied {
+        let _ = std::fs::remove_file(&legacy_snapshot);
+        let _ = std::fs::remove_file(install_dir.join("snapshot.json.tmp"));
     }
 
     println!("[INFO] Rose upgrade complete!");
@@ -921,5 +1009,14 @@ mod tests {
             Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned())
         );
         assert_eq!(parse_sha256_entry(sums, "missing.tar.gz"), None);
+
+        let fpath = std::env::temp_dir().join(format!("rose-sha256-test-{}.bin", std::process::id()));
+        std::fs::write(&fpath, b"abc").unwrap();
+        let digest = compute_file_sha256(&fpath).unwrap();
+        let _ = std::fs::remove_file(&fpath);
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

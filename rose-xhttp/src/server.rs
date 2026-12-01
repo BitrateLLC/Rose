@@ -46,14 +46,18 @@ impl HttpSession {
         }
     }
 
-    fn mark_connected(&self) {
+    fn try_claim_downlink(&self) -> bool {
         let mut guard = self
             .is_connected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return false;
+        }
         *guard = true;
         drop(guard);
         self.connected.notify_waiters();
+        true
     }
 
     async fn wait_connected(&self) {
@@ -102,7 +106,7 @@ impl ServerState {
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(ttl) => {
-                    state.remove_session(&id);
+                    state.remove_session(&id, &session_for_reaper);
                     session_for_reaper.upload_queue.close();
                 }
                 _ = session_for_reaper.wait_connected() => {}
@@ -112,12 +116,17 @@ impl ServerState {
         session
     }
 
-    fn remove_session(&self, session_id: &str) {
+    fn remove_session(&self, session_id: &str, expected: &Arc<HttpSession>) {
         let mut map = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(session_id);
+        if map
+            .get(session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+        {
+            map.remove(session_id);
+        }
     }
 }
 
@@ -653,11 +662,16 @@ where
             );
         }
 
+        if let Some(session) = &current_session {
+            if !session.try_claim_downlink() {
+                return empty_response(StatusCode::CONFLICT, resp_headers);
+            }
+        }
+
         let (mut up_tx, up_rx) = tokio::io::duplex(DUPLEX_BUF_SIZE);
         let (down_tx, down_rx) = tokio::io::duplex(DUPLEX_BUF_SIZE);
 
         let (mode, session_opt, resp_body) = if let Some(session) = current_session {
-            session.mark_connected();
             let queue_for_pump = session.upload_queue.clone();
             tokio::spawn(async move {
                 while let Ok(Some(chunk)) = queue_for_pump.next_chunk().await {
@@ -671,9 +685,10 @@ where
 
             let state_for_drop = Arc::clone(&state);
             let id_for_drop = session_id.clone();
+            let session_for_drop = Arc::clone(&session);
             let queue_for_drop = session.upload_queue.clone();
             let body = DuplexBody::new(down_rx, move || {
-                state_for_drop.remove_session(&id_for_drop);
+                state_for_drop.remove_session(&id_for_drop, &session_for_drop);
                 queue_for_drop.close();
             });
 

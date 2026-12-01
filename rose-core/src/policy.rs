@@ -122,29 +122,55 @@ impl MeteredTcpStream {
     }
 }
 
+fn poll_rate_limit_gate(
+    sleep_slot: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    guard: Option<&Arc<SessionGuard>>,
+    is_uplink: bool,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    loop {
+        if let Some(sleep) = sleep_slot {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => *sleep_slot = None,
+            }
+        }
+        let Some(guard) = guard else {
+            return Poll::Ready(());
+        };
+        let delay = if is_uplink {
+            guard.hook.reserve_uplink(0)
+        } else {
+            guard.hook.reserve_downlink(0)
+        };
+        if delay.is_zero() {
+            return Poll::Ready(());
+        }
+        *sleep_slot = Some(Box::pin(tokio::time::sleep(delay)));
+    }
+}
+
 impl AsyncRead for MeteredTcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if let Some(sleep) = &mut self.read_sleep {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.read_sleep = None,
-            }
+        let this = self.as_mut().get_mut();
+        if poll_rate_limit_gate(&mut this.read_sleep, this.guard.as_ref(), false, cx).is_pending() {
+            return Poll::Pending;
         }
         let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &res {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0
-                && let Some(guard) = &self.guard
+                && let Some(guard) = &this.guard
             {
                 guard.hook.on_downlink(n as u64);
                 let delay = guard.hook.reserve_downlink(n);
                 if !delay.is_zero() {
-                    self.read_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                    this.read_sleep = Some(Box::pin(tokio::time::sleep(delay)));
                 }
             }
         }
@@ -158,21 +184,19 @@ impl AsyncWrite for MeteredTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(sleep) = &mut self.write_sleep {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.write_sleep = None,
-            }
+        let this = self.as_mut().get_mut();
+        if poll_rate_limit_gate(&mut this.write_sleep, this.guard.as_ref(), true, cx).is_pending() {
+            return Poll::Pending;
         }
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
-            && let Some(guard) = &self.guard
+            && let Some(guard) = &this.guard
         {
             guard.hook.on_uplink(*n as u64);
             let delay = guard.hook.reserve_uplink(*n);
             if !delay.is_zero() {
-                self.write_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                this.write_sleep = Some(Box::pin(tokio::time::sleep(delay)));
             }
         }
         res
@@ -200,23 +224,21 @@ impl AsyncRead for MeteredReadHalf {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if let Some(sleep) = &mut self.sleep {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.sleep = None,
-            }
+        let this = self.as_mut().get_mut();
+        if poll_rate_limit_gate(&mut this.sleep, this.guard.as_ref(), false, cx).is_pending() {
+            return Poll::Pending;
         }
         let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &res {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0
-                && let Some(guard) = &self.guard
+                && let Some(guard) = &this.guard
             {
                 guard.hook.on_downlink(n as u64);
                 let delay = guard.hook.reserve_downlink(n);
                 if !delay.is_zero() {
-                    self.sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                    this.sleep = Some(Box::pin(tokio::time::sleep(delay)));
                 }
             }
         }
@@ -237,21 +259,19 @@ impl AsyncWrite for MeteredWriteHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(sleep) = &mut self.sleep {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.sleep = None,
-            }
+        let this = self.as_mut().get_mut();
+        if poll_rate_limit_gate(&mut this.sleep, this.guard.as_ref(), true, cx).is_pending() {
+            return Poll::Pending;
         }
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
-            && let Some(guard) = &self.guard
+            && let Some(guard) = &this.guard
         {
             guard.hook.on_uplink(*n as u64);
             let delay = guard.hook.reserve_uplink(*n);
             if !delay.is_zero() {
-                self.sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                this.sleep = Some(Box::pin(tokio::time::sleep(delay)));
             }
         }
         res

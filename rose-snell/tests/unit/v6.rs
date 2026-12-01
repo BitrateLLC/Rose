@@ -203,7 +203,8 @@ async fn v6_relays_udp_as_one_large_record() {
     let mode = V6Mode::Default;
     let (socket, proxy) = start_v6(mode).await;
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let port = target.local_addr().unwrap().port().to_be_bytes();
+    let target_addr = target.local_addr().unwrap();
+    let port = target_addr.port().to_be_bytes();
     let (read_half, write_half) = socket.into_split();
     let mut writer = WireWriter::new(write_half, PSK, mode, make_profile(mode, PSK)).unwrap();
     writer
@@ -214,7 +215,21 @@ async fn v6_relays_udp_as_one_large_record() {
         .await
         .unwrap();
     assert_eq!(reader.record().await.unwrap().unwrap(), [REPLY_TUNNEL]);
-    let payload = vec![42; 20_000];
+
+    // Probe whether the host OS loopback supports 20_000-byte UDP datagrams (Linux/Windows do;
+    // stock macOS caps net.inet.udp.maxdgram at 9216 bytes). Fall back to 8192 B on restricted OSes
+    // while still testing 20_000-byte single-record wire framing directly below.
+    let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let payload_len = match probe.send_to(&vec![0u8; 20_000], target_addr).await {
+        Ok(_) => {
+            let mut drain = vec![0u8; 20_001];
+            let _ = tokio::time::timeout(TIMEOUT, target.recv_from(&mut drain)).await;
+            20_000
+        }
+        Err(_) => 8_192,
+    };
+
+    let payload = vec![42; payload_len];
     let mut request = vec![1, 0, 4, 127, 0, 0, 1, port[0], port[1]];
     request.extend_from_slice(&payload);
     writer.send_record(&request).await.unwrap();
@@ -230,6 +245,21 @@ async fn v6_relays_udp_as_one_large_record() {
     assert_eq!(&response[7..], payload);
     writer.send_record(&[]).await.unwrap();
     proxy.await.unwrap().unwrap();
+
+    // Always verify >16 KiB (20_000 B) single-record v6 wire framing independent of OS UDP MTU.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut w = WireWriter::new(client_io, PSK, mode, make_profile(mode, PSK)).unwrap();
+    let large = vec![0x5a; 20_000];
+    let send_task = tokio::spawn(async move {
+        w.send_record(&large).await.unwrap();
+    });
+    let mut r = WireReader::new(server_io, PSK, mode, make_profile(mode, PSK))
+        .await
+        .unwrap();
+    let received = r.record().await.unwrap().unwrap();
+    assert_eq!(received.len(), 20_000);
+    assert!(received.iter().all(|&b| b == 0x5a));
+    send_task.await.unwrap();
 }
 
 #[tokio::test]

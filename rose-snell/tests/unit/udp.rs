@@ -141,13 +141,16 @@ async fn full_cone_nat_reuses_source_port_and_accepts_other_sources() {
     let addr1 = target1.local_addr().unwrap();
     let addr2 = target2.local_addr().unwrap();
 
+    // Use a portable max_record cap (1024 B) well below macOS's default net.inet.udp.maxdgram
+    // (9216 B) so the oversized-datagram drop path is exercised reliably on all platforms.
+    const TEST_MAX_RECORD: usize = 1024;
     let (input, requests) = mpsc::unbounded_channel();
     let (output, mut replies) = mpsc::unbounded_channel();
     let worker = tokio::spawn(async move {
         let dialer = DefaultDialer::new(None);
         let ctx = empty_context();
         relay(
-            crate::protocol::MAX_PAYLOAD_LEN,
+            TEST_MAX_RECORD,
             false,
             &ctx,
             &dialer,
@@ -188,9 +191,10 @@ async fn full_cone_nat_reuses_source_port_and_accepts_other_sources() {
         expected_other
     );
 
-    // Oversized datagram is dropped without killing the tunnel; next reply still arrives.
+    // Oversized datagram (7-byte header + TEST_MAX_RECORD > TEST_MAX_RECORD) is dropped without
+    // killing the tunnel; next reply still arrives.
     target1
-        .send_to(&vec![0; crate::protocol::MAX_PAYLOAD_LEN], source1)
+        .send_to(&vec![0; TEST_MAX_RECORD], source1)
         .await
         .unwrap();
     target1.send_to(b"reply", source1).await.unwrap();

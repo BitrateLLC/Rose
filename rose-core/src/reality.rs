@@ -197,11 +197,8 @@ pub(crate) fn verify_client_hello(
     if !hello.supports_tls13 || hello.session_id.len() != 32 {
         return None;
     }
-    if !config.server_names.is_empty() {
-        let sni = hello.sni.as_deref()?;
-        if !config.server_names.iter().any(|allowed| allowed == sni) {
-            return None;
-        }
+    if !crate::tls::matches_server_names(&config.server_names, hello.sni.as_deref()) {
+        return None;
     }
     let client_x25519 = hello.x25519_key_share()?;
     let mut client_pub_bytes = [0u8; 32];

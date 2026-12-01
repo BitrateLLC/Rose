@@ -125,17 +125,26 @@ sudo rose uninstall    # 停止并删除 systemd 服务、软链及整个 /usr/l
 
 ### 2. 手动下载 Release 安装
 
-从 [GitHub Releases](../../releases) 下载 `rose-<version>-linux-{amd64,arm64}.tar.gz`（完整版）或 `rose-standalone-<version>-linux-{amd64,arm64}.tar.gz`（纯独立版），校验 `SHA256SUMS.txt` 后安装到 `/usr/local/bin/Rose`：
+从 [GitHub Releases](../../releases) 下载 `rose-<version>-linux-{amd64,arm64}.tar.gz`（完整版）或 `rose-standalone-<version>-linux-{amd64,arm64}.tar.gz`（纯独立版），校验 `SHA256SUMS.txt` 后安装到 `/usr/local/bin/Rose`（RHEL/Fedora/Arch 等发行版请将 `nogroup` 替换为 `nobody`）：
 
 ```bash
-sudo mkdir -p /usr/local/bin/Rose
+sudo install -d -o root -g root -m 0755 /usr/local/bin/Rose
 tar -xzf rose-*-linux-amd64.tar.gz
 cd rose-*-linux-amd64
 
-sudo install -m 0755 rose /usr/local/bin/Rose/rose
-sudo install -m 0640 config.example.json /usr/local/bin/Rose/config.json
-sudo install -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
-sudo install -m 0644 rose.service /etc/systemd/system/rose.service
+sudo install -o root -g root -m 0755 rose /usr/local/bin/Rose/rose
+sudo ln -sfn /usr/local/bin/Rose/rose /usr/local/bin/rose
+sudo install -o root -g nogroup -m 0640 config.example.json /usr/local/bin/Rose/config.example.json
+sudo install -o root -g nogroup -m 0640 config.example.json /usr/local/bin/Rose/config.json
+# 启动前请务必修改示例中的 UUID/密码/PSK 与监听地址！
+sudo ${EDITOR:-vi} /usr/local/bin/Rose/config.json
+
+# 仅完整版 Agent 模式需要（纯独立版压缩包不含 agent.example.json）：
+# sudo install -d -o nobody -g nogroup -m 0750 /usr/local/bin/Rose/state
+# sudo install -o root -g nogroup -m 0640 agent.example.json /usr/local/bin/Rose/agent.json
+# sudo ${EDITOR:-vi} /usr/local/bin/Rose/agent.json
+
+sudo install -o root -g root -m 0644 rose.service /etc/systemd/system/rose.service
 ```
 
 ### 3. 手动 CLI 启动
@@ -202,10 +211,10 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 
 ## CI 与发布
 
-两条工作流均仅在推送 `v*` 标签（或手动 `workflow_dispatch`）时触发，推送到 `main` 分支不会自动触发 CI。
+推送到 `main` 分支不会自动触发 CI；`release.yml` 在推送 `v*` 标签（或手动 `workflow_dispatch`）时自动执行全量测试并发布，`ci.yml` 可随时通过 `workflow_dispatch` 手动触发。
 
-- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：校验纯 Rust 零 C 依赖约束，在 `RUSTFLAGS="-D warnings"` 下运行 `rose-core`、`rose-runtime`、`rose-agent` 与 `rose-server`（独立版 & 完整版）全量测试，并验证 Linux `amd64` / `arm64` 双版本编译。
-- [`.github/workflows/release.yml`](./.github/workflows/release.yml)：每次打 `v*` 标签自动构建并发布以下 4 个 Linux 成品压缩包（含 ELF 架构校验、OpenSSL 零依赖检查与 `SHA256SUMS.txt`）：
+- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：校验纯 Rust 零 C 依赖约束，在 `RUSTFLAGS="-D warnings"` 下运行全部 29 个 crate（核心、运行时、Agent、服务端独立版/完整版及全部协议与传输 crate）的测试，并验证 Linux `amd64` / `arm64` 双版本编译。
+- [`.github/workflows/release.yml`](./.github/workflows/release.yml)：每次打 `v*` 标签先运行全部 29 个 crate 测试，再构建并发布以下 4 个 Linux 成品压缩包（含 ELF 架构校验、OpenSSL 零依赖检查与 `SHA256SUMS.txt`）：
   - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz`（完整版：同时支持独立模式与面板 Agent 模式）
   - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz`（纯独立版：`--no-default-features`，编译期完全裁剪 `rose-agent`）
 

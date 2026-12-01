@@ -3,7 +3,7 @@
   "machine_id": "hk-01",
   "token": "replace-with-machine-secret-token",
   "report_interval_secs": 30,
-  "snapshot_path": "/usr/local/bin/Rose/snapshot.json",
+  "snapshot_path": "/usr/local/bin/Rose/state/snapshot.json",
   "ca_cert_path": null,
   "insecure_skip_verify": false
 }

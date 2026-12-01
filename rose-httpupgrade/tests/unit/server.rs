@@ -94,7 +94,7 @@ async fn httpupgrade_over_builtin_tls13() {
     let signing_key = SigningKey::from_bytes(&[0x41; 32]);
     let ed_pub = signing_key.verifying_key().to_bytes();
     let tls_cfg = TlsConfig {
-        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&signing_key)],
         signing_key: ServerSigningKey::Ed25519(signing_key),
         alpn: vec!["http/1.1".into()],
         server_names: vec!["up.example.com".into()],

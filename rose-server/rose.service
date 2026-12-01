@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=nobody
+# Note: use Group=nobody on RHEL/Rocky/Alma/Fedora/Arch where `nogroup` does not exist.
 Group=nogroup
 WorkingDirectory=/usr/local/bin/Rose
 AmbientCapabilities=CAP_NET_BIND_SERVICE

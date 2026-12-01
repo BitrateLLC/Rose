@@ -262,123 +262,126 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     let (reply_tx, mut reply_rx) = mpsc::channel::<ReplyPacket>(REPLY_CHANNEL_CAPACITY);
-    let mut sessions: HashMap<u16, SessionState> = HashMap::new();
-    let mut sockets: HashMap<(SocketKey, bool), BoundSocket> = HashMap::new();
 
-    loop {
-        tokio::select! {
-            frame_res = read_frame(&mut reader) => {
-                let Some(frame) = frame_res? else {
-                    break;
-                };
-                match frame.status {
-                    SessionStatus::New => {
-                        if frame.network != Some(Network::Udp) {
-                            return Err(Error::UnsupportedXudpNetwork(
-                                frame.network.map_or(0, Network::as_byte),
-                            ));
+    let upload_fut = async {
+        let mut sessions: HashMap<u16, SessionState> = HashMap::new();
+        let mut sockets: HashMap<(SocketKey, bool), BoundSocket> = HashMap::new();
+        while let Some(frame) = read_frame(&mut reader).await? {
+            match frame.status {
+                SessionStatus::New => {
+                    if frame.network != Some(Network::Udp) {
+                        return Err(Error::UnsupportedXudpNetwork(
+                            frame.network.map_or(0, Network::as_byte),
+                        ));
+                    }
+                    let socket_key = match frame.global_id {
+                        Some(gid) => SocketKey::GlobalId(gid),
+                        None => SocketKey::SessionId(frame.session_id),
+                    };
+                    let destination = frame.destination.clone();
+                    sessions.insert(
+                        frame.session_id,
+                        SessionState {
+                            default_destination: destination.clone(),
+                            socket_key: socket_key.clone(),
+                        },
+                    );
+                    if frame.option & OPTION_DATA != 0 {
+                        if let Some(dest) = destination {
+                            send_xudp_datagram(
+                                context,
+                                dialer,
+                                &mut sockets,
+                                &reply_tx,
+                                socket_key,
+                                frame.session_id,
+                                &dest,
+                                &frame.payload,
+                            )
+                            .await;
                         }
+                    }
+                }
+                SessionStatus::Keep => {
+                    if let Some(net) = frame.network {
+                        if net != Network::Udp {
+                            return Err(Error::UnsupportedXudpNetwork(net.as_byte()));
+                        }
+                    }
+                    let entry = sessions.entry(frame.session_id).or_insert_with(|| {
                         let socket_key = match frame.global_id {
                             Some(gid) => SocketKey::GlobalId(gid),
                             None => SocketKey::SessionId(frame.session_id),
                         };
-                        let destination = frame.destination.clone();
-                        sessions.insert(
-                            frame.session_id,
-                            SessionState {
-                                default_destination: destination.clone(),
-                                socket_key: socket_key.clone(),
-                            },
-                        );
-                        if frame.option & OPTION_DATA != 0 {
-                            if let Some(dest) = destination {
-                                send_xudp_datagram(
-                                    context,
-                                    dialer,
-                                    &mut sockets,
-                                    &reply_tx,
-                                    socket_key,
-                                    frame.session_id,
-                                    &dest,
-                                    &frame.payload,
-                                )
-                                .await;
-                            }
+                        SessionState {
+                            default_destination: frame.destination.clone(),
+                            socket_key,
                         }
+                    });
+                    if let Some(gid) = frame.global_id {
+                        entry.socket_key = SocketKey::GlobalId(gid);
                     }
-                    SessionStatus::Keep => {
-                        if let Some(net) = frame.network {
-                            if net != Network::Udp {
-                                return Err(Error::UnsupportedXudpNetwork(net.as_byte()));
-                            }
-                        }
-                        let entry = sessions.entry(frame.session_id).or_insert_with(|| {
-                            let socket_key = match frame.global_id {
-                                Some(gid) => SocketKey::GlobalId(gid),
-                                None => SocketKey::SessionId(frame.session_id),
-                            };
-                            SessionState {
-                                default_destination: frame.destination.clone(),
+                    let target_dest = frame
+                        .destination
+                        .clone()
+                        .or_else(|| entry.default_destination.clone());
+                    let socket_key = entry.socket_key.clone();
+                    if frame.option & OPTION_DATA != 0 {
+                        if let Some(dest) = target_dest {
+                            send_xudp_datagram(
+                                context,
+                                dialer,
+                                &mut sockets,
+                                &reply_tx,
                                 socket_key,
-                            }
-                        });
-                        if let Some(gid) = frame.global_id {
-                            entry.socket_key = SocketKey::GlobalId(gid);
-                        }
-                        let target_dest = frame
-                            .destination
-                            .clone()
-                            .or_else(|| entry.default_destination.clone());
-                        let socket_key = entry.socket_key.clone();
-                        if frame.option & OPTION_DATA != 0 {
-                            if let Some(dest) = target_dest {
-                                send_xudp_datagram(
-                                    context,
-                                    dialer,
-                                    &mut sockets,
-                                    &reply_tx,
-                                    socket_key,
-                                    frame.session_id,
-                                    &dest,
-                                    &frame.payload,
-                                )
-                                .await;
-                            }
+                                frame.session_id,
+                                &dest,
+                                &frame.payload,
+                            )
+                            .await;
                         }
                     }
-                    SessionStatus::End => {
-                        if let Some(removed) = sessions.remove(&frame.session_id) {
-                            let still_used = sessions
-                                .values()
-                                .any(|s| s.socket_key == removed.socket_key);
-                            if !still_used {
-                                sockets.remove(&(removed.socket_key.clone(), false));
-                                sockets.remove(&(removed.socket_key, true));
-                            }
-                        }
-                    }
-                    SessionStatus::KeepAlive => {}
                 }
-            }
-            Some(reply) = reply_rx.recv() => {
-                dialer.record_udp(context, 0, reply.payload.len() as u64);
-                let frame = Frame {
-                    session_id: reply.session_id,
-                    status: SessionStatus::Keep,
-                    option: OPTION_DATA,
-                    network: Some(Network::Udp),
-                    destination: Some(Destination::from(reply.source)),
-                    global_id: None,
-                    payload: reply.payload,
-                };
-                write_frame(&mut writer, &frame).await?;
-                writer.flush().await?;
+                SessionStatus::End => {
+                    if let Some(removed) = sessions.remove(&frame.session_id) {
+                        let still_used = sessions
+                            .values()
+                            .any(|s| s.socket_key == removed.socket_key);
+                        if !still_used {
+                            sockets.remove(&(removed.socket_key.clone(), false));
+                            sockets.remove(&(removed.socket_key, true));
+                        }
+                    }
+                }
+                SessionStatus::KeepAlive => {}
             }
         }
-    }
+        // Dropping `sockets` aborts all per-socket receive tasks automatically.
+        Ok::<(), Error>(())
+    };
 
-    // Dropping `sockets` aborts all per-socket receive tasks automatically.
-    Ok(())
+    let download_fut = async {
+        while let Some(reply) = reply_rx.recv().await {
+            dialer.record_udp(context, 0, reply.payload.len() as u64);
+            let frame = Frame {
+                session_id: reply.session_id,
+                status: SessionStatus::Keep,
+                option: OPTION_DATA,
+                network: Some(Network::Udp),
+                destination: Some(Destination::from(reply.source)),
+                global_id: None,
+                payload: reply.payload,
+            };
+            write_frame(&mut writer, &frame).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), Error>(())
+    };
+
+    tokio::select! {
+        res = upload_fut => res,
+        res = download_fut => res,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

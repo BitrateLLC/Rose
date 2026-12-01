@@ -100,7 +100,7 @@ async fn https_proxy_connect_over_tls13() {
     let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]);
     let ed_pub = ed_key.verifying_key().to_bytes();
     let tls_cfg = rose_core::TlsConfig {
-        certificate_chain: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&ed_key)],
         signing_key: rose_core::ServerSigningKey::Ed25519(ed_key),
         alpn: vec!["http/1.1".into()],
         server_names: vec!["proxy.example.com".into()],

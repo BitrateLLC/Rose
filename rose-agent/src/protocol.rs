@@ -161,6 +161,7 @@ impl DesiredState {
 pub enum AgentMessage {
     Hello {
         machine_id: String,
+        boot_id: String,
         version: String,
         current_revision: u64,
         os: &'static str,
@@ -169,6 +170,7 @@ pub enum AgentMessage {
     },
     ReportMetrics {
         batch_id: u64,
+        boot_id: String,
         timestamp: u64,
         current_revision: u64,
         system: SystemStats,
@@ -181,6 +183,7 @@ impl AgentMessage {
         match self {
             Self::Hello {
                 machine_id,
+                boot_id,
                 version,
                 current_revision,
                 os,
@@ -231,6 +234,7 @@ impl AgentMessage {
                 obj([
                     ("type", JsonValue::String("hello".into())),
                     ("machine_id", JsonValue::String(machine_id.clone())),
+                    ("boot_id", JsonValue::String(boot_id.clone())),
                     ("version", JsonValue::String(version.clone())),
                     ("current_revision", JsonValue::UInt(*current_revision)),
                     ("os", JsonValue::String((*os).into())),
@@ -260,6 +264,7 @@ impl AgentMessage {
 
             Self::ReportMetrics {
                 batch_id,
+                boot_id,
                 timestamp,
                 current_revision,
                 system,
@@ -376,6 +381,7 @@ impl AgentMessage {
                 obj([
                     ("type", JsonValue::String("report_metrics".into())),
                     ("batch_id", JsonValue::UInt(*batch_id)),
+                    ("boot_id", JsonValue::String(boot_id.clone())),
                     ("timestamp", JsonValue::UInt(*timestamp)),
                     ("current_revision", JsonValue::UInt(*current_revision)),
                     ("system", JsonValue::Object(sys_map)),

@@ -9,11 +9,22 @@ use crate::reconciler::Reconciler;
 use crate::telemetry::NodeMetricsDelta;
 use crate::traits::{ControlEvent, ControlPlane, DynamicRouterDialer};
 use rose_runtime::{Runtime, ShutdownSignal};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+/// Hard upper bound on unacknowledged in-flight traffic batches retained for
+/// exact `(boot_id, batch_id)` replay. If the panel stays connected without ACKing
+/// beyond this window, the oldest batch is folded into bounded `carry_flushed`.
+const MAX_PENDING_BATCHES: usize = 64;
+
+struct PendingBatch {
+    timestamp: u64,
+    current_revision: u64,
+    nodes: Vec<NodeMetricsDelta>,
+}
 
 /// Configuration for [`AgentRunner`].
 #[derive(Clone, Debug)]
@@ -77,7 +88,8 @@ impl AgentRunner {
         }
 
         let (events_tx, mut events_rx) = mpsc::channel::<ControlEvent>(64);
-        let (outbound_tx, outbound_rx) = mpsc::channel::<AgentMessage>(64);
+        // Reserve capacity for `Hello` + full `MAX_PENDING_BATCHES` replay + live traffic headroom.
+        let (outbound_tx, outbound_rx) = mpsc::channel::<AgentMessage>(MAX_PENDING_BATCHES + 64);
 
         // Give the provider its OWN shutdown signal so that during graceful shutdown
         // the runner can first enqueue the final metrics report, drop `outbound_tx`,
@@ -91,8 +103,9 @@ impl AgentRunner {
         });
 
         let mut has_connected = false;
+        let boot_id = generate_boot_id();
         let mut next_batch_id: u64 = 1;
-        let mut pending_batches: BTreeMap<u64, Vec<NodeMetricsDelta>> = BTreeMap::new();
+        let mut pending_batches: BTreeMap<u64, PendingBatch> = BTreeMap::new();
         let mut carry_flushed: BTreeMap<u64, NodeMetricsDelta> = BTreeMap::new();
         let mut report_timer = tokio::time::interval(self.config.report_interval);
         report_timer.tick().await; // skip immediate first tick
@@ -112,6 +125,7 @@ impl AgentRunner {
                             let batch_id = next_batch_id;
                             let msg = AgentMessage::ReportMetrics {
                                 batch_id,
+                                boot_id: boot_id.clone(),
                                 timestamp: unix_timestamp(),
                                 current_revision: reconciler.current_revision(),
                                 system: host_collector.collect(),
@@ -136,6 +150,7 @@ impl AgentRunner {
                     );
                     send_metrics_batch(
                         &outbound_tx,
+                        &boot_id,
                         &mut next_batch_id,
                         &mut pending_batches,
                         &mut carry_flushed,
@@ -151,22 +166,46 @@ impl AgentRunner {
                     match event {
                         ControlEvent::Connected => {
                             has_connected = true;
-                            // Roll back any unacked batches from before disconnect: live nodes
-                            // go back into their live counters, and deleted nodes return to
-                            // `carry_flushed` so ZERO traffic is lost across reconnects.
-                            for (_, unacked) in std::mem::take(&mut pending_batches) {
-                                let orphaned = reconciler.rollback_metrics_deltas(&unacked);
-                                merge_carry_deltas(&mut carry_flushed, orphaned);
-                            }
+                            host_collector.refresh_dynamic_host_info();
                             let hello = AgentMessage::Hello {
                                 machine_id: self.config.machine_id.clone(),
+                                boot_id: boot_id.clone(),
                                 version: self.config.version.clone(),
                                 current_revision: reconciler.current_revision(),
                                 os: std::env::consts::OS,
                                 arch: std::env::consts::ARCH,
                                 host_info: host_collector.host_info().clone(),
                             };
-                            let _ = outbound_tx.try_send(hello);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                outbound_tx.send(hello),
+                            )
+                            .await;
+                            // Replay unacked traffic batches with their ORIGINAL `(boot_id, batch_id)`
+                            // and payload so the panel can deduplicate already-committed batches after lost ACKs.
+                            // Sample host stats ONCE outside the loop to avoid repeated `/proc` reads.
+                            if !pending_batches.is_empty() {
+                                let system = host_collector.collect();
+                                for (&orig_batch_id, batch) in &pending_batches {
+                                    let replay = AgentMessage::ReportMetrics {
+                                        batch_id: orig_batch_id,
+                                        boot_id: boot_id.clone(),
+                                        timestamp: batch.timestamp,
+                                        current_revision: batch.current_revision,
+                                        system: system.clone(),
+                                        nodes: batch.nodes.clone(),
+                                    };
+                                    if tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        outbound_tx.send(replay),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         ControlEvent::SyncDesiredState(state) => {
                             let flushed = reconciler.apply_desired_state(state, true).await;
@@ -178,6 +217,7 @@ impl AgentRunner {
                             );
                             send_metrics_batch(
                                 &outbound_tx,
+                                &boot_id,
                                 &mut next_batch_id,
                                 &mut pending_batches,
                                 &mut carry_flushed,
@@ -206,6 +246,7 @@ impl AgentRunner {
                             );
                             send_metrics_batch(
                                 &outbound_tx,
+                                &boot_id,
                                 &mut next_batch_id,
                                 &mut pending_batches,
                                 &mut carry_flushed,
@@ -240,31 +281,100 @@ impl AgentRunner {
     }
 }
 
+fn batch_has_traffic(deltas: &[NodeMetricsDelta]) -> bool {
+    deltas.iter().any(|d| {
+        d.total_up > 0
+            || d.total_down > 0
+            || d.users.iter().any(|u| u.up > 0 || u.down > 0)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_metrics_batch(
     outbound_tx: &mpsc::Sender<AgentMessage>,
+    boot_id: &str,
     next_batch_id: &mut u64,
-    pending_batches: &mut BTreeMap<u64, Vec<NodeMetricsDelta>>,
+    pending_batches: &mut BTreeMap<u64, PendingBatch>,
     carry_flushed: &mut BTreeMap<u64, NodeMetricsDelta>,
     reconciler: &Reconciler,
     host_collector: &mut HostCollector,
     deltas: Vec<NodeMetricsDelta>,
 ) {
     let batch_id = *next_batch_id;
-    *next_batch_id += 1;
+    let timestamp = unix_timestamp();
+    let current_revision = reconciler.current_revision();
+    let has_traffic = batch_has_traffic(&deltas);
     let msg = AgentMessage::ReportMetrics {
         batch_id,
-        timestamp: unix_timestamp(),
-        current_revision: reconciler.current_revision(),
+        boot_id: boot_id.to_owned(),
+        timestamp,
+        current_revision,
         system: host_collector.collect(),
         nodes: deltas.clone(),
     };
     if outbound_tx.try_send(msg).is_ok() {
-        if !deltas.is_empty() {
-            pending_batches.insert(batch_id, deltas);
+        *next_batch_id += 1;
+        if has_traffic {
+            while pending_batches.len() >= MAX_PENDING_BATCHES {
+                if let Some((evicted_id, evicted)) = pending_batches.pop_first() {
+                    eprintln!(
+                        "rose-agent: unacked batch queue full ({MAX_PENDING_BATCHES}); folding batch {evicted_id} into carry buffer"
+                    );
+                    let orphaned = reconciler.rollback_metrics_deltas(&evicted.nodes);
+                    merge_carry_deltas(carry_flushed, orphaned);
+                }
+            }
+            pending_batches.insert(
+                batch_id,
+                PendingBatch {
+                    timestamp,
+                    current_revision,
+                    nodes: deltas,
+                },
+            );
         }
-    } else if !deltas.is_empty() {
+    } else if has_traffic {
         let orphaned = reconciler.rollback_metrics_deltas(&deltas);
         merge_carry_deltas(carry_flushed, orphaned);
+    }
+}
+
+fn generate_boot_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("b-{}-{}-{seq}", std::process::id(), nanos)
+}
+
+fn merge_user_deltas(
+    target: &mut Vec<crate::telemetry::UserTrafficDelta>,
+    incoming: Vec<crate::telemetry::UserTrafficDelta>,
+    zero_online_on_insert: bool,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let mut index: HashMap<String, usize> = target
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (u.user.clone(), i))
+        .collect();
+    for mut u in incoming {
+        if let Some(&idx) = index.get(&u.user) {
+            target[idx].up = target[idx].up.saturating_add(u.up);
+            target[idx].down = target[idx].down.saturating_add(u.down);
+        } else if !zero_online_on_insert || u.up > 0 || u.down > 0 {
+            if zero_online_on_insert {
+                u.active_conns = 0;
+                u.online_ips.clear();
+            }
+            index.insert(u.user.clone(), target.len());
+            target.push(u);
+        }
     }
 }
 
@@ -278,20 +388,20 @@ fn combine_live_and_carry_deltas(
     mut live: Vec<NodeMetricsDelta>,
     carry: &mut BTreeMap<u64, NodeMetricsDelta>,
 ) -> Vec<NodeMetricsDelta> {
+    if carry.is_empty() {
+        return live;
+    }
+    let live_index: HashMap<u64, usize> = live
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.node_id, i))
+        .collect();
     for (node_id, carried) in std::mem::take(carry) {
-        if let Some(active) = live.iter_mut().find(|d| d.node_id == node_id) {
+        if let Some(&idx) = live_index.get(&node_id) {
+            let active = &mut live[idx];
             active.total_up = active.total_up.saturating_add(carried.total_up);
             active.total_down = active.total_down.saturating_add(carried.total_down);
-            for mut u in carried.users {
-                if let Some(eu) = active.users.iter_mut().find(|x| x.user == u.user) {
-                    eu.up = eu.up.saturating_add(u.up);
-                    eu.down = eu.down.saturating_add(u.down);
-                } else if u.up > 0 || u.down > 0 {
-                    u.active_conns = 0;
-                    u.online_ips.clear();
-                    active.users.push(u);
-                }
-            }
+            merge_user_deltas(&mut active.users, carried.users, true);
         } else {
             live.push(carried);
         }
@@ -307,14 +417,7 @@ fn merge_carry_deltas(
         if let Some(existing) = carry.get_mut(&delta.node_id) {
             existing.total_up = existing.total_up.saturating_add(delta.total_up);
             existing.total_down = existing.total_down.saturating_add(delta.total_down);
-            for u in delta.users {
-                if let Some(eu) = existing.users.iter_mut().find(|x| x.user == u.user) {
-                    eu.up = eu.up.saturating_add(u.up);
-                    eu.down = eu.down.saturating_add(u.down);
-                } else {
-                    existing.users.push(u);
-                }
-            }
+            merge_user_deltas(&mut existing.users, delta.users, false);
         } else {
             carry.insert(delta.node_id, delta);
         }

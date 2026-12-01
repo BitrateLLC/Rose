@@ -17,15 +17,16 @@ fn base64url_and_pem_roundtrip() {
 async fn tls13_handshake_echo_and_sni_validation_across_suites() {
     let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
     let ed_pub = ed_key.verifying_key().to_bytes();
-    let cert_der = vec![0x30, 0x03, 0x01, 0x01, 0xff];
+    let cert_der = build_test_ed25519_cert(&ed_key);
 
     for suite_id in [0x1301u16, 0x1302, 0x1303] {
         let tls_cfg = TlsConfig {
             certificate_chain: vec![cert_der.clone()],
             signing_key: ServerSigningKey::Ed25519(ed_key.clone()),
             alpn: vec!["h2".into(), "http/1.1".into()],
-            server_names: vec!["node.example.com".into()],
+            server_names: vec![" Node.Example.COM ".into()],
         };
+        tls_cfg.validate().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -94,6 +95,125 @@ async fn tls13_handshake_echo_and_sni_validation_across_suites() {
         .unwrap();
     drop(tcp);
     assert!(matches!(srv.await.unwrap(), Err(Error::TlsHandshake(_))));
+}
+
+#[test]
+fn tls_validate_rejects_mismatched_key_and_cert() {
+    let key1 = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+    let key2 = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]);
+    let cert1 = build_test_ed25519_cert(&key1);
+
+    let ok_cfg = TlsConfig {
+        certificate_chain: vec![cert1.clone()],
+        signing_key: ServerSigningKey::Ed25519(key1),
+        alpn: Vec::new(),
+        server_names: Vec::new(),
+    };
+    assert!(ok_cfg.validate().is_ok());
+
+    let bad_cfg = TlsConfig {
+        certificate_chain: vec![cert1],
+        signing_key: ServerSigningKey::Ed25519(key2),
+        alpn: Vec::new(),
+        server_names: Vec::new(),
+    };
+    assert!(matches!(bad_cfg.validate(), Err(Error::InvalidTlsConfig(_))));
+}
+
+#[tokio::test]
+async fn tls13_shutdown_sends_close_notify_and_key_update_rotates_tx() {
+    let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
+    let ed_pub = ed_key.verifying_key().to_bytes();
+    let cert_der = build_test_ed25519_cert(&ed_key);
+    let tls_cfg = TlsConfig {
+        certificate_chain: vec![cert_der],
+        signing_key: ServerSigningKey::Ed25519(ed_key),
+        alpn: Vec::new(),
+        server_names: Vec::new(),
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut tls = server_handshake(conn, &tls_cfg).await.unwrap();
+        let mut req = [0u8; 4];
+        tls.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"ping");
+        tls.write_all(b"pong").await.unwrap();
+        tls.shutdown().await.unwrap();
+        // Further writes after shutdown must fail cleanly.
+        assert!(tls.write_all(b"late").await.is_err());
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let secret = StaticSecret::from([0x63; 32]);
+    let ch = build_client_hello_handshake(
+        &[0x12; 32],
+        &[0x34; 32],
+        &[0x1301],
+        "ku.example.com",
+        &[],
+        &X25519PublicKey::from(&secret).to_bytes(),
+    );
+    let mut client = client_handshake_for_test(tcp, &ch, &secret, Some(&ed_pub))
+        .await
+        .unwrap();
+
+    // Send KeyUpdate(update_requested = 1) followed by application data under the rotated key.
+    let mut ku_record = Vec::new();
+    client
+        .writer
+        .cipher
+        .encrypt_record(
+            RECORD_HANDSHAKE,
+            &[HANDSHAKE_KEY_UPDATE, 0x00, 0x00, 0x01, 0x01],
+            &mut ku_record,
+        )
+        .unwrap();
+    client.writer.inner.write_all(&ku_record).await.unwrap();
+    client.writer.cipher.update_traffic_secret();
+    client.writer.write_all(b"ping").await.unwrap();
+    client.writer.flush().await.unwrap();
+
+    // Read raw server records and verify server emitted:
+    // 1) KeyUpdate(0) under old TX key -> rotates server TX key
+    // 2) ApplicationData("pong") under rotated TX key
+    // 3) Alert(warning=1, close_notify=0) under rotated TX key
+    let mut seen_ku_resp = false;
+    let mut seen_pong = false;
+    let mut seen_close_notify = false;
+    loop {
+        let mut hdr = [0u8; 5];
+        if client.reader.inner.read_exact(&mut hdr).await.is_err() {
+            break;
+        }
+        let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        client.reader.inner.read_exact(&mut body).await.unwrap();
+        let (inner_type, pt) = client.reader.cipher.decrypt_record(&hdr, body).unwrap();
+        match inner_type {
+            RECORD_HANDSHAKE => {
+                assert_eq!(pt, vec![HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0]);
+                client.reader.cipher.update_traffic_secret();
+                seen_ku_resp = true;
+            }
+            RECORD_APPLICATION_DATA => {
+                assert!(seen_ku_resp, "KeyUpdate response must precede app data");
+                assert_eq!(pt, b"pong");
+                seen_pong = true;
+            }
+            RECORD_ALERT => {
+                assert_eq!(pt, vec![1, 0]);
+                seen_close_notify = true;
+            }
+            other => panic!("unexpected inner record type {other}"),
+        }
+    }
+    assert!(seen_ku_resp);
+    assert!(seen_pong);
+    assert!(seen_close_notify);
+    srv.await.unwrap();
 }
 
 #[test]

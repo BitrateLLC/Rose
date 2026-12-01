@@ -619,8 +619,29 @@ impl ShadowTlsServer {
         let mut server_rb = RecordBuffer::new();
         let mut server_hmac = HmacSha1::new(&password);
         let mut server_sent_any = false;
+        let mut pending_to_server: Vec<u8> = Vec::new();
+        let mut pending_to_server_pos: usize = 0;
+        let mut pending_to_client: Vec<u8> = Vec::new();
+        let mut pending_to_client_pos: usize = 0;
 
         let authed_initial = with_deadline(deadline, async {
+            async fn drain_pending<W: AsyncWrite + Unpin>(
+                writer: &mut W,
+                buf: &mut Vec<u8>,
+                pos: &mut usize,
+            ) -> Result<()> {
+                while *pos < buf.len() {
+                    let n = writer.write(&buf[*pos..]).await?;
+                    if n == 0 {
+                        return Err(Error::Io(io::Error::from(io::ErrorKind::WriteZero)));
+                    }
+                    *pos += n;
+                }
+                buf.clear();
+                *pos = 0;
+                Ok(())
+            }
+
             loop {
                 tokio::select! {
                     c_rec = client_rb.read_record(&mut client) => {
@@ -641,7 +662,11 @@ impl ShadowTlsServer {
                             }
                         }
                         // Either TLS 1.3 Finished or unauthenticated probe traffic -> forward verbatim
-                        write_tls_record(&mut hs_conn, &rec).await?;
+                        // using a cancel-safe buffer so timeout fallback never loses partial record tails.
+                        pending_to_server = rec.encode();
+                        pending_to_server_pos = 0;
+                        drain_pending(&mut hs_conn, &mut pending_to_server, &mut pending_to_server_pos).await?;
+                        hs_conn.flush().await?;
                     }
                     s_rec = server_rb.read_record(&mut hs_conn) => {
                         let rec = match s_rec {
@@ -654,7 +679,9 @@ impl ShadowTlsServer {
                         let encoded = rec.encode();
                         server_hmac.update(&encoded);
                         server_sent_any = true;
-                        client.write_all(&encoded).await?;
+                        pending_to_client = encoded;
+                        pending_to_client_pos = 0;
+                        drain_pending(&mut client, &mut pending_to_client, &mut pending_to_client_pos).await?;
                         client.flush().await?;
                     }
                 }
@@ -678,9 +705,12 @@ impl ShadowTlsServer {
             }
             Ok(None) => Ok(AcceptOutcome::FallbackHandled),
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
-                // Handshake auth window elapsed without authenticating -> continue transparent fallback
-                let c_rem = client_rb.take_remaining();
-                let s_rem = server_rb.take_remaining();
+                // Handshake auth window elapsed without authenticating -> continue transparent fallback,
+                // prepending any partially-written TLS record tails ahead of buffered read bytes.
+                let mut c_rem = pending_to_server[pending_to_server_pos..].to_vec();
+                c_rem.extend_from_slice(&client_rb.take_remaining());
+                let mut s_rem = pending_to_client[pending_to_client_pos..].to_vec();
+                s_rem.extend_from_slice(&server_rb.take_remaining());
                 relay_fallback(
                     &mut client,
                     &mut hs_conn,

@@ -283,6 +283,24 @@ impl HostCollector {
         &self.host_info
     }
 
+    /// Refreshes mutable host inventory fields (primary egress IPv4/IPv6 and Linux TCP
+    /// congestion control) before sending a new `Hello` after panel reconnect.
+    pub fn refresh_dynamic_host_info(&mut self) {
+        self.host_info.ipv4 = probe_primary_ipv4();
+        self.host_info.ipv6 = probe_primary_ipv6();
+        #[cfg(target_os = "linux")]
+        {
+            if read_file_into(&mut self.buf, "/proc/sys/net/ipv4/tcp_congestion_control") {
+                let cc = self.buf.trim();
+                self.host_info.tcp_cc = if cc.is_empty() {
+                    None
+                } else {
+                    Some(cc.to_owned())
+                };
+            }
+        }
+    }
+
     /// Collects current dynamic host metrics using cached baselines (zero `sleep()`).
     pub fn collect(&mut self) -> SystemStats {
         #[allow(unused_mut)]

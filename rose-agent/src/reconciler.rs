@@ -10,9 +10,10 @@ use crate::telemetry::{NodeMetrics, NodeMetricsDelta};
 use crate::traits::DynamicRouterDialer;
 use rose_core::Dialer;
 use rose_runtime::RuntimeHandle;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct ActiveNode {
     inbound_tags: Vec<String>,
@@ -27,6 +28,7 @@ pub struct Reconciler {
     runtime: RuntimeHandle,
     router: DynamicRouterDialer,
     nodes: BTreeMap<u64, ActiveNode>,
+    draining_metrics: Mutex<Vec<Arc<NodeMetrics>>>,
     desired: DesiredState,
     snapshot_path: Option<PathBuf>,
 }
@@ -41,6 +43,7 @@ impl Reconciler {
             runtime,
             router,
             nodes: BTreeMap::new(),
+            draining_metrics: Mutex::new(Vec::new()),
             desired: DesiredState::default(),
             snapshot_path,
         }
@@ -65,6 +68,9 @@ impl Reconciler {
         let raw = std::fs::read_to_string(&path)?;
         let val = json::parse(&raw).map_err(|e| Error::Config(format!("snapshot parse error: {e}")))?;
         let state = DesiredState::from_json(&val)?;
+        if let Some(routing_val) = &state.routing {
+            build_router(routing_val)?;
+        }
         let _ = self.apply_desired_state(state, false).await;
         Ok(true)
     }
@@ -89,10 +95,19 @@ impl Reconciler {
     ) -> Vec<NodeMetricsDelta> {
         let mut flushed = Vec::new();
 
-        // 1. Update global routing rules first (zero-downtime).
+        // 1. Validate & update global routing rules BEFORE mutating any nodes, desired state,
+        // or snapshot. If routing is invalid, atomically reject the entire desired-state sync
+        // so live nodes, routing, current_revision, and snapshot.json never diverge.
         if let Some(routing_val) = &state.routing {
-            if let Ok(router) = build_router(routing_val) {
-                self.router.replace(router);
+            match build_router(routing_val) {
+                Ok(router) => self.router.replace(router),
+                Err(err) => {
+                    eprintln!(
+                        "rose-agent: rejecting desired state rev {} due to invalid routing: {err}",
+                        state.revision
+                    );
+                    return Vec::new();
+                }
             }
         }
 
@@ -117,12 +132,28 @@ impl Reconciler {
             }
         }
 
-        // 3. Reconcile added, user-updated, and structurally-changed nodes.
+        // Snapshot currently live runtime inbound tags so nodes whose listener exited
+        // (e.g. transient port conflict) are automatically recreated on retry.
+        let active_tags: HashSet<String> = self
+            .runtime
+            .active_inbounds()
+            .await
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect();
+
+        // 3. Reconcile added, user-updated, exited, and structurally-changed nodes.
         for (node_id, spec) in &target_map {
             let need_recreate = match self.nodes.get(node_id) {
                 None => true,
                 Some(active) => {
+                    let all_running = !active.inbound_tags.is_empty()
+                        && active
+                            .inbound_tags
+                            .iter()
+                            .all(|t| active_tags.contains(t));
                     active.error.is_some()
+                        || !all_running
                         || active.structural_fingerprint != spec.structural_fingerprint
                 }
             };
@@ -183,7 +214,8 @@ impl Reconciler {
         Ok(())
     }
 
-    /// Atomically collects traffic deltas and current statuses for all managed nodes.
+    /// Atomically collects traffic deltas and current statuses for all managed nodes,
+    /// including any residual traffic from still-open TCP sessions on stopped/rebuilt nodes.
     pub async fn collect_metrics_deltas(&self) -> Vec<NodeMetricsDelta> {
         let active_tags: HashSet<String> = self
             .runtime
@@ -194,6 +226,7 @@ impl Reconciler {
             .collect();
 
         let mut out = Vec::with_capacity(self.nodes.len());
+        let mut node_idx: HashMap<u64, usize> = HashMap::with_capacity(self.nodes.len());
         for active in self.nodes.values() {
             let (status, err) = if let Some(msg) = &active.error {
                 ("error", Some(msg.clone()))
@@ -205,10 +238,68 @@ impl Reconciler {
             {
                 ("running", None)
             } else {
-                ("stopped", Some("inbound task exited".to_owned()))
+                let mut reason = None;
+                for tag in &active.inbound_tags {
+                    if !active_tags.contains(tag)
+                        && let Some(err_msg) = self.runtime.inbound_error(tag).await
+                    {
+                        reason = Some(err_msg);
+                        break;
+                    }
+                }
+                ("stopped", Some(reason.unwrap_or_else(|| "inbound task exited".to_owned())))
             };
-            out.push(active.metrics.take_delta(status, err));
+            let delta = active.metrics.take_delta(status, err);
+            node_idx.insert(delta.node_id, out.len());
+            out.push(delta);
         }
+
+        // Poll draining metrics from stopped/rebuilt nodes whose existing TCP sessions
+        // are still transferring bytes, folding them cleanly into live or stopped deltas.
+        let mut draining = self
+            .draining_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut keep = Vec::with_capacity(draining.len());
+        for metrics in draining.drain(..) {
+            let delta = metrics.take_delta("stopped", None);
+            let has_traffic = delta.total_up > 0
+                || delta.total_down > 0
+                || delta.users.iter().any(|u| u.up > 0 || u.down > 0);
+            if has_traffic {
+                if let Some(&idx) = node_idx.get(&delta.node_id) {
+                    let target = &mut out[idx];
+                    target.total_up = target.total_up.saturating_add(delta.total_up);
+                    target.total_down = target.total_down.saturating_add(delta.total_down);
+                    let mut user_idx: HashMap<String, usize> = target
+                        .users
+                        .iter()
+                        .enumerate()
+                        .map(|(i, u)| (u.user.clone(), i))
+                        .collect();
+                    for mut u in delta.users {
+                        if let Some(&ui) = user_idx.get(&u.user) {
+                            target.users[ui].up = target.users[ui].up.saturating_add(u.up);
+                            target.users[ui].down = target.users[ui].down.saturating_add(u.down);
+                        } else if u.up > 0 || u.down > 0 {
+                            u.active_conns = 0;
+                            u.online_ips.clear();
+                            user_idx.insert(u.user.clone(), target.users.len());
+                            target.users.push(u);
+                        }
+                    }
+                } else {
+                    node_idx.insert(delta.node_id, out.len());
+                    out.push(delta);
+                }
+            }
+            // Keep tracking while any open session still holds a clone of `Arc<NodeMetrics>`.
+            if Arc::strong_count(&metrics) > 1 {
+                keep.push(metrics);
+            }
+        }
+        *draining = keep;
+
         out
     }
 
@@ -298,6 +389,12 @@ impl Reconciler {
             let _ = self.runtime.stop_inbound(tag).await;
         }
         let delta = active.metrics.take_delta("stopped", None);
+        if Arc::strong_count(&active.metrics) > 1 {
+            self.draining_metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(active.metrics);
+        }
         if delta.total_up > 0 || delta.total_down > 0 || !delta.users.is_empty() {
             Some(delta)
         } else {
@@ -316,12 +413,33 @@ impl Reconciler {
         }
         let payload = self.desired.to_json().to_json_string();
         let tmp_path = path.with_extension("json.tmp");
-        if std::fs::write(&tmp_path, payload).is_ok() {
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let write_ok = match opts.open(&tmp_path) {
+            Ok(mut file) => file.write_all(payload.as_bytes()).is_ok() && file.sync_all().is_ok(),
+            Err(_) => false,
+        };
+        if write_ok {
             // Atomic rename on Unix; fallback remove+rename on Windows if target exists.
             if std::fs::rename(&tmp_path, path).is_err() {
                 let _ = std::fs::remove_file(path);
                 let _ = std::fs::rename(&tmp_path, path);
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
 }

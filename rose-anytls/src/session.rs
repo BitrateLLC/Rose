@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 const STREAM_CHANNEL_CAPACITY: usize = 128;
+const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTBOUND_DATA_CAPACITY: usize = 256;
 const OUTBOUND_CTRL_CAPACITY: usize = 128;
 const DOWNLOAD_CHUNK_SIZE: usize = 16 * 1024;
@@ -39,18 +41,21 @@ pub(crate) struct SessionConfig<D> {
 struct StreamEntry {
     generation: u64,
     tx: Option<mpsc::Sender<Bytes>>,
+    aborted: Arc<AtomicBool>,
 }
 
 struct StreamReader {
     rx: mpsc::Receiver<Bytes>,
     pending: Bytes,
+    aborted: Arc<AtomicBool>,
 }
 
 impl StreamReader {
-    fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+    fn new(rx: mpsc::Receiver<Bytes>, aborted: Arc<AtomicBool>) -> Self {
         Self {
             rx,
             pending: Bytes::new(),
+            aborted,
         }
     }
 }
@@ -62,6 +67,12 @@ impl AsyncRead for StreamReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
+            if self.aborted.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "anytls stream upload stalled under backpressure",
+                )));
+            }
             if !self.pending.is_empty() {
                 let to_copy = self.pending.len().min(buf.remaining());
                 buf.put_slice(&self.pending[..to_copy]);
@@ -74,7 +85,15 @@ impl AsyncRead for StreamReader {
                         self.pending = chunk;
                     }
                 }
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(None) => {
+                    if self.aborted.load(Ordering::Acquire) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "anytls stream upload stalled under backpressure",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -269,6 +288,7 @@ where
                 if !frame.data.is_empty() && stream_tx.try_send(frame.data).is_err() {
                     continue;
                 }
+                let aborted = Arc::new(AtomicBool::new(false));
                 let generation = next_generation;
                 next_generation = next_generation.wrapping_add(1);
                 streams.insert(
@@ -276,6 +296,7 @@ where
                     StreamEntry {
                         generation,
                         tx: Some(stream_tx),
+                        aborted: Arc::clone(&aborted),
                     },
                 );
 
@@ -293,7 +314,7 @@ where
                 tokio::spawn(async move {
                     handle_stream(
                         stream_id,
-                        StreamReader::new(stream_rx),
+                        StreamReader::new(stream_rx, aborted),
                         dialer,
                         peer_addr,
                         user_name,
@@ -308,15 +329,38 @@ where
                 });
             }
             CMD_PSH => {
-                // Non-blocking try_send prevents a single slow/stalled stream from
-                // head-of-line blocking or deadlocking the entire multiplexed session.
-                // Never emit CMD_FIN on ctrl_tx here (which would overtake queued data_tx
-                // CMD_PSH frames and truncate responses); dropping `entry.tx` signals EOF
-                // to handle_stream, which emits CMD_FIN in-order on data_tx when it exits.
+                // Fast-path non-blocking send; on channel full, apply bounded backpressure
+                // so slow destinations never trigger silent truncation + clean EOF. If the
+                // destination remains wedged past the backpressure timeout, explicitly abort
+                // the stream instead of sending a clean TCP FIN.
                 if let Some(entry) = streams.get_mut(&frame.stream_id) {
-                    if let Some(tx) = entry.tx.as_ref() {
-                        if tx.try_send(frame.data).is_err() {
-                            entry.tx = None;
+                    if let Some(tx) = entry.tx.clone() {
+                        match tx.try_send(frame.data) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                entry.tx = None;
+                            }
+                            Err(mpsc::error::TrySendError::Full(data)) => {
+                                let bp_timeout = config
+                                    .dial_timeout
+                                    .unwrap_or(STREAM_BACKPRESSURE_TIMEOUT)
+                                    .min(STREAM_BACKPRESSURE_TIMEOUT);
+                                let wait_res = tokio::select! {
+                                    biased;
+                                    _ = ctrl_tx.closed() => break,
+                                    res = tokio::time::timeout(bp_timeout, tx.send(data)) => res,
+                                };
+                                match wait_res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(_)) => {
+                                        entry.tx = None;
+                                    }
+                                    Err(_) => {
+                                        entry.aborted.store(true, Ordering::Release);
+                                        entry.tx = None;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -423,13 +467,13 @@ async fn handle_stream<D: Dialer>(
             let n = match stream_reader.read(&mut buf).await {
                 Ok(0) => {
                     let _ = remote_write.shutdown().await;
-                    break;
+                    return false;
                 }
                 Ok(n) => n,
-                Err(_) => break,
+                Err(_) => return true,
             };
             if remote_write.write_all(&buf[..n]).await.is_err() {
-                break;
+                return true;
             }
         }
     };
@@ -468,8 +512,16 @@ async fn handle_stream<D: Dialer>(
                 // Remote closed and CMD_FIN has been sent; cancel upload so task & quota release immediately.
                 break;
             }
-            _ = &mut upload, if !upload_done => {
-                // Client half-closed (sent CMD_FIN); keep draining remote response until download finishes.
+            aborted = &mut upload, if !upload_done => {
+                if aborted {
+                    // Explicit upload abort (stalled backpressure or remote write error):
+                    // drop remote immediately without clean FIN and notify client with CMD_FIN.
+                    let _ = data_tx
+                        .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+                        .await;
+                    break;
+                }
+                // Client half-closed cleanly (sent CMD_FIN); keep draining remote response until download finishes.
                 upload_done = true;
             }
             _ = closed_rx.changed() => {

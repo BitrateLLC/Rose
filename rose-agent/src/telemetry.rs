@@ -28,7 +28,7 @@ struct TokenBucket {
 impl TokenBucket {
     fn new(bytes_per_sec: u64) -> Self {
         let bps = bytes_per_sec as f64;
-        let burst = (bps * 0.25).max(16_384.0);
+        let burst = (bps * 0.25).clamp(1024.0, 65_536.0).min(bps.max(1024.0));
         Self {
             bytes_per_sec: bps,
             burst,
