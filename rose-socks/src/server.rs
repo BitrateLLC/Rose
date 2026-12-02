@@ -250,6 +250,7 @@ impl SocksServer {
 
     /// Serves one accepted TCP connection (with optional built-in TLS 1.3).
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        rose_core::configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         let local = client.local_addr().ok();
         #[cfg(feature = "tls")]
@@ -559,40 +560,24 @@ where
     }
 }
 
-async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: rose_core::MeteredTcpStream) -> Result<()>
+async fn relay_tcp<R, W>(
+    client_read: R,
+    client_write: W,
+    target: rose_core::MeteredTcpStream,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    let (mut target_read, mut target_write) = target.into_split();
-    let upload = async {
-        tokio::io::copy(&mut client_read, &mut target_write).await?;
-        let _ = target_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let download = async {
-        tokio::io::copy(&mut target_read, &mut client_write).await?;
-        let _ = client_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-
-    tokio::pin!(upload);
-    tokio::pin!(download);
-
-    let mut upload_done = false;
-    let mut download_done = false;
-    while !upload_done || !download_done {
-        tokio::select! {
-            res = &mut upload, if !upload_done => {
-                res?;
-                upload_done = true;
-            }
-            res = &mut download, if !download_done => {
-                res?;
-                download_done = true;
-            }
-        }
-    }
+    let (target_read, target_write) = target.into_split();
+    rose_core::relay_tcp_with_timeouts(
+        client_read,
+        client_write,
+        target_read,
+        target_write,
+        rose_core::RelayTimeouts::default(),
+    )
+    .await?;
     Ok(())
 }
 

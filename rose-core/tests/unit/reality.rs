@@ -53,7 +53,8 @@ async fn reality_authenticates_client_and_falls_back_on_probe() {
         .with_server_names(vec!["www.apple.com".into()])
         .with_short_ids(vec![short_id])
         .with_alpn(vec!["h2".into(), "http/1.1".into()])
-        .with_max_time_diff(Duration::from_secs(60));
+        .with_max_time_diff(Duration::from_secs(60))
+        .with_imitate_dest(false);
     let server_pub = reality.public_key();
 
     // 1. Authenticated REALITY client
@@ -156,4 +157,129 @@ async fn reality_authenticates_client_and_falls_back_on_probe() {
 
     h3.await.unwrap();
     fallback_worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn reality_fallback_is_not_cut_off_by_handshake_timeout() {
+    let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fallback_addr = fallback_listener.local_addr().unwrap();
+    let fallback_worker = tokio::spawn(async move {
+        let (mut s, _) = fallback_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        // Deliberately take longer than the REALITY handshake_timeout.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        s.write_all(b"SLOW-OK").await.unwrap();
+    });
+
+    let reality = RealityConfig::new([0x22; 32], Endpoint::from(fallback_addr))
+        .with_server_names(vec!["www.apple.com".into()])
+        .with_imitate_dest(false);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let outcome =
+            server_handshake_with_timeout(conn, &reality, Some(Duration::from_millis(100)))
+                .await
+                .unwrap();
+        assert!(matches!(outcome, HandshakeOutcome::FallbackHandled));
+    });
+
+    let mut probe = TcpStream::connect(srv_addr).await.unwrap();
+    probe.write_all(b"PING").await.unwrap();
+    let mut reply = [0u8; 7];
+    probe.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"SLOW-OK");
+
+    server_task.await.unwrap();
+    fallback_worker.await.unwrap();
+}
+
+#[test]
+fn reality_validate_requires_server_names_and_parses_client_ver() {
+    let cfg = RealityConfig::new([0x11; 32], Endpoint::new("127.0.0.1", 443));
+    assert!(cfg.validate().is_err());
+
+    let cfg = cfg.with_server_names(vec!["example.com".into()]);
+    assert!(cfg.validate().is_ok());
+
+    assert_eq!(parse_client_ver("1.8.0").unwrap(), [1, 8, 0]);
+    assert_eq!(parse_client_ver("25.1").unwrap(), [25, 1, 0]);
+    assert!(parse_client_ver("").is_err());
+    assert!(parse_client_ver("1.2.3.4").is_err());
+}
+
+#[tokio::test]
+async fn reality_imitate_dest_probes_real_tls_dest_without_leaking_auth_tag() {
+    use crate::tls::{ServerSigningKey, TlsConfig, server_handshake as tls_server_handshake};
+
+    // Start a real TLS 1.3 mock `dest` server with a synthetic Ed25519 cert.
+    let dest_key = Ed25519SigningKey::from_bytes(&[0x55; 32]);
+    let dest_pub = dest_key.verifying_key().to_bytes();
+    let dest_cert = build_reality_ed25519_cert(&dest_pub, &[0xaa; 32]);
+    let dest_tls = TlsConfig {
+        certificate_chain: vec![dest_cert],
+        signing_key: ServerSigningKey::Ed25519(dest_key),
+        alpn: vec!["h2".into()],
+        server_names: vec!["www.apple.com".into()],
+    };
+    let dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_addr = dest_listener.local_addr().unwrap();
+    let dest_task = tokio::spawn(async move {
+        let (conn, _) = dest_listener.accept().await.unwrap();
+        // Complete server flight; client (probe) will close after observing records.
+        let _ = tls_server_handshake(conn, &dest_tls).await;
+    });
+
+    let short_id = parse_short_id("cafebabe").unwrap();
+    let reality = RealityConfig::new([0x29; 32], Endpoint::from(dest_addr))
+        .with_server_names(vec!["www.apple.com".into()])
+        .with_short_ids(vec![short_id])
+        .with_max_time_diff(Duration::from_secs(60))
+        .with_imitate_dest(true);
+    let server_pub = reality.public_key();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        match server_handshake_with_timeout(conn, &reality, Some(Duration::from_secs(5)))
+            .await
+            .unwrap()
+        {
+            HandshakeOutcome::Authenticated(mut tls) => {
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                tls.write_all(&buf).await.unwrap();
+                tls.shutdown().await.unwrap();
+            }
+            HandshakeOutcome::FallbackHandled => panic!("expected authenticated REALITY"),
+        }
+    });
+
+    let tcp = TcpStream::connect(srv_addr).await.unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let client_secret = StaticSecret::from([0x71; 32]);
+    let (ch, _auth_key) = build_reality_client_hello_for_test(
+        &server_pub,
+        &client_secret,
+        "www.apple.com",
+        short_id,
+        now,
+    );
+    let mut tls_client = client_handshake_for_test(tcp, &ch, &client_secret, None)
+        .await
+        .unwrap();
+    tls_client.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    tls_client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+
+    srv_task.await.unwrap();
+    dest_task.await.unwrap();
 }

@@ -620,21 +620,11 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         Ok(())
     }
 
-    /// Ensures the AEAD response header has been written and appends the VMess
-    /// EOF marker chunk if chunk streaming is enabled.
-    pub async fn finish(&mut self) -> Result<()> {
+    fn enqueue_finish(&mut self) -> Result<()> {
         if self.finished {
             return Ok(());
         }
         self.finished = true;
-
-        if self.pending_pos < self.pending.len() {
-            self.inner
-                .write_all(&self.pending[self.pending_pos..])
-                .await?;
-            self.pending.clear();
-            self.pending_pos = 0;
-        }
         if let Some(hdr) = self.pending_header.take() {
             self.pending.extend_from_slice(&hdr);
         }
@@ -648,6 +638,21 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
                 let _ = getrandom::fill(&mut self.pending[start..]);
             }
         }
+        Ok(())
+    }
+
+    /// Ensures the AEAD response header has been written and appends the VMess
+    /// EOF marker chunk if chunk streaming is enabled.
+    #[cfg(test)]
+    pub async fn finish(&mut self) -> Result<()> {
+        if self.pending_pos < self.pending.len() {
+            self.inner
+                .write_all(&self.pending[self.pending_pos..])
+                .await?;
+            self.pending.clear();
+            self.pending_pos = 0;
+        }
+        self.enqueue_finish()?;
         if !self.pending.is_empty() {
             self.inner.write_all(&self.pending).await?;
             self.pending.clear();
@@ -705,6 +710,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ChunkWriter<W> {
         let this = self.get_mut();
         if let Poll::Pending = this.poll_drain_pending(cx)? {
             return Poll::Pending;
+        }
+        if !this.finished {
+            this.enqueue_finish()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            if let Poll::Pending = this.poll_drain_pending(cx)? {
+                return Poll::Pending;
+            }
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }

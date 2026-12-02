@@ -77,8 +77,8 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 | [`rose-hysteria`](./rose-hysteria) | Hysteria v1（QUIC、TCP & UDP、XPlus 混淆）、支持 `update_users` |
 | [`rose-hysteria2`](./rose-hysteria2) | Hysteria 2（HTTP/3、Salamander 混淆、伪装回落、TCP & UDP）、支持 `update_users` |
 | [`rose-tuic`](./rose-tuic) | TUIC v5（QUIC、native/QUIC UDP 转发、0-RTT）、支持 `update_users` |
-| [`rose-masque`](./rose-masque) | MASQUE（基于 HTTP/3 Datagram 与 Capsule 的 `connect-udp`）、支持 `update_users` |
-| [`rose-wireguard`](./rose-wireguard) | 纯 Rust WireGuard（Noise_IKpsk2、ChaCha20-Poly1305、TAI64N） |
+| [`rose-masque`](./rose-masque) | MASQUE（基于 HTTP/3 Datagram 与 Capsule 的 `connect-udp`；不含 L3 `connect-ip`）、支持 `update_users` |
+| [`rose-wireguard`](./rose-wireguard) | 纯 Rust WireGuard L3 基础库（Noise_IKpsk2、ChaCha20-Poly1305、TAI64N；仅作为库提供，未接入 `rose-server`/`rose-agent`） |
 
 ### 传输层与混淆层（9 个 Crate）
 

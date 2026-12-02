@@ -4,7 +4,10 @@
 use crate::{BoxedStream, Error, Result, ShutdownSignal, StreamMeta, StreamProtocol, StreamTransport};
 #[cfg(any(feature = "ws", feature = "httpupgrade", feature = "obfs", feature = "shadowtls"))]
 use crate::{StreamUpgrade, UpgradeOutcome};
-use rose_core::{BoxFuture, Endpoint};
+use rose_core::{
+    configure_tcp_stream, is_trusted_proxy_ip, read_proxy_protocol, BoxFuture, Endpoint,
+    TrustedProxyNet,
+};
 #[cfg(feature = "tls")]
 use rose_core::{with_optional_timeout, RealityConfig, TlsConfig};
 use std::io;
@@ -14,7 +17,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
-#[cfg(feature = "tls")]
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -125,12 +127,14 @@ enum TcpSecurity {
     Reality(Arc<RealityConfig>),
 }
 
-/// Built-in TCP listener transport with optional pure-Rust TLS 1.3 or REALITY termination,
-/// handshake timeout protection, transient accept error backoff, and connection limiting.
+/// Built-in TCP listener transport with optional PROXY protocol v1/v2 parsing,
+/// pure-Rust TLS 1.3 or REALITY termination, handshake timeout protection,
+/// transient accept error backoff, and connection limiting.
 pub struct TcpTransport {
     source: TcpSource,
     max_connections: Option<usize>,
-    #[cfg(feature = "tls")]
+    accept_proxy_protocol: bool,
+    trusted_proxies: Vec<TrustedProxyNet>,
     handshake_timeout: Option<Duration>,
     #[cfg(feature = "tls")]
     security: TcpSecurity,
@@ -141,7 +145,8 @@ impl TcpTransport {
         Self {
             source: TcpSource::Bind(listen),
             max_connections: Some(DEFAULT_MAX_CONNECTIONS),
-            #[cfg(feature = "tls")]
+            accept_proxy_protocol: false,
+            trusted_proxies: Vec::new(),
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             #[cfg(feature = "tls")]
             security: TcpSecurity::Plain,
@@ -152,11 +157,24 @@ impl TcpTransport {
         Self {
             source: TcpSource::Prebound(Mutex::new(Some(listener))),
             max_connections: Some(DEFAULT_MAX_CONNECTIONS),
-            #[cfg(feature = "tls")]
+            accept_proxy_protocol: false,
+            trusted_proxies: Vec::new(),
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             #[cfg(feature = "tls")]
             security: TcpSecurity::Plain,
         }
+    }
+
+    /// Enables inbound HAProxy PROXY protocol v1/v2 parsing before TLS/protocol handshakes.
+    pub fn with_accept_proxy_protocol(mut self, enabled: bool) -> Self {
+        self.accept_proxy_protocol = enabled;
+        self
+    }
+
+    /// Restricts inbound PROXY protocol acceptance to peers matching `trusted_proxies`.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = proxies;
+        self
     }
 
     /// Sets the maximum number of concurrent connections (`None` disables the limit).
@@ -172,8 +190,7 @@ impl TcpTransport {
         Ok(self)
     }
 
-    /// Sets the timeout applied to outer TLS / REALITY handshakes (default: 15s).
-    #[cfg(feature = "tls")]
+    /// Sets the timeout applied to PROXY protocol & outer TLS / REALITY handshakes (default: 15s).
     pub fn with_handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.handshake_timeout = timeout;
         self
@@ -217,10 +234,11 @@ impl StreamTransport for TcpTransport {
             let listener = self.source.take_or_bind().await?;
             let limiter = self.max_connections.map(|n| Arc::new(Semaphore::new(n)));
             let transport_name = self.transport_name();
+            let accept_proxy_protocol = self.accept_proxy_protocol;
+            let trusted_proxies = Arc::new(self.trusted_proxies.clone());
+            let handshake_timeout = self.handshake_timeout;
             #[cfg(feature = "tls")]
             let security = self.security.clone();
-            #[cfg(feature = "tls")]
-            let handshake_timeout = self.handshake_timeout;
 
             loop {
                 let permit = match &limiter {
@@ -240,7 +258,7 @@ impl StreamTransport for TcpTransport {
                     _ = shutdown.cancelled() => return Ok(()),
                     res = listener.accept() => res,
                 };
-                let (stream, peer) = match accepted {
+                let (mut stream, mut peer) = match accepted {
                     Ok(pair) => pair,
                     Err(_) => {
                         drop(permit);
@@ -251,14 +269,37 @@ impl StreamTransport for TcpTransport {
                         }
                     }
                 };
-                let _ = stream.set_nodelay(true);
+                configure_tcp_stream(&stream);
                 let local = stream.local_addr().ok();
                 let protocol = Arc::clone(&protocol);
+                let trusted_proxies = Arc::clone(&trusted_proxies);
                 #[cfg(feature = "tls")]
                 let security = security.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
+                    if accept_proxy_protocol {
+                        if !is_trusted_proxy_ip(&trusted_proxies, peer.ip()) {
+                            return;
+                        }
+                        let read_res = match handshake_timeout {
+                            Some(t) => {
+                                match tokio::time::timeout(t, read_proxy_protocol(&mut stream)).await
+                                {
+                                    Ok(res) => res,
+                                    Err(_) => return,
+                                }
+                            }
+                            None => read_proxy_protocol(&mut stream).await,
+                        };
+                        let Ok((hdr, _leftover)) = read_res else {
+                            return;
+                        };
+                        if let Some(real_src) = hdr.source {
+                            peer = real_src;
+                        }
+                    }
+
                     let base_meta = StreamMeta::new()
                         .with_peer(Some(peer))
                         .with_local(local)
@@ -282,9 +323,10 @@ impl StreamTransport for TcpTransport {
                             (BoxedStream::new(tls_stream), meta)
                         }
                         TcpSecurity::Reality(cfg) => {
-                            match with_optional_timeout(
+                            match rose_core::reality::server_handshake_with_timeout(
+                                stream,
+                                &cfg,
                                 handshake_timeout,
-                                rose_core::reality::server_handshake(stream, &cfg),
                             )
                             .await
                             {
@@ -413,15 +455,19 @@ impl StreamUpgrade for WsUpgrade {
         meta: StreamMeta,
     ) -> BoxFuture<'a, Result<UpgradeOutcome>> {
         Box::pin(async move {
-            let upgraded = self
+            let fallback_peer =
+                meta.peer_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+            let (upgraded, effective_peer) = self
                 .server
-                .accept_io(stream)
+                .accept_io_with_peer(stream, fallback_peer)
                 .await
                 .map_err(|err| Error::upgrade("ws", err))?;
-            Ok(UpgradeOutcome::Stream(
-                BoxedStream::new(upgraded),
-                meta.with_transport("ws"),
-            ))
+            let next_meta = if meta.peer_addr.is_some() || effective_peer != fallback_peer {
+                meta.with_peer(Some(effective_peer)).with_transport("ws")
+            } else {
+                meta.with_transport("ws")
+            };
+            Ok(UpgradeOutcome::Stream(BoxedStream::new(upgraded), next_meta))
         })
     }
 }
@@ -671,15 +717,20 @@ impl StreamUpgrade for HttpUpgrade {
         meta: StreamMeta,
     ) -> BoxFuture<'a, Result<UpgradeOutcome>> {
         Box::pin(async move {
-            let upgraded = self
+            let fallback_peer =
+                meta.peer_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+            let (upgraded, effective_peer) = self
                 .server
-                .accept_io(stream)
+                .accept_io_with_peer(stream, fallback_peer)
                 .await
                 .map_err(|err| Error::upgrade("httpupgrade", err))?;
-            Ok(UpgradeOutcome::Stream(
-                BoxedStream::new(upgraded),
-                meta.with_transport("httpupgrade"),
-            ))
+            let next_meta = if meta.peer_addr.is_some() || effective_peer != fallback_peer {
+                meta.with_peer(Some(effective_peer))
+                    .with_transport("httpupgrade")
+            } else {
+                meta.with_transport("httpupgrade")
+            };
+            Ok(UpgradeOutcome::Stream(BoxedStream::new(upgraded), next_meta))
         })
     }
 }

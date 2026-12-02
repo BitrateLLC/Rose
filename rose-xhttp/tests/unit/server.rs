@@ -493,14 +493,19 @@ async fn orphan_session_reaped_after_ttl() {
     let mut cfg = ServerConfig::default();
     cfg.path = "/ttl".to_owned();
     cfg.session_ttl = Duration::from_millis(60);
+    cfg.max_sessions = 2;
+    cfg.max_session_id_len = 16;
     let server = XhttpServer::new(cfg).unwrap();
     let state = Arc::clone(&server.state);
 
-    let session = state.upsert_session("orphan-1");
-    assert!(state.sessions.lock().unwrap().contains_key("orphan-1"));
+    let session = state.upsert_session("orphan-1").unwrap();
+    assert!(state.sessions.lock().unwrap().map.contains_key("orphan-1"));
+    assert!(state.upsert_session("0123456789abcdef0").is_err());
+    let _s2 = state.upsert_session("orphan-2").unwrap();
+    assert!(state.upsert_session("orphan-3").is_err());
 
     tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(!state.sessions.lock().unwrap().contains_key("orphan-1"));
+    assert!(!state.sessions.lock().unwrap().map.contains_key("orphan-1"));
     assert_eq!(session.upload_queue.next_chunk().await.unwrap(), None);
 }
 

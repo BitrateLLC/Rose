@@ -210,6 +210,7 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
         }
     }
 
+    #[cfg(test)]
     pub async fn ensure_header_written(&mut self) -> io::Result<()> {
         if !self.header_sent {
             self.inner
@@ -289,6 +290,23 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseWriter<W> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        if !this.header_sent {
+            let hdr = [PROTOCOL_VERSION, 0x00];
+            while this.header_pos < 2 {
+                match Pin::new(&mut this.inner).poll_write(cx, &hdr[this.header_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        this.header_pos += n;
+                    }
+                }
+            }
+            this.header_sent = true;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }

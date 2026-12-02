@@ -1,0 +1,441 @@
+//! Shared TCP socket tuning (`TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`) and
+//! bidirectional relay helpers with inactivity idle and half-close grace timeouts.
+
+use socket2::{SockRef, TcpKeepalive};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{ready, Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+/// Default TCP keepalive idle time before probes begin (matches sing-box / Xray best practices).
+pub const DEFAULT_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(120);
+/// Default TCP keepalive probe interval.
+pub const DEFAULT_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default bidirectional TCP relay timeouts (aligned with Xray-core policy defaults).
+pub const DEFAULT_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_RELAY_UPLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_RELAY_DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bidirectional TCP relay inactivity & half-close grace timeouts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayTimeouts {
+    /// Maximum time with zero traffic in either direction before closing the relay.
+    pub idle: Duration,
+    /// Grace period after downlink finishes (target closed) for uplink to drain.
+    pub uplink_only: Duration,
+    /// Grace period after uplink finishes (client closed) for downlink to drain.
+    pub downlink_only: Duration,
+}
+
+impl Default for RelayTimeouts {
+    fn default() -> Self {
+        Self {
+            idle: DEFAULT_RELAY_IDLE_TIMEOUT,
+            uplink_only: DEFAULT_RELAY_UPLINK_ONLY_TIMEOUT,
+            downlink_only: DEFAULT_RELAY_DOWNLINK_ONLY_TIMEOUT,
+        }
+    }
+}
+
+/// Applies `TCP_NODELAY` and OS-level `SO_KEEPALIVE` (`time = 120s`, `interval = 30s`)
+/// to an accepted or dialed `TcpStream`.
+pub fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let _ = sock.set_keepalive(true);
+    let ka = TcpKeepalive::new()
+        .with_time(DEFAULT_TCP_KEEPALIVE_IDLE)
+        .with_interval(DEFAULT_TCP_KEEPALIVE_INTERVAL);
+    let _ = sock.set_tcp_keepalive(&ka);
+}
+
+/// Configures `SO_LINGER(0)` on `stream` so dropping it immediately sends TCP RST
+/// (used by Shadowsocks-2022 SIP022 §3.1.4 on handshake authentication errors).
+pub fn set_zero_linger(stream: &TcpStream) {
+    let sock = SockRef::from(stream);
+    let _ = sock.set_linger(Some(Duration::ZERO));
+}
+
+#[inline]
+fn touch_activity(started_at: Instant, last_activity_ms: &AtomicU64) {
+    last_activity_ms.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+/// Poll-based tracked stream copy (modeled on `tokio::io::copy`) that flushes
+/// buffered writers whenever `reader` returns `Poll::Pending` or reaches EOF,
+/// preventing deadlocks with buffered TLS/Vision/VMess chunk writers.
+struct CopyTracked<'a, R, W> {
+    reader: &'a mut R,
+    writer: &'a mut W,
+    started_at: Instant,
+    last_activity_ms: &'a AtomicU64,
+    buf: Vec<u8>,
+    pos: usize,
+    cap: usize,
+    need_flush: bool,
+    read_done: bool,
+    shutting_down: bool,
+    total: u64,
+}
+
+impl<'a, R, W> CopyTracked<'a, R, W> {
+    fn new(
+        reader: &'a mut R,
+        writer: &'a mut W,
+        started_at: Instant,
+        last_activity_ms: &'a AtomicU64,
+        buf_size: usize,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            started_at,
+            last_activity_ms,
+            buf: vec![0u8; buf_size],
+            pos: 0,
+            cap: 0,
+            need_flush: false,
+            read_done: false,
+            shutting_down: false,
+            total: 0,
+        }
+    }
+}
+
+impl<R, W> Future for CopyTracked<'_, R, W>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    type Output = io::Result<u64>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.shutting_down {
+            let _ = ready!(Pin::new(&mut *this.writer).poll_shutdown(cx));
+            return Poll::Ready(Ok(this.total));
+        }
+
+        loop {
+            if this.pos == this.cap && !this.read_done {
+                let mut read_buf = ReadBuf::new(&mut this.buf);
+                match Pin::new(&mut *this.reader).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            this.read_done = true;
+                        } else {
+                            this.pos = 0;
+                            this.cap = n;
+                            touch_activity(this.started_at, this.last_activity_ms);
+                        }
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {
+                        if this.need_flush {
+                            ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
+                            this.need_flush = false;
+                            touch_activity(this.started_at, this.last_activity_ms);
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            while this.pos < this.cap {
+                let n = ready!(Pin::new(&mut *this.writer)
+                    .poll_write(cx, &this.buf[this.pos..this.cap]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into writer",
+                    )));
+                }
+                this.pos += n;
+                this.total += n as u64;
+                this.need_flush = true;
+                touch_activity(this.started_at, this.last_activity_ms);
+            }
+
+            if this.pos == this.cap && this.read_done {
+                if this.need_flush {
+                    ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
+                    this.need_flush = false;
+                }
+                this.shutting_down = true;
+                let _ = ready!(Pin::new(&mut *this.writer).poll_shutdown(cx));
+                return Poll::Ready(Ok(this.total));
+            }
+        }
+    }
+}
+
+/// Relays traffic bidirectionally between `(client_read, client_write)` and
+/// `(target_read, target_write)` with activity-based idle and half-close timeouts.
+///
+/// Half-close timeouts (`downlink_only` / `uplink_only`) act as shortened
+/// inactivity thresholds refreshed on every read/write/flush, so active
+/// half-closed transfers (e.g. HTTP/1.0, `nc`, `git`, large downloads) are
+/// never truncated while bytes keep flowing. Any I/O or protocol error in
+/// either direction aborts the relay immediately and returns `Err(e)`.
+pub async fn relay_tcp_with_timeouts<CR, CW, TR, TW>(
+    mut client_read: CR,
+    mut client_write: CW,
+    mut target_read: TR,
+    mut target_write: TW,
+    timeouts: RelayTimeouts,
+) -> io::Result<()>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    TR: AsyncRead + Unpin,
+    TW: AsyncWrite + Unpin,
+{
+    // 32 KiB fits a full 16,406-byte TLS 1.3 Application Data record cleanly in
+    // one read (also preventing record-straddling in VLESS Vision padding).
+    const BUF_SIZE: usize = 32 * 1024;
+    let started_at = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+
+    let up_activity = Arc::clone(&last_activity_ms);
+    let down_activity = Arc::clone(&last_activity_ms);
+
+    let upload = CopyTracked::new(
+        &mut client_read,
+        &mut target_write,
+        started_at,
+        &up_activity,
+        BUF_SIZE,
+    );
+    let download = CopyTracked::new(
+        &mut target_read,
+        &mut client_write,
+        started_at,
+        &down_activity,
+        BUF_SIZE,
+    );
+
+    tokio::pin!(upload);
+    tokio::pin!(download);
+
+    let mut upload_done = false;
+    let mut download_done = false;
+
+    loop {
+        if upload_done && download_done {
+            break;
+        }
+
+        let active_timeout = if upload_done && !download_done {
+            timeouts.downlink_only
+        } else if download_done && !upload_done {
+            timeouts.uplink_only
+        } else {
+            timeouts.idle
+        };
+        let active_ms = active_timeout.as_millis() as u64;
+
+        let now_elapsed = started_at.elapsed().as_millis() as u64;
+        let last_ms = last_activity_ms.load(Ordering::Relaxed);
+        let since_activity = now_elapsed.saturating_sub(last_ms);
+        if since_activity >= active_ms {
+            break;
+        }
+        let remaining = Duration::from_millis(active_ms.saturating_sub(since_activity));
+        let timer = tokio::time::sleep(remaining.max(Duration::from_millis(20)));
+        tokio::pin!(timer);
+
+        tokio::select! {
+            res = &mut upload, if !upload_done => {
+                res?;
+                upload_done = true;
+                touch_activity(started_at, &last_activity_ms);
+            }
+            res = &mut download, if !download_done => {
+                res?;
+                download_done = true;
+                touch_activity(started_at, &last_activity_ms);
+            }
+            _ = &mut timer => {
+                let elapsed_since_activity = started_at
+                    .elapsed()
+                    .as_millis()
+                    .saturating_sub(last_activity_ms.load(Ordering::Relaxed) as u128);
+                if elapsed_since_activity >= active_ms as u128 {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Convenience wrapper for bidirectional relay on two unsplit `AsyncRead + AsyncWrite` streams.
+pub async fn relay_bidirectional_with_timeouts<A, B>(
+    a: A,
+    b: B,
+    timeouts: RelayTimeouts,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    relay_tcp_with_timeouts(ar, aw, br, bw, timeouts).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Simulates a buffered writer (like TlsWriter/VisionWriter/ChunkWriter) that
+    /// accepts bytes in `poll_write` into an internal buffer and only drains to
+    /// the underlying sink on `poll_flush` / `poll_shutdown`.
+    struct BufferedSink<W> {
+        inner: W,
+        buf: Vec<u8>,
+    }
+
+    impl<W> BufferedSink<W> {
+        fn new(inner: W) -> Self {
+            Self {
+                inner,
+                buf: Vec::new(),
+            }
+        }
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for BufferedSink<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.buf.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            while !this.buf.is_empty() {
+                let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.buf))?;
+                this.buf.drain(..n);
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_flushes_buffered_writer_when_reader_pending() {
+        let (mut client, c_srv) = tokio::io::duplex(4096);
+        let (t_srv, mut target) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(c_srv);
+        let (tr, tw) = tokio::io::split(t_srv);
+        let buffered_cw = BufferedSink::new(cw);
+
+        let relay = tokio::spawn(relay_tcp_with_timeouts(
+            cr,
+            buffered_cw,
+            tr,
+            tw,
+            RelayTimeouts::default(),
+        ));
+
+        target.write_all(b"ping-from-target").await.unwrap();
+        let mut got = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut got))
+            .await
+            .expect("buffered writer must flush without waiting for EOF or idle timeout")
+            .unwrap();
+        assert_eq!(&got, b"ping-from-target");
+
+        drop(client);
+        drop(target);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_does_not_truncate_active_half_closed_download() {
+        let (mut client, c_srv) = tokio::io::duplex(4096);
+        let (t_srv, mut target) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(c_srv);
+        let (tr, tw) = tokio::io::split(t_srv);
+
+        let timeouts = RelayTimeouts {
+            idle: Duration::from_secs(5),
+            uplink_only: Duration::from_millis(120),
+            downlink_only: Duration::from_millis(120),
+        };
+        let relay = tokio::spawn(relay_tcp_with_timeouts(cr, cw, tr, tw, timeouts));
+
+        // Client immediately half-closes its write side (HTTP/1.0 / nc style).
+        client.shutdown().await.unwrap();
+        let mut drain = [0u8; 16];
+        assert_eq!(target.read(&mut drain).await.unwrap(), 0);
+
+        // Target streams 6 chunks spaced 50ms apart (total 300ms > 120ms downlink_only).
+        let sender = tokio::spawn(async move {
+            for i in 0u8..6 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                target.write_all(&[i; 16]).await.unwrap();
+            }
+            target.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        sender.await.unwrap();
+        relay.await.unwrap().unwrap();
+        assert_eq!(received.len(), 6 * 16);
+    }
+
+    #[tokio::test]
+    async fn relay_propagates_io_error_immediately() {
+        struct FailingReader;
+        impl AsyncRead for FailingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "aead decrypt error",
+                )))
+            }
+        }
+
+        let (_c, cw) = tokio::io::duplex(1024);
+        let (tr, tw) = tokio::io::duplex(1024);
+        let started = Instant::now();
+        let err = relay_tcp_with_timeouts(
+            FailingReader,
+            cw,
+            tr,
+            tw,
+            RelayTimeouts {
+                idle: Duration::from_secs(60),
+                uplink_only: Duration::from_secs(10),
+                downlink_only: Duration::from_secs(10),
+            },
+        )
+        .await
+        .expect_err("relay must propagate reader errors immediately");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}

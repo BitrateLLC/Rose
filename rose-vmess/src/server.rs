@@ -1,7 +1,8 @@
 use crate::crypto::{derive_auth_id_key, derive_cmd_key};
 use crate::protocol::{ReplayGuard, UserEntry};
 use crate::{session, tls, Dialer, Endpoint, Error, Result, TlsConfig, Uuid};
-use rose_core::{with_optional_timeout, DefaultDialer};
+use rose_core::xudp::XudpRegistry;
+use rose_core::{configure_tcp_stream, with_optional_timeout, BehaviorSeedDrainer, DefaultDialer};
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
@@ -16,6 +17,7 @@ use tokio::sync::Semaphore;
 mod tests;
 
 const DEFAULT_MAX_TIME_DIFF: Duration = Duration::from_secs(120);
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A configured VMess AEAD inbound user.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,7 +68,7 @@ impl ServerConfig {
             tls: None,
             max_time_diff: DEFAULT_MAX_TIME_DIFF,
             dialer: None,
-            handshake_timeout: None,
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             connect_timeout: None,
             max_connections: None,
         }
@@ -142,6 +144,8 @@ struct ServerState {
     tls: Option<TlsConfig>,
     replay_guard: ReplayGuard,
     dialer: Arc<dyn Dialer>,
+    xudp_registry: Arc<XudpRegistry>,
+    behavior_seed: u64,
     max_time_diff: Duration,
     handshake_timeout: Option<Duration>,
     limiter: Option<Arc<Semaphore>>,
@@ -158,6 +162,11 @@ impl VmessServer {
         if let Some(tls_cfg) = &config.tls {
             tls_cfg.validate()?;
         }
+        let mut seed_bytes = Vec::with_capacity(config.users.len() * 16);
+        for user in &config.users {
+            seed_bytes.extend_from_slice(user.uuid.as_bytes());
+        }
+        let behavior_seed = BehaviorSeedDrainer::seed_from_bytes(&seed_bytes);
         let users = UserStore::new(config.users)?;
         let dialer: Arc<dyn Dialer> = config
             .dialer
@@ -173,6 +182,8 @@ impl VmessServer {
                 tls: config.tls,
                 replay_guard: ReplayGuard::new(config.max_time_diff),
                 dialer,
+                xudp_registry: Arc::new(XudpRegistry::new()),
+                behavior_seed,
                 max_time_diff: config.max_time_diff,
                 handshake_timeout: config.handshake_timeout,
                 limiter,
@@ -207,9 +218,7 @@ impl VmessServer {
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = server.serve_connection(stream).await {
-                    eprintln!("vmess connection failed: {error}");
-                }
+                let _ = server.serve_connection(stream).await;
             });
         }
     }
@@ -217,6 +226,7 @@ impl VmessServer {
     /// Serves one accepted TCP connection, terminating built-in TLS 1.3 first
     /// if [`ServerConfig::tls`] is configured.
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         if let Some(tls_cfg) = &self.state.tls {
             let tls_stream = with_optional_timeout(self.state.handshake_timeout, async {
@@ -233,6 +243,8 @@ impl VmessServer {
                 &self.state.users,
                 &self.state.replay_guard,
                 self.state.dialer.as_ref(),
+                Arc::clone(&self.state.xudp_registry),
+                Some(self.state.behavior_seed),
                 self.state.max_time_diff,
                 self.state.handshake_timeout,
             )
@@ -246,6 +258,8 @@ impl VmessServer {
                 &self.state.users,
                 &self.state.replay_guard,
                 self.state.dialer.as_ref(),
+                Arc::clone(&self.state.xudp_registry),
+                Some(self.state.behavior_seed),
                 self.state.max_time_diff,
                 self.state.handshake_timeout,
             )
@@ -272,6 +286,8 @@ impl VmessServer {
             &self.state.users,
             &self.state.replay_guard,
             self.state.dialer.as_ref(),
+            Arc::clone(&self.state.xudp_registry),
+            Some(self.state.behavior_seed),
             self.state.max_time_diff,
             self.state.handshake_timeout,
         )

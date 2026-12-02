@@ -12,7 +12,10 @@ use crate::udp::UdpState;
 use crate::{Error, Result};
 use bytes::Bytes;
 use rose_core::quic::quinn::{self, Connection, Endpoint as QuicEndpoint, TransportConfig};
-use rose_core::quic::{build_endpoint_config, build_server_config};
+use rose_core::quic::{
+    apply_congestion_control, build_endpoint_config, build_server_config, BrutalControllerFactory,
+    BrutalHandle, CongestionControl,
+};
 use rose_core::tls::TlsConfig;
 use rose_core::{with_optional_timeout, DefaultDialer, Dialer, Endpoint, SessionContext};
 use std::fmt;
@@ -27,6 +30,7 @@ const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_H3_HEADERS_LEN: usize = 16 * 1024;
+const H3_ERR_NO_ERROR: u32 = 0x0100;
 const H3_ERR_FRAME_UNEXPECTED: u32 = 0x0105;
 
 /// A configured Hysteria 2 user credential.
@@ -89,9 +93,15 @@ pub struct ServerConfig {
     pub tls: TlsConfig,
     pub salamander_password: Option<String>,
     pub masquerade: MasqueradeConfig,
-    /// Advertised `Hysteria-CC-RX` value in bytes/sec (`0` = `"auto"`).
+    /// Server max transmit bandwidth in bytes/sec (`0` = use BBR/`auto` congestion control).
+    pub send_bps: u64,
+    /// Advertised `Hysteria-CC-RX` receive bandwidth in bytes/sec (`0` = `"auto"`).
     pub recv_bps: u64,
+    /// When `true`, ignores client `Hysteria-CC-RX` and uses BBR (`auto`) congestion control.
+    pub ignore_client_bandwidth: bool,
     pub udp_enabled: bool,
+    /// Connection-level authentication watchdog timeout (default: 10s).
+    pub auth_timeout: Duration,
     pub dial_timeout: Option<Duration>,
     pub udp_idle_timeout: Duration,
     pub max_idle_timeout: Duration,
@@ -105,8 +115,11 @@ impl ServerConfig {
             tls,
             salamander_password: None,
             masquerade: MasqueradeConfig::default(),
+            send_bps: 0,
             recv_bps: 0,
+            ignore_client_bandwidth: false,
             udp_enabled: true,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
             dial_timeout: Some(DEFAULT_DIAL_TIMEOUT),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             max_idle_timeout: DEFAULT_MAX_IDLE_TIMEOUT,
@@ -124,8 +137,23 @@ impl ServerConfig {
         self
     }
 
+    pub fn with_send_bps(mut self, send_bps: u64) -> Self {
+        self.send_bps = send_bps;
+        self
+    }
+
     pub fn with_recv_bps(mut self, recv_bps: u64) -> Self {
         self.recv_bps = recv_bps;
+        self
+    }
+
+    pub fn with_ignore_client_bandwidth(mut self, ignore: bool) -> Self {
+        self.ignore_client_bandwidth = ignore;
+        self
+    }
+
+    pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
+        self.auth_timeout = timeout;
         self
     }
 
@@ -167,8 +195,11 @@ pub struct Hysteria2Server<D: Dialer = DefaultDialer> {
     tls: TlsConfig,
     salamander_password: Option<String>,
     masquerade: MasqueradeConfig,
+    send_bps: u64,
     recv_bps: u64,
+    ignore_client_bandwidth: bool,
     udp_enabled: bool,
+    auth_timeout: Duration,
     dial_timeout: Option<Duration>,
     udp_idle_timeout: Duration,
     max_idle_timeout: Duration,
@@ -183,8 +214,11 @@ impl<D: Dialer> Clone for Hysteria2Server<D> {
             tls: self.tls.clone(),
             salamander_password: self.salamander_password.clone(),
             masquerade: self.masquerade.clone(),
+            send_bps: self.send_bps,
             recv_bps: self.recv_bps,
+            ignore_client_bandwidth: self.ignore_client_bandwidth,
             udp_enabled: self.udp_enabled,
+            auth_timeout: self.auth_timeout,
             dial_timeout: self.dial_timeout,
             udp_idle_timeout: self.udp_idle_timeout,
             max_idle_timeout: self.max_idle_timeout,
@@ -210,13 +244,33 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             tls: config.tls,
             salamander_password: config.salamander_password,
             masquerade: config.masquerade,
+            send_bps: config.send_bps,
             recv_bps: config.recv_bps,
+            ignore_client_bandwidth: config.ignore_client_bandwidth,
             udp_enabled: config.udp_enabled,
+            auth_timeout: config.auth_timeout,
             dial_timeout: config.dial_timeout,
             udp_idle_timeout: config.udp_idle_timeout,
             max_idle_timeout: config.max_idle_timeout,
             dialer: Arc::new(dialer),
         })
+    }
+
+    fn build_connection_transport(&self, brutal: Option<BrutalHandle>) -> TransportConfig {
+        let mut transport = TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        if let Some(handle) = brutal {
+            transport.congestion_controller_factory(Arc::new(BrutalControllerFactory::new(
+                handle,
+                CongestionControl::Bbr,
+            )));
+        } else {
+            apply_congestion_control(&mut transport, CongestionControl::Bbr);
+        }
+        if let Ok(idle) = self.max_idle_timeout.try_into() {
+            transport.max_idle_timeout(Some(idle));
+        }
+        transport
     }
 
     pub fn update_users(&self, users: Vec<Hysteria2User>) -> Result<()> {
@@ -228,12 +282,7 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
 
     /// Binds a QUIC endpoint on `config.listen` (wrapping with Salamander if configured).
     pub async fn bind_endpoint(&self) -> Result<(QuicEndpoint, SocketAddr)> {
-        let mut transport = TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        if let Ok(idle) = self.max_idle_timeout.try_into() {
-            transport.max_idle_timeout(Some(idle));
-        }
-
+        let transport = self.build_connection_transport(None);
         let server_cfg = build_server_config(&self.tls, Some(&["h3"]), transport)?;
 
         if let Some(psk) = &self.salamander_password {
@@ -272,11 +321,21 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
 
     /// Serves incoming QUIC connections on an existing [`QuicEndpoint`].
     pub async fn serve_endpoint(&self, endpoint: QuicEndpoint) -> Result<()> {
+        let base_cfg =
+            build_server_config(&self.tls, Some(&["h3"]), self.build_connection_transport(None))?;
         while let Some(incoming) = endpoint.accept().await {
             let server = self.clone();
+            let mut conn_cfg = base_cfg.clone();
+            let brutal = BrutalHandle::new(0);
+            conn_cfg.transport_config(Arc::new(
+                server.build_connection_transport(Some(brutal.clone())),
+            ));
             tokio::spawn(async move {
-                if let Ok(conn) = incoming.await {
-                    let _ = server.serve_connection(conn).await;
+                let Ok(connecting) = incoming.accept_with(Arc::new(conn_cfg)) else {
+                    return;
+                };
+                if let Ok(conn) = connecting.await {
+                    let _ = server.serve_connection_with_cc(conn, Some(brutal)).await;
                 }
             });
         }
@@ -285,9 +344,35 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
 
     /// Handles a single established QUIC connection speaking HTTP/3 + Hysteria 2.
     pub async fn serve_connection(&self, conn: Connection) -> Result<()> {
+        self.serve_connection_with_cc(conn, None).await
+    }
+
+    async fn serve_connection_with_cc(
+        &self,
+        conn: Connection,
+        brutal: Option<BrutalHandle>,
+    ) -> Result<()> {
         let peer_addr = conn.remote_address();
         let (auth_tx, auth_rx) = watch::channel::<Option<Option<String>>>(None);
+        let auth_claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let udp_state = Arc::new(UdpState::new());
+
+        // Connection-level authentication watchdog (closes idle unauthenticated QUIC
+        // connections with H3_NO_ERROR so active probers see normal HTTP/3 closure).
+        let conn_watchdog = conn.clone();
+        let mut watchdog_rx = auth_rx.clone();
+        let auth_timeout = self.auth_timeout;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(auth_timeout) => {
+                    if watchdog_rx.borrow().is_none() {
+                        conn_watchdog.close(H3_ERR_NO_ERROR.into(), b"");
+                    }
+                }
+                _ = watchdog_rx.changed() => {}
+                _ = conn_watchdog.closed() => {}
+            }
+        });
 
         // Open server HTTP/3 control stream (SETTINGS: QPACK capacity 0, H3_DATAGRAM = 1)
         let control_stream = conn.open_uni().await;
@@ -336,23 +421,29 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         let conn_bi = conn.clone();
         let auth_tx_bi = auth_tx.clone();
         let auth_rx_bi = auth_rx.clone();
+        let auth_claimed_bi = Arc::clone(&auth_claimed);
+        let brutal_bi = brutal.clone();
         let bi_task = tokio::spawn(async move {
             while let Ok((mut send, mut recv)) = conn_bi.accept_bi().await {
                 let srv = server_bi.clone();
                 let a_tx = auth_tx_bi.clone();
                 let a_rx = auth_rx_bi.clone();
+                let a_claimed = Arc::clone(&auth_claimed_bi);
+                let brutal_stream = brutal_bi.clone();
                 tokio::spawn(async move {
-                    let first_varint = match read_first_non_grease_frame(&mut recv).await {
-                        Ok(v) => v,
-                        Err(_) => {
-                            let _ = send.reset(H3_ERR_FRAME_UNEXPECTED.into());
-                            return;
-                        }
-                    };
+                    let first_varint =
+                        match read_first_non_grease_frame(&mut recv, srv.auth_timeout).await {
+                            Ok(v) => v,
+                            Err(_) => {
+                                let _ = send.reset(H3_ERR_FRAME_UNEXPECTED.into());
+                                return;
+                            }
+                        };
 
                     if first_varint == H3_FRAME_HEADERS {
                         // HTTP/3 request stream (/auth or masquerade)
-                        srv.handle_h3_request(send, recv, a_tx, a_rx).await;
+                        srv.handle_h3_request(send, recv, a_tx, a_claimed, brutal_stream)
+                            .await;
                     } else if first_varint == HYSTERIA_TCP_REQUEST_TYPE {
                         // Hysteria 2 TCP proxy stream — MUST be authenticated first!
                         // Use identical H3 error code as unknown frames when unauthenticated
@@ -398,10 +489,11 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
         auth_tx: watch::Sender<Option<Option<String>>>,
-        auth_rx: watch::Receiver<Option<Option<String>>>,
+        auth_claimed: Arc<std::sync::atomic::AtomicBool>,
+        brutal: Option<BrutalHandle>,
     ) {
         let Ok(raw_len) =
-            with_optional_timeout(Some(DEFAULT_AUTH_TIMEOUT), read_varint(&mut recv)).await
+            with_optional_timeout(Some(self.auth_timeout), read_varint(&mut recv)).await
         else {
             return;
         };
@@ -412,7 +504,7 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             return;
         }
         let mut header_block = vec![0u8; headers_len];
-        if with_optional_timeout(Some(DEFAULT_AUTH_TIMEOUT), async {
+        if with_optional_timeout(Some(self.auth_timeout), async {
             recv.read_exact(&mut header_block)
                 .await
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, e.to_string()))
@@ -445,21 +537,52 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             .iter()
             .find(|(k, _)| k == "hysteria-auth")
             .map(|(_, v)| v.as_str());
+        let client_cc_rx = headers
+            .iter()
+            .find(|(k, _)| k == "hysteria-cc-rx")
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
 
-        let already_authed = auth_rx.borrow().is_some();
+        let already_authed = auth_claimed.load(std::sync::atomic::Ordering::Acquire);
         if !already_authed
             && method == "POST"
             && path == "/auth"
             && authority.eq_ignore_ascii_case("hysteria")
         {
             if let Some(presented) = auth_header {
-                if let Some(user_name) = self.authenticate(presented) {
+                if let Some(user_name) = self.authenticate(presented)
+                    && auth_claimed
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
                     let _ = auth_tx.send(Some(user_name));
                     let udp_val = if self.udp_enabled { "true" } else { "false" };
-                    let rx_val = if self.recv_bps == 0 {
-                        "auto".to_string()
+                    const MIN_BRUTAL_BPS: u64 = 65_536;
+                    let rx_val = if !self.ignore_client_bandwidth && client_cc_rx > 0 {
+                        // Only engage Brutal when the server explicitly configured a send
+                        // bandwidth cap (`send_bps > 0`). When `send_bps == 0`, keep BBR/auto
+                        // so a client sending `Hysteria-CC-RX: u64::MAX` cannot disable QUIC CC.
+                        if self.send_bps > 0 {
+                            let negotiated_send = self
+                                .send_bps
+                                .min(client_cc_rx)
+                                .clamp(MIN_BRUTAL_BPS, rose_core::quic::MAX_BRUTAL_BPS);
+                            if let Some(handle) = &brutal {
+                                handle.set_bps(negotiated_send);
+                            }
+                        }
+                        if self.recv_bps > 0 {
+                            self.recv_bps.to_string()
+                        } else {
+                            "auto".to_string()
+                        }
                     } else {
-                        self.recv_bps.to_string()
+                        "auto".to_string()
                     };
                     let padding = generate_hysteria_padding();
                     let resp = encode_h3_response(
@@ -560,8 +683,11 @@ mod tests;
 
 /// Reads the first non-GREASE frame/request varint on a bidirectional stream,
 /// skipping up to 8 RFC 9114 §7.2.8 GREASE frames (`0x1f * N + 0x21`).
-async fn read_first_non_grease_frame(recv: &mut quinn::RecvStream) -> Result<u64> {
-    with_optional_timeout(Some(DEFAULT_AUTH_TIMEOUT), async {
+async fn read_first_non_grease_frame(
+    recv: &mut quinn::RecvStream,
+    timeout: Duration,
+) -> Result<u64> {
+    with_optional_timeout(Some(timeout), async {
         for _ in 0..8 {
             let ft = read_varint(recv).await?;
             // Note: Hysteria 2 deliberately uses 0x401 (0x1f * 32 + 0x21), which sits inside

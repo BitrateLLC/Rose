@@ -1,9 +1,10 @@
 use rose_core::tls::{DirectAsyncRead, DirectAsyncWrite};
 use rose_core::Uuid;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[cfg(test)]
 #[path = "../tests/unit/vision.rs"]
@@ -16,85 +17,323 @@ pub(crate) const COMMAND_PADDING_CONTINUE: u8 = 0x00;
 pub(crate) const COMMAND_PADDING_END: u8 = 0x01;
 pub(crate) const COMMAND_PADDING_DIRECT: u8 = 0x02;
 
-const TLS_CLIENT_HANDSHAKE_START: [u8; 3] = [0x16, 0x03, 0x01];
+/// Matches Xray-core's `TlsClientHandShakeStart = []byte{0x16, 0x03}` (covers SSL 3.0 / TLS 1.0-1.3 ClientHello).
+const TLS_CLIENT_HANDSHAKE_START: [u8; 2] = [0x16, 0x03];
 const TLS_SERVER_HANDSHAKE_START: [u8; 3] = [0x16, 0x03, 0x03];
 const TLS_APPLICATION_DATA_START: [u8; 3] = [0x17, 0x03, 0x03];
 const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+/// RFC 8446 `TLS_AES_128_CCM_8_SHA256` is excluded from XTLS direct-copy per Xray-core.
+const TLS13_CIPHER_AES_128_CCM_8_SHA256: u16 = 0x1305;
 
-const MAX_PADDED_CONTENT_CHUNK: usize = 8192;
+/// Total padded Vision block budget (8192 bytes) minus 16-byte UUID and 5-byte padding header.
+const MAX_PADDED_CONTENT_CHUNK: usize = 8192 - 21;
 const INITIAL_PACKETS_TO_FILTER: u8 = 8;
+/// Fallback write cap while waiting for a TLS 1.3 Application Data record boundary
+/// so fragmented/non-standard streams never stay stuck in long-padding forever.
+const MAX_PADDING_WRITES_BEFORE_END: u16 = 32;
+
+#[derive(Debug)]
+struct FilterState {
+    client_packets_to_filter: u8,
+    server_packets_to_filter: u8,
+    remaining_server_hello: i32,
+    server_hello_prefix: Vec<u8>,
+    server_hello_tail: [u8; 5],
+    server_hello_tail_len: usize,
+    cipher: u16,
+    is_tls: bool,
+    is_tls12_or_above: bool,
+    is_tls13: bool,
+    enable_xtls: bool,
+}
+
+impl Default for FilterState {
+    fn default() -> Self {
+        Self {
+            client_packets_to_filter: INITIAL_PACKETS_TO_FILTER,
+            server_packets_to_filter: INITIAL_PACKETS_TO_FILTER,
+            remaining_server_hello: -1,
+            server_hello_prefix: Vec::new(),
+            server_hello_tail: [0u8; 5],
+            server_hello_tail_len: 0,
+            cipher: 0,
+            is_tls: false,
+            is_tls12_or_above: false,
+            is_tls13: false,
+            enable_xtls: false,
+        }
+    }
+}
+
+impl FilterState {
+    /// Accumulates up to the first 80 bytes of ServerHello (enough to cover
+    /// record_hdr(5) + hs_hdr(4) + ver(2) + random(32) + sid_len(1) + sid(<=32) + cipher(2) = 78B)
+    /// across fragments so `TLS_AES_128_CCM_8_SHA256` (0x1305) is never missed.
+    fn capture_server_hello_cipher(&mut self, fragment: &[u8]) {
+        const MAX_SH_PREFIX: usize = 80;
+        if self.cipher != 0 || self.server_hello_prefix.len() >= MAX_SH_PREFIX {
+            return;
+        }
+        let need = MAX_SH_PREFIX - self.server_hello_prefix.len();
+        self.server_hello_prefix
+            .extend_from_slice(&fragment[..fragment.len().min(need)]);
+        if self.server_hello_prefix.len() >= 44 {
+            let sid_len = self.server_hello_prefix[43] as usize;
+            let cs_off = 44 + sid_len;
+            if cs_off + 2 <= self.server_hello_prefix.len() {
+                self.cipher = u16::from_be_bytes([
+                    self.server_hello_prefix[cs_off],
+                    self.server_hello_prefix[cs_off + 1],
+                ]);
+                if self.cipher == TLS13_CIPHER_AES_128_CCM_8_SHA256 {
+                    self.enable_xtls = false;
+                }
+            }
+        }
+    }
+}
 
 /// Shared TLS-inspection state between the upload (reader) and download (writer)
 /// directions of one `xtls-rprx-vision` connection.
 pub(crate) struct VisionState {
     user_uuid: [u8; 16],
-    packets_to_filter: AtomicU8,
-    is_tls: AtomicBool,
-    is_tls12_or_above: AtomicBool,
-    is_tls13: AtomicBool,
-    enable_xtls: AtomicBool,
+    inner: Mutex<FilterState>,
 }
 
 impl VisionState {
     pub fn new(user_uuid: Uuid) -> Arc<Self> {
         Arc::new(Self {
             user_uuid: *user_uuid.as_bytes(),
-            packets_to_filter: AtomicU8::new(INITIAL_PACKETS_TO_FILTER),
-            is_tls: AtomicBool::new(false),
-            is_tls12_or_above: AtomicBool::new(false),
-            is_tls13: AtomicBool::new(false),
-            enable_xtls: AtomicBool::new(false),
+            inner: Mutex::new(FilterState::default()),
         })
     }
 
-    pub fn filter_tls(&self, buf: &[u8]) {
-        if buf.len() < 6 {
+    /// Inspects client -> target (uplink) traffic only for a TLS ClientHello.
+    /// Never touches `remaining_server_hello` or `enable_xtls`, preventing
+    /// client-injected uplink bytes from spoofing TLS 1.3 ServerHello detection.
+    pub fn filter_client_tls(&self, buf: &[u8]) {
+        if buf.is_empty() {
             return;
         }
-        loop {
-            let n = self.packets_to_filter.load(Ordering::Acquire);
-            if n == 0 {
-                return;
-            }
-            if self
-                .packets_to_filter
-                .compare_exchange_weak(n, n - 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.client_packets_to_filter == 0 {
+            return;
         }
+        st.client_packets_to_filter = st.client_packets_to_filter.saturating_sub(1);
 
-        if buf.starts_with(&TLS_SERVER_HANDSHAKE_START) && buf[5] == 0x02 {
-            self.is_tls.store(true, Ordering::Release);
-            self.is_tls12_or_above.store(true, Ordering::Release);
-            if contains_subslice(buf, &TLS13_SUPPORTED_VERSIONS) {
-                self.is_tls13.store(true, Ordering::Release);
-                self.enable_xtls.store(true, Ordering::Release);
+        if buf.len() >= 6 && buf.starts_with(&TLS_CLIENT_HANDSHAKE_START) && buf[5] == 0x01 {
+            st.is_tls = true;
+        }
+    }
+
+    /// Inspects target -> client (downlink) traffic for ServerHello and TLS 1.3
+    /// `supported_versions`, strictly bounded to the ServerHello record length.
+    pub fn filter_server_tls(&self, buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.server_packets_to_filter == 0 {
+            return;
+        }
+        st.server_packets_to_filter = st.server_packets_to_filter.saturating_sub(1);
+
+        if st.remaining_server_hello == -1 {
+            if buf.len() >= 6 && buf.starts_with(&TLS_SERVER_HANDSHAKE_START) && buf[5] == 0x02 {
+                st.is_tls = true;
+                st.is_tls12_or_above = true;
+                let record_total = (u16::from_be_bytes([buf[3], buf[4]]) as usize) + 5;
+                let scan_len = buf.len().min(record_total);
+                let sh_slice = &buf[..scan_len];
+                st.remaining_server_hello = (record_total as i32) - (scan_len as i32);
+
+                st.capture_server_hello_cipher(sh_slice);
+                if contains_subslice(sh_slice, &TLS13_SUPPORTED_VERSIONS) {
+                    st.is_tls13 = true;
+                    if st.cipher != TLS13_CIPHER_AES_128_CCM_8_SHA256 {
+                        st.enable_xtls = true;
+                    }
+                }
+                if st.remaining_server_hello <= 0 {
+                    st.remaining_server_hello = 0;
+                    st.server_hello_tail_len = 0;
+                } else {
+                    let keep = sh_slice.len().min(5);
+                    st.server_hello_tail[..keep].copy_from_slice(&sh_slice[sh_slice.len() - keep..]);
+                    st.server_hello_tail_len = keep;
+                }
             }
-        } else if buf.starts_with(&TLS_CLIENT_HANDSHAKE_START) && buf[5] == 0x01 {
-            self.is_tls.store(true, Ordering::Release);
+        } else if st.remaining_server_hello > 0 {
+            // Continuation fragment of a multi-packet ServerHello, strictly clamped
+            // to `remaining_server_hello` so trailing records are never scanned.
+            let scan_len = buf.len().min(st.remaining_server_hello as usize);
+            let sh_slice = &buf[..scan_len];
+            st.remaining_server_hello -= scan_len as i32;
+            st.capture_server_hello_cipher(sh_slice);
+
+            let mut matched_tls13 = contains_subslice(sh_slice, &TLS13_SUPPORTED_VERSIONS);
+            if !matched_tls13 && st.server_hello_tail_len > 0 {
+                let mut bridge = [0u8; 10];
+                let head_len = st.server_hello_tail_len;
+                let tail_take = sh_slice.len().min(5);
+                bridge[..head_len].copy_from_slice(&st.server_hello_tail[..head_len]);
+                bridge[head_len..head_len + tail_take].copy_from_slice(&sh_slice[..tail_take]);
+                matched_tls13 =
+                    contains_subslice(&bridge[..head_len + tail_take], &TLS13_SUPPORTED_VERSIONS);
+            }
+            if matched_tls13 {
+                st.is_tls13 = true;
+                if st.cipher != TLS13_CIPHER_AES_128_CCM_8_SHA256 {
+                    st.enable_xtls = true;
+                }
+            }
+            if st.remaining_server_hello <= 0 {
+                st.remaining_server_hello = 0;
+                st.server_hello_tail_len = 0;
+            } else {
+                let mut combined = [0u8; 10];
+                let prev = st.server_hello_tail_len;
+                let take = sh_slice.len().min(5);
+                let combined_len = if sh_slice.len() >= 5 {
+                    combined[..5].copy_from_slice(&sh_slice[sh_slice.len() - 5..]);
+                    5
+                } else {
+                    combined[..prev].copy_from_slice(&st.server_hello_tail[..prev]);
+                    combined[prev..prev + take].copy_from_slice(sh_slice);
+                    prev + take
+                };
+                let keep = combined_len.min(5);
+                st.server_hello_tail[..keep]
+                    .copy_from_slice(&combined[combined_len - keep..combined_len]);
+                st.server_hello_tail_len = keep;
+            }
         }
     }
 
     pub fn is_tls(&self) -> bool {
-        self.is_tls.load(Ordering::Acquire)
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_tls
+    }
+
+    pub fn is_tls12_or_above(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_tls12_or_above
     }
 
     pub fn enable_xtls(&self) -> bool {
-        self.enable_xtls.load(Ordering::Acquire)
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enable_xtls
     }
 
-    pub fn packets_remaining(&self) -> u8 {
-        self.packets_to_filter.load(Ordering::Acquire)
+    pub fn server_packets_remaining(&self) -> u8 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .server_packets_to_filter
     }
 }
 
+/// Tracks TLS record boundaries across arbitrarily split or coalesced downlink
+/// writes so `VisionWriter` can switch to `COMMAND_PADDING_DIRECT` at the exact
+/// end of a TLS 1.3 Application Data record even when a 16 KiB+ record spans
+/// multiple TCP segments.
+#[derive(Default)]
+struct TlsRecordTracker {
+    hdr_buf: [u8; 5],
+    hdr_len: usize,
+    remaining_in_record: usize,
+    last_record_type: u8,
+    saw_app_data: bool,
+    broken: bool,
+}
+
+impl TlsRecordTracker {
+    /// Feeds `buf` into the record boundary tracker and returns `true` if `buf`
+    /// ends cleanly on a complete TLS Application Data (`0x17`) record boundary.
+    fn feed(&mut self, buf: &[u8]) -> bool {
+        if self.broken || buf.is_empty() {
+            return false;
+        }
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            if self.remaining_in_record > 0 {
+                let take = (buf.len() - pos).min(self.remaining_in_record);
+                pos += take;
+                self.remaining_in_record -= take;
+                continue;
+            }
+            let need = 5 - self.hdr_len;
+            let take = (buf.len() - pos).min(need);
+            self.hdr_buf[self.hdr_len..self.hdr_len + take].copy_from_slice(&buf[pos..pos + take]);
+            self.hdr_len += take;
+            pos += take;
+            if self.hdr_len == 5 {
+                let content_type = self.hdr_buf[0];
+                let major = self.hdr_buf[1];
+                let rec_len = u16::from_be_bytes([self.hdr_buf[3], self.hdr_buf[4]]) as usize;
+                if !matches!(content_type, 0x14..=0x17) || major != 0x03 || rec_len > 16_384 + 256 {
+                    self.broken = true;
+                    return false;
+                }
+                self.last_record_type = content_type;
+                if content_type == 0x17 {
+                    self.saw_app_data = true;
+                }
+                self.remaining_in_record = rec_len;
+                self.hdr_len = 0;
+            }
+        }
+        !self.broken
+            && self.hdr_len == 0
+            && self.remaining_in_record == 0
+            && self.last_record_type == 0x17
+    }
+}
+
+/// Returns `true` if `buf` consists of one or more complete TLS records
+/// starting with Application Data (`0x17 0x03 0x03`) with exact record alignment.
+/// Matches Xray-core's `IsCompleteRecord` so we never switch to direct copy mid-record.
+pub(crate) fn is_complete_tls_app_data(buf: &[u8]) -> bool {
+    if buf.len() < 6 || !buf.starts_with(&TLS_APPLICATION_DATA_START) {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if buf.len() - offset < 5 {
+            return false;
+        }
+        let content_type = buf[offset];
+        if !matches!(content_type, 0x14..=0x17) || buf[offset + 1] != 0x03 {
+            return false;
+        }
+        let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
+        offset += 5;
+        if rec_len > buf.len() - offset {
+            return false;
+        }
+        offset += rec_len;
+    }
+    offset == buf.len()
+}
+
 /// Async unpadding reader for `xtls-rprx-vision` that transitions `inner` to
-/// raw direct-copy reads when `CommandPaddingDirect` (`0x02`) is received.
+/// raw direct-copy reads when `CommandPaddingDirect` (`0x02`) is received (if allowed).
 pub(crate) struct VisionReader<R: DirectAsyncRead> {
     inner: R,
     state: Arc<VisionState>,
+    allow_direct: bool,
     within_padding: bool,
     uuid_checked: bool,
     need_header: bool,
@@ -109,9 +348,14 @@ pub(crate) struct VisionReader<R: DirectAsyncRead> {
 
 impl<R: DirectAsyncRead> VisionReader<R> {
     pub fn new(inner: R, state: Arc<VisionState>) -> Self {
+        Self::new_with_direct(inner, state, true)
+    }
+
+    pub fn new_with_direct(inner: R, state: Arc<VisionState>, allow_direct: bool) -> Self {
         Self {
             inner,
             state,
+            allow_direct,
             within_padding: true,
             uuid_checked: false,
             need_header: false,
@@ -123,19 +367,6 @@ impl<R: DirectAsyncRead> VisionReader<R> {
             out_buf: Vec::new(),
             out_pos: 0,
         }
-    }
-
-    async fn pull_raw(&mut self) -> io::Result<usize> {
-        if self.raw_pos > 0 {
-            self.raw_buf.drain(..self.raw_pos);
-            self.raw_pos = 0;
-        }
-        let mut tmp = [0u8; 16 * 1024];
-        let n = self.inner.read(&mut tmp).await?;
-        if n > 0 {
-            self.raw_buf.extend_from_slice(&tmp[..n]);
-        }
-        Ok(n)
     }
 
     fn process_padding_bytes(&mut self) {
@@ -150,7 +381,8 @@ impl<R: DirectAsyncRead> VisionReader<R> {
                     return;
                 }
                 self.uuid_checked = true;
-                if &self.raw_buf[self.raw_pos..self.raw_pos + 16] == &self.state.user_uuid {
+                if &self.raw_buf[self.raw_pos..self.raw_pos + 16] == self.state.user_uuid.as_slice()
+                {
                     self.raw_pos += 16;
                     self.need_header = true;
                 } else {
@@ -231,7 +463,9 @@ impl<R: DirectAsyncRead> VisionReader<R> {
                     self.raw_buf.clear();
                     self.raw_pos = 0;
                 }
-                self.inner.enable_direct_read();
+                if self.allow_direct {
+                    self.inner.enable_direct_read();
+                }
             }
             _ => {
                 self.within_padding = false;
@@ -244,127 +478,182 @@ impl<R: DirectAsyncRead> VisionReader<R> {
             }
         }
     }
+}
 
-    pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
+impl<R: DirectAsyncRead> AsyncRead for VisionReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
 
         loop {
-            if self.out_pos < self.out_buf.len() {
-                let n = (self.out_buf.len() - self.out_pos).min(buf.len());
-                buf[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
-                self.out_pos += n;
-                if self.out_pos == self.out_buf.len() {
-                    self.out_buf.clear();
-                    self.out_pos = 0;
+            if this.out_pos < this.out_buf.len() {
+                let n = (this.out_buf.len() - this.out_pos).min(out.remaining());
+                let slice = &this.out_buf[this.out_pos..this.out_pos + n];
+                out.put_slice(slice);
+                this.state.filter_client_tls(slice);
+                this.out_pos += n;
+                if this.out_pos == this.out_buf.len() {
+                    this.out_buf.clear();
+                    this.out_pos = 0;
                 }
-                self.state.filter_tls(&buf[..n]);
-                return Ok(n);
+                return Poll::Ready(Ok(()));
             }
 
-            if !self.within_padding {
-                let n = self.inner.read(buf).await?;
-                if n > 0 {
-                    self.state.filter_tls(&buf[..n]);
+            if !this.within_padding {
+                let before = out.filled().len();
+                match Pin::new(&mut this.inner).poll_read(cx, out) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {
+                        let filled = out.filled();
+                        if filled.len() > before {
+                            this.state.filter_client_tls(&filled[before..]);
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                return Ok(n);
             }
 
-            self.process_padding_bytes();
-            if self.out_pos < self.out_buf.len() {
+            this.process_padding_bytes();
+            if this.out_pos < this.out_buf.len() {
                 continue;
             }
 
-            let pulled = self.pull_raw().await?;
-            if pulled == 0 {
-                if !self.uuid_checked && self.raw_pos < self.raw_buf.len() {
-                    self.uuid_checked = true;
-                    self.within_padding = false;
-                    self.out_buf
-                        .extend_from_slice(&self.raw_buf[self.raw_pos..]);
-                    self.raw_buf.clear();
-                    self.raw_pos = 0;
-                    continue;
-                }
-                return Ok(0);
+            if this.raw_pos > 0 {
+                this.raw_buf.drain(..this.raw_pos);
+                this.raw_pos = 0;
             }
-            self.process_padding_bytes();
+            let mut tmp = [0u8; 16 * 1024];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    let pulled = rbuf.filled().len();
+                    if pulled == 0 {
+                        if !this.uuid_checked && this.raw_pos < this.raw_buf.len() {
+                            this.uuid_checked = true;
+                            this.within_padding = false;
+                            this.out_buf
+                                .extend_from_slice(&this.raw_buf[this.raw_pos..]);
+                            this.raw_buf.clear();
+                            this.raw_pos = 0;
+                            continue;
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.raw_buf.extend_from_slice(&tmp[..pulled]);
+                    this.process_padding_bytes();
+                }
+            }
         }
     }
 }
 
 /// Async padding writer for `xtls-rprx-vision` that transitions `inner` to raw
-/// direct-copy writes upon detecting inner TLS 1.3 application data.
+/// direct-copy writes upon detecting complete inner TLS 1.3 application data.
 pub(crate) struct VisionWriter<W: DirectAsyncWrite> {
     inner: W,
     state: Arc<VisionState>,
+    allow_direct: bool,
     is_padding: bool,
     write_once_uuid: bool,
+    record_tracker: TlsRecordTracker,
+    padded_writes: u16,
+    pending_write: Vec<u8>,
+    pending_pos: usize,
+    pending_switch_direct: bool,
+    pending_flush_before_direct: bool,
 }
 
 impl<W: DirectAsyncWrite> VisionWriter<W> {
     pub fn new(inner: W, state: Arc<VisionState>) -> Self {
+        Self::new_with_direct(inner, state, true)
+    }
+
+    pub fn new_with_direct(inner: W, state: Arc<VisionState>, allow_direct: bool) -> Self {
         Self {
             inner,
             state,
+            allow_direct,
             is_padding: true,
             write_once_uuid: true,
+            record_tracker: TlsRecordTracker::default(),
+            padded_writes: 0,
+            pending_write: Vec::new(),
+            pending_pos: 0,
+            pending_switch_direct: false,
+            pending_flush_before_direct: false,
         }
     }
 
+    #[cfg(test)]
     pub fn inner_mut(&mut self) -> &mut W {
         &mut self.inner
     }
 
-    async fn write_padded_chunk(
-        &mut self,
-        content: &[u8],
-        command: u8,
-        long_padding: bool,
-    ) -> io::Result<()> {
+    fn append_padded_chunk(&mut self, content: &[u8], command: u8, long_padding: bool) {
         let content_len = content.len();
         let padding_len = choose_padding_len(content_len, long_padding);
 
         let uuid_extra = if self.write_once_uuid { 16 } else { 0 };
-        let mut block = Vec::with_capacity(uuid_extra + 5 + content_len + padding_len);
+        self.pending_write
+            .reserve(uuid_extra + 5 + content_len + padding_len);
         if self.write_once_uuid {
-            block.extend_from_slice(&self.state.user_uuid);
+            self.pending_write.extend_from_slice(&self.state.user_uuid);
             self.write_once_uuid = false;
         }
-        block.push(command);
-        block.extend_from_slice(&(content_len as u16).to_be_bytes());
-        block.extend_from_slice(&(padding_len as u16).to_be_bytes());
-        block.extend_from_slice(content);
+        self.pending_write.push(command);
+        self.pending_write
+            .extend_from_slice(&(content_len as u16).to_be_bytes());
+        self.pending_write
+            .extend_from_slice(&(padding_len as u16).to_be_bytes());
+        self.pending_write.extend_from_slice(content);
 
         if padding_len > 0 {
-            let start = block.len();
-            block.resize(start + padding_len, 0);
-            let _ = getrandom::fill(&mut block[start..]);
+            let start = self.pending_write.len();
+            self.pending_write.resize(start + padding_len, 0);
+            let _ = getrandom::fill(&mut self.pending_write[start..]);
         }
-
-        self.inner.write_all(&block).await
     }
 
-    pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        if !self.is_padding {
-            self.inner.write_all(buf).await?;
-            return self.inner.flush().await;
-        }
+    fn encode_padded(&mut self, buf: &[u8]) {
+        self.state.filter_server_tls(buf);
+        self.padded_writes = self.padded_writes.saturating_add(1);
+        let on_app_data_boundary = self.record_tracker.feed(buf);
 
-        self.state.filter_tls(buf);
+        let is_tls = self.state.is_tls();
+        let is_tls12_or_above = self.state.is_tls12_or_above();
+        let enable_xtls = self.allow_direct && self.state.enable_xtls();
+        let complete_app_data = is_tls
+            && (on_app_data_boundary
+                || (self.record_tracker.broken && is_complete_tls_app_data(buf)));
+        let saw_app_data = is_tls
+            && (self.record_tracker.saw_app_data || buf.starts_with(&TLS_APPLICATION_DATA_START));
 
-        let is_app_data = buf.starts_with(&TLS_APPLICATION_DATA_START);
-        let (final_cmd, long_padding, switch_direct) = if self.state.enable_xtls() && is_app_data {
-            (COMMAND_PADDING_DIRECT, false, true)
-        } else if self.state.is_tls() && self.state.packets_remaining() > 0 {
-            (COMMAND_PADDING_CONTINUE, true, false)
-        } else {
-            (COMMAND_PADDING_END, false, false)
-        };
+        let (final_cmd, long_padding, stop_padding, switch_direct) =
+            if enable_xtls && complete_app_data {
+                (COMMAND_PADDING_DIRECT, true, true, true)
+            } else if !enable_xtls && saw_app_data {
+                // Non-XTLS TLS (e.g. TLS 1.2, CCM-8, or allow_direct=false): outer TLS
+                // continues framing, so we can exit padding as soon as Application Data
+                // starts without requiring exact record alignment.
+                (COMMAND_PADDING_END, true, true, false)
+            } else if (!is_tls12_or_above && self.state.server_packets_remaining() <= 1)
+                || (self.state.server_packets_remaining() == 0
+                    && (self.record_tracker.broken
+                        || self.padded_writes >= MAX_PADDING_WRITES_BEFORE_END))
+            {
+                (COMMAND_PADDING_END, is_tls, true, false)
+            } else {
+                (COMMAND_PADDING_CONTINUE, is_tls, false, false)
+            };
 
         let mut chunks = buf.chunks(MAX_PADDED_CONTENT_CHUNK).peekable();
         while let Some(chunk) = chunks.next() {
@@ -374,22 +663,92 @@ impl<W: DirectAsyncWrite> VisionWriter<W> {
             } else {
                 COMMAND_PADDING_CONTINUE
             };
-            self.write_padded_chunk(chunk, cmd, long_padding).await?;
+            self.append_padded_chunk(chunk, cmd, long_padding);
         }
-        self.inner.flush().await?;
 
-        if final_cmd == COMMAND_PADDING_END {
+        if stop_padding {
             self.is_padding = false;
-        } else if switch_direct {
-            self.is_padding = false;
-            self.inner.enable_direct_write();
         }
-        Ok(())
+        if switch_direct {
+            self.pending_switch_direct = true;
+        }
     }
 
-    pub async fn shutdown(&mut self) -> io::Result<()> {
-        self.inner.flush().await?;
-        self.inner.shutdown().await
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_pos < self.pending_write.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.pending_write[self.pending_pos..])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pending_pos += n;
+                }
+            }
+        }
+        if !self.pending_write.is_empty() {
+            self.pending_write.clear();
+            self.pending_pos = 0;
+        }
+        if self.pending_switch_direct {
+            self.pending_switch_direct = false;
+            self.pending_flush_before_direct = true;
+        }
+        if self.pending_flush_before_direct {
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    self.pending_flush_before_direct = false;
+                    self.inner.enable_direct_write();
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: DirectAsyncWrite> AsyncWrite for VisionWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if !this.is_padding {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+
+        this.encode_padded(buf);
+        // Best-effort immediate flush of the encoded padded block; any remaining
+        // bytes will be drained by subsequent poll_write / poll_flush / poll_shutdown.
+        let _ = this.poll_drain_pending(cx)?;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Poll::Pending = this.poll_drain_pending(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 

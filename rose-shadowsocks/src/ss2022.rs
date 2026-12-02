@@ -18,18 +18,17 @@ pub(crate) const HEADER_TYPE_SERVER: u8 = 1;
 pub(crate) const MAX_CHUNK_PAYLOAD: usize = 0xffff;
 pub(crate) const MAX_PADDING_LEN: usize = 900;
 const REQUEST_FIXED_PLAIN_LEN: usize = 1 + 8 + 2; // 11 bytes
-const MAX_TIME_DIFF_SECS: i64 = 30;
+const MAX_TIME_DIFF_SECS: u64 = 30;
 
-fn now_unix_secs() -> i64 {
+fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64
+        .as_secs()
 }
 
 fn verify_timestamp(epoch: u64) -> Result<()> {
-    let diff = (now_unix_secs() - epoch as i64).abs();
-    if diff > MAX_TIME_DIFF_SECS {
+    if now_unix_secs().abs_diff(epoch) > MAX_TIME_DIFF_SECS {
         return Err(Error::BadTimestamp);
     }
     Ok(())
@@ -343,7 +342,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
             // Fixed response header: type(1) + timestamp(8) + client_salt + initial_len(2)
             let mut fixed = Vec::with_capacity(1 + 8 + this.client_salt.len() + 2 + AEAD_TAG_LEN);
             fixed.push(HEADER_TYPE_SERVER);
-            fixed.extend_from_slice(&(now_unix_secs() as u64).to_be_bytes());
+            fixed.extend_from_slice(&now_unix_secs().to_be_bytes());
             fixed.extend_from_slice(&this.client_salt);
             fixed.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
             cipher
@@ -566,7 +565,7 @@ impl Ss2022UdpSessionState {
         let server_session_id = self.server_session_id;
         let server_packet_id = self.next_server_packet_id;
         self.next_server_packet_id = self.next_server_packet_id.wrapping_add(1);
-        let now = now_unix_secs() as u64;
+        let now = now_unix_secs();
 
         if method.is_chacha() {
             let mut nonce = [0u8; XCHACHA_NONCE_LEN];

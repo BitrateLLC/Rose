@@ -455,3 +455,38 @@ async fn v5_serve_stream_works_over_duplex() {
     echo_worker.await.unwrap();
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn v5_multi_user_empty_update_fails_closed() {
+    let mut cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), PSK);
+    cfg.users = vec![SnellUser::named("alice", b"key-alice")];
+    let server = SnellServer::new(cfg).unwrap();
+
+    // Updating to an empty user list must keep multi-user auth enabled (fail-closed).
+    server.update_users(vec![]).unwrap();
+
+    let (socket, worker) = connect_pair_with_server(server.clone()).await;
+    let (_, write_half) = socket.into_split();
+    let mut writer = RecordWriter::new(write_half, PSK).unwrap();
+    writer
+        .send_record(&build_connect(COMMAND_CONNECT_V2, b"key-alice", 80, b""))
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker.await.unwrap(),
+        Err(Error::AuthenticationFailed)
+    ));
+
+    // Also verify empty client_id is rejected (not downgraded to single-user mode).
+    let (socket2, worker2) = connect_pair_with_server(server).await;
+    let (_, write_half2) = socket2.into_split();
+    let mut writer2 = RecordWriter::new(write_half2, PSK).unwrap();
+    writer2
+        .send_record(&build_connect(COMMAND_CONNECT_V2, b"", 80, b""))
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker2.await.unwrap(),
+        Err(Error::AuthenticationFailed)
+    ));
+}

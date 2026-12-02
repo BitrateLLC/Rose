@@ -7,13 +7,17 @@
 //! helpers.
 
 pub mod address;
+pub mod drain;
 pub mod error;
 pub mod packetaddr;
 pub mod policy;
+pub mod proxy_protocol;
 #[cfg(feature = "quic")]
 pub mod quic;
 #[cfg(feature = "tls")]
 pub mod reality;
+pub mod replay;
+pub mod tcp;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod udp;
@@ -21,13 +25,24 @@ pub mod uuid;
 pub mod xudp;
 
 pub use address::{Address, Destination, Endpoint};
+pub use drain::BehaviorSeedDrainer;
 pub use error::{Error, Result};
 pub use policy::{
     with_optional_timeout, BoxFuture, DefaultDialer, Dialer, MeteredReadHalf, MeteredTcpStream,
     MeteredWriteHalf, SessionContext, TrafficHook,
 };
+pub use proxy_protocol::{
+    extract_trusted_xff, extract_trusted_xff_multi, extract_trusted_xff_with_proxies,
+    is_trusted_proxy_ip, parse_trusted_proxies, read_proxy_protocol, PrefixedStream, ProxyHeader,
+    TrustedProxyNet,
+};
 #[cfg(feature = "tls")]
 pub use reality::{parse_short_id, RealityConfig};
+pub use replay::GenerationalReplayFilter;
+pub use tcp::{
+    configure_tcp_stream, relay_bidirectional_with_timeouts, relay_tcp_with_timeouts,
+    set_zero_linger, RelayTimeouts,
+};
 #[cfg(feature = "tls")]
 pub use tls::{ServerSigningKey, TlsConfig};
 pub use uuid::Uuid;

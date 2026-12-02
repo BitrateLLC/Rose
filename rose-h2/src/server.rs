@@ -9,7 +9,9 @@ use hyper::body::Incoming;
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use rose_core::with_optional_timeout;
+use rose_core::{
+    configure_tcp_stream, extract_trusted_xff_multi, with_optional_timeout, TrustedProxyNet,
+};
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
@@ -54,6 +56,10 @@ pub struct ServerConfig {
     pub reality: Option<rose_core::RealityConfig>,
     pub handshake_timeout: Option<Duration>,
     pub max_connections: Option<usize>,
+    /// Header names whose presence authorizes trusting `X-Forwarded-For` for peer IP.
+    pub trusted_x_forwarded_for: Vec<String>,
+    /// Optional trusted reverse-proxy CIDRs allowed to supply forwarding headers.
+    pub trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl ServerConfig {
@@ -70,7 +76,19 @@ impl ServerConfig {
             reality: None,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             max_connections: None,
+            trusted_x_forwarded_for: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
+    }
+
+    pub fn with_trusted_x_forwarded_for(mut self, headers: Vec<String>) -> Self {
+        self.trusted_x_forwarded_for = headers;
+        self
+    }
+
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = proxies;
+        self
     }
 
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
@@ -108,6 +126,8 @@ struct ServerState {
     reality: Option<rose_core::RealityConfig>,
     handshake_timeout: Option<Duration>,
     limiter: Option<Arc<Semaphore>>,
+    trusted_x_forwarded_for: Vec<String>,
+    trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 /// Pure-Rust V2Ray HTTP/2 (`h2` / `h2c`) streaming transport server.
@@ -214,6 +234,8 @@ impl H2TransportServer {
                 reality,
                 handshake_timeout: config.handshake_timeout,
                 limiter,
+                trusted_x_forwarded_for: config.trusted_x_forwarded_for,
+                trusted_proxies: config.trusted_proxies,
             }),
         })
     }
@@ -267,16 +289,17 @@ impl H2TransportServer {
         F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let _ = client.set_nodelay(true);
+        configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         #[cfg(feature = "tls")]
         if let Some(reality_cfg) = &self.state.reality {
-            match with_optional_timeout(self.state.handshake_timeout, async {
-                rose_core::reality::server_handshake(client, reality_cfg)
-                    .await
-                    .map_err(Error::from)
-            })
-            .await?
+            match rose_core::reality::server_handshake_with_timeout(
+                client,
+                reality_cfg,
+                self.state.handshake_timeout,
+            )
+            .await
+            .map_err(Error::from)?
             {
                 rose_core::reality::HandshakeOutcome::Authenticated(tls_stream) => {
                     return self.serve_io(tls_stream, peer, handler).await;
@@ -432,8 +455,25 @@ where
         }
     }
 
+    let effective_peer = peer.map(|p| {
+        extract_trusted_xff_multi(
+            p.ip(),
+            &state.trusted_x_forwarded_for,
+            &state.trusted_proxies,
+            |name| {
+                req.headers()
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect()
+            },
+        )
+        .map(|ip| SocketAddr::new(ip, p.port()))
+        .unwrap_or(p)
+    });
+
     let (stream, body): (H2Stream, ChannelBody) =
-        H2Stream::new(req.into_body(), peer, req_path, norm_host);
+        H2Stream::new(req.into_body(), effective_peer, req_path, norm_host);
 
     tokio::spawn(async move {
         handler(stream).await;

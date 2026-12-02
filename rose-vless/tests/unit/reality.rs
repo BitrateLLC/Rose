@@ -42,7 +42,8 @@ async fn reality_authenticates_vless_client_and_falls_back_on_probe() {
     let reality = RealityConfig::new([0x21; 32], Endpoint::from(fallback_addr))
         .with_server_names(vec!["www.apple.com".into()])
         .with_short_ids(vec![short_id])
-        .with_max_time_diff(Duration::from_secs(60));
+        .with_max_time_diff(Duration::from_secs(60))
+        .with_imitate_dest(false);
     let server_pub = reality.public_key();
 
     let uuid: Uuid = "bf000d23-0752-40b4-affe-68f7707a9661".parse().unwrap();
@@ -162,7 +163,7 @@ async fn reality_with_vision_switches_to_direct_copy_and_allows_xudp() {
         s.read_exact(&mut client_app).await.unwrap();
         assert_eq!(&client_app, b"\x17\x03\x03inner-c2s!");
 
-        s.write_all(b"\x17\x03\x03first-app").await.unwrap();
+        s.write_all(b"\x17\x03\x03\x00\x09first-app").await.unwrap();
         s.flush().await.unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -173,7 +174,8 @@ async fn reality_with_vision_switches_to_direct_copy_and_allows_xudp() {
     let short_id = parse_short_id("11223344").unwrap();
     let reality = RealityConfig::new([0x55; 32], Endpoint::new("127.0.0.1", 9))
         .with_server_names(vec!["vision.example.com".into()])
-        .with_short_ids(vec![short_id]);
+        .with_short_ids(vec![short_id])
+        .with_imitate_dest(false);
     let server_pub = reality.public_key();
 
     let uuid: Uuid = "bf000d23-0752-40b4-affe-68f7707a9661".parse().unwrap();
@@ -271,7 +273,7 @@ async fn reality_with_vision_switches_to_direct_copy_and_allows_xudp() {
     tls_client.reader.read_exact(&mut app1).await.unwrap();
     let mut pad = vec![0u8; plen];
     tls_client.reader.read_exact(&mut pad).await.unwrap();
-    assert_eq!(app1, b"\x17\x03\x03first-app");
+    assert_eq!(app1, b"\x17\x03\x03\x00\x09first-app");
 
     tls_client.reader.enable_direct_read();
     let mut app2 = [0u8; 13];
@@ -346,4 +348,111 @@ async fn reality_with_vision_switches_to_direct_copy_and_allows_xudp() {
     drop(tls_client2);
     udp_worker.await.unwrap();
     h_udp.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reality_with_vision_mux_xudp_pads_and_unpads_both_directions() {
+    use crate::vision::COMMAND_PADDING_END;
+
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_sock.local_addr().unwrap();
+    let udp_worker = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let (n, peer) = udp_sock.recv_from(&mut buf).await.unwrap();
+        let mut out = b"vis-udp:".to_vec();
+        out.extend_from_slice(&buf[..n]);
+        udp_sock.send_to(&out, peer).await.unwrap();
+    });
+
+    let short_id = parse_short_id("22334455").unwrap();
+    let reality = RealityConfig::new([0x59; 32], Endpoint::new("127.0.0.1", 9))
+        .with_server_names(vec!["vision-udp.example.com".into()])
+        .with_short_ids(vec![short_id])
+        .with_imitate_dest(false);
+    let server_pub = reality.public_key();
+
+    let uuid: Uuid = "bf000d23-0752-40b4-affe-68f7707a9661".parse().unwrap();
+    let server = VlessServer::new(
+        ServerConfig::new(
+            Endpoint::new("127.0.0.1", 0),
+            vec![VlessUser::new(uuid).with_flow(FLOW_VISION)],
+        )
+        .with_reality(reality),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        server.serve_connection(conn).await
+    });
+
+    let tcp = TcpStream::connect(srv_addr).await.unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let client_secret = StaticSecret::from([0x7a; 32]);
+    let (ch, _) = build_reality_client_hello(
+        &server_pub,
+        &client_secret,
+        "vision-udp.example.com",
+        short_id,
+        now,
+    );
+    let mut tls_client = client_handshake_for_test(tcp, &ch, &client_secret, None)
+        .await
+        .unwrap();
+
+    // Client sends VLESS COMMAND_MUX with addons.flow = "xtls-rprx-vision",
+    // followed by Vision UUID + padded block carrying the XUDP frame!
+    let mut addons = vec![(1 << 3) | 2, FLOW_VISION.len() as u8];
+    addons.extend_from_slice(FLOW_VISION.as_bytes());
+    let mut req = vec![PROTOCOL_VERSION];
+    req.extend_from_slice(uuid.as_bytes());
+    req.push(addons.len() as u8);
+    req.extend_from_slice(&addons);
+    req.push(COMMAND_MUX);
+
+    let mut xudp_bytes = Vec::new();
+    xudp::write_frame(
+        &mut xudp_bytes,
+        &xudp::Frame {
+            session_id: 1,
+            status: xudp::SessionStatus::New,
+            option: xudp::OPTION_DATA,
+            network: Some(xudp::Network::Udp),
+            destination: Some(Destination::from(udp_addr)),
+            global_id: Some([0x55; 8]),
+            payload: b"quic-443".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+
+    req.extend_from_slice(uuid.as_bytes());
+    req.push(COMMAND_PADDING_END);
+    req.extend_from_slice(&(xudp_bytes.len() as u16).to_be_bytes());
+    req.extend_from_slice(&4u16.to_be_bytes());
+    req.extend_from_slice(&xudp_bytes);
+    req.extend_from_slice(&[0xdd; 4]);
+
+    tls_client.writer.write_all(&req).await.unwrap();
+    tls_client.writer.flush().await.unwrap();
+
+    // Server replies with VLESS response header [0, 0] + Vision-padded XUDP frame.
+    let mut rh = [0u8; 2];
+    tls_client.reader.read_exact(&mut rh).await.unwrap();
+    assert_eq!(rh, [0x00, 0x00]);
+
+    let mut resp_reader =
+        crate::vision::VisionReader::new_with_direct(tls_client.reader, crate::vision::VisionState::new(uuid), false);
+    let reply_frame = xudp::read_frame(&mut resp_reader).await.unwrap().unwrap();
+    assert_eq!(reply_frame.payload, b"vis-udp:quic-443");
+
+    drop(tls_client.writer);
+    drop(resp_reader);
+    udp_worker.await.unwrap();
+    srv_task.await.unwrap().unwrap();
 }

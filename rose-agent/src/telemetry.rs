@@ -38,6 +38,7 @@ impl TokenBucket {
     }
 
     fn reserve(&mut self, bytes: usize) -> Duration {
+        const MAX_WAIT_SECS: f64 = 30.0;
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
@@ -46,7 +47,11 @@ impl TokenBucket {
         if self.tokens >= 0.0 {
             Duration::ZERO
         } else {
-            let wait_secs = (-self.tokens / self.bytes_per_sec).min(1.0);
+            let max_debt = self.bytes_per_sec * MAX_WAIT_SECS;
+            if -self.tokens > max_debt {
+                self.tokens = -max_debt;
+            }
+            let wait_secs = (-self.tokens / self.bytes_per_sec).min(MAX_WAIT_SECS);
             Duration::from_secs_f64(wait_secs)
         }
     }

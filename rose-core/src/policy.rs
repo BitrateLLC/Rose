@@ -397,13 +397,15 @@ impl Dialer for DefaultDialer {
         let timeout = self.connect_timeout;
         Box::pin(async move {
             let fut = TcpStream::connect((destination.host.as_str(), destination.port));
-            match timeout {
+            let stream = match timeout {
                 Some(duration) => match tokio::time::timeout(duration, fut).await {
-                    Ok(result) => Ok(result?),
-                    Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                    Ok(result) => result?,
+                    Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
                 },
-                None => Ok(fut.await?),
-            }
+                None => fut.await?,
+            };
+            crate::tcp::configure_tcp_stream(&stream);
+            Ok(stream)
         })
     }
 }

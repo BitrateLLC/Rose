@@ -2,15 +2,23 @@ use crate::stream::{compute_ws_accept, decode_early_data, WsStream};
 use crate::{Error, Result};
 use bytes::Bytes;
 #[cfg(feature = "tls")]
-use rose_core::reality::{server_handshake as reality_handshake, HandshakeOutcome, RealityConfig};
+use rose_core::reality::{
+    server_handshake_with_timeout as reality_handshake_with_timeout, HandshakeOutcome,
+    RealityConfig,
+};
 #[cfg(feature = "tls")]
 use rose_core::tls::{server_handshake as tls_handshake, TlsConfig};
-use rose_core::{with_optional_timeout, Endpoint};
+use rose_core::{
+    configure_tcp_stream, extract_trusted_xff_multi, with_optional_timeout, Endpoint,
+    TrustedProxyNet,
+};
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const MAX_HEADER_BYTES: usize = 12 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,6 +42,12 @@ pub struct ServerConfig {
     security: SecurityMode,
     pub handshake_timeout: Option<Duration>,
     pub max_frame_size: usize,
+    /// Optional concurrent connection cap for `serve_with` / `serve_listener_with`.
+    pub max_connections: Option<usize>,
+    /// Header names whose presence authorizes trusting `X-Forwarded-For` for peer IP.
+    pub trusted_x_forwarded_for: Vec<String>,
+    /// Optional trusted reverse-proxy CIDRs allowed to supply forwarding headers.
+    pub trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl ServerConfig {
@@ -45,7 +59,25 @@ impl ServerConfig {
             security: SecurityMode::Plain,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            max_connections: None,
+            trusted_x_forwarded_for: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
+    }
+
+    pub fn with_max_connections(mut self, limit: Option<usize>) -> Self {
+        self.max_connections = limit.map(|n| n.max(1));
+        self
+    }
+
+    pub fn with_trusted_x_forwarded_for(mut self, headers: Vec<String>) -> Self {
+        self.trusted_x_forwarded_for = headers;
+        self
+    }
+
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = proxies;
+        self
     }
 
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
@@ -91,6 +123,9 @@ pub struct WsServer {
     security: SecurityMode,
     handshake_timeout: Option<Duration>,
     max_frame_size: usize,
+    limiter: Option<Arc<Semaphore>>,
+    trusted_x_forwarded_for: Vec<String>,
+    trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl WsServer {
@@ -102,40 +137,59 @@ impl WsServer {
             security: config.security,
             handshake_timeout: config.handshake_timeout,
             max_frame_size: config.max_frame_size.max(1024),
+            limiter: config
+                .max_connections
+                .map(|limit| Arc::new(Semaphore::new(limit.max(1)))),
+            trusted_x_forwarded_for: config.trusted_x_forwarded_for,
+            trusted_proxies: config.trusted_proxies,
         }
     }
 
     /// Accepts a TCP connection, runs TLS/REALITY if configured, and performs the WebSocket handshake.
     pub async fn accept_connection(&self, stream: TcpStream) -> Result<(SocketAddr, WsStream)> {
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
         let peer_addr = stream.peer_addr()?;
-        let ws = match &self.security {
-            SecurityMode::Plain => self.accept_io(stream).await?,
+        let (ws, effective_peer) = match &self.security {
+            SecurityMode::Plain => self.accept_io_with_peer(stream, peer_addr).await?,
             #[cfg(feature = "tls")]
             SecurityMode::Tls(tls_cfg) => {
                 let tls =
                     with_optional_timeout(self.handshake_timeout, tls_handshake(stream, tls_cfg))
                         .await?;
-                self.accept_io(tls).await?
+                self.accept_io_with_peer(tls, peer_addr).await?
             }
             #[cfg(feature = "tls")]
             SecurityMode::Reality(reality_cfg) => {
-                let outcome = with_optional_timeout(
-                    self.handshake_timeout,
-                    reality_handshake(stream, reality_cfg),
-                )
-                .await?;
+                let outcome =
+                    reality_handshake_with_timeout(stream, reality_cfg, self.handshake_timeout)
+                        .await?;
                 match outcome {
-                    HandshakeOutcome::Authenticated(tls) => self.accept_io(tls).await?,
+                    HandshakeOutcome::Authenticated(tls) => {
+                        self.accept_io_with_peer(tls, peer_addr).await?
+                    }
                     HandshakeOutcome::FallbackHandled => return Err(Error::InvalidRequest),
                 }
             }
         };
-        Ok((peer_addr, ws))
+        Ok((effective_peer, ws))
     }
 
     /// Performs the RFC 6455 WebSocket server handshake on any `AsyncRead + AsyncWrite` stream.
-    pub async fn accept_io<IO>(&self, mut io: IO) -> Result<WsStream>
+    pub async fn accept_io<IO>(&self, io: IO) -> Result<WsStream>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let fallback = SocketAddr::from(([0, 0, 0, 0], 0));
+        let (ws, _) = self.accept_io_with_peer(io, fallback).await?;
+        Ok(ws)
+    }
+
+    /// Performs the RFC 6455 WebSocket server handshake and resolves trusted `X-Forwarded-For` peer IP.
+    pub async fn accept_io_with_peer<IO>(
+        &self,
+        mut io: IO,
+        peer_addr: SocketAddr,
+    ) -> Result<(WsStream, SocketAddr)>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -189,6 +243,21 @@ impl WsServer {
             return Err(Error::InvalidRequest);
         };
 
+        let effective_peer = extract_trusted_xff_multi(
+            peer_addr.ip(),
+            &self.trusted_x_forwarded_for,
+            &self.trusted_proxies,
+            |name| {
+                req.headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+                    .collect()
+            },
+        )
+        .map(|ip| SocketAddr::new(ip, peer_addr.port()))
+        .unwrap_or(peer_addr);
+
         let mut early_data = Bytes::new();
         let mut echo_protocol: Option<String> = None;
         if let Some(proto) = req.ws_protocol {
@@ -218,7 +287,10 @@ impl WsServer {
         })
         .await?;
 
-        Ok(WsStream::spawn(io, leftover, early_data, self.max_frame_size))
+        Ok((
+            WsStream::spawn(io, leftover, early_data, self.max_frame_size),
+            effective_peer,
+        ))
     }
 
     pub async fn serve_with<F, Fut>(&self, handler: F) -> Result<()>
@@ -236,9 +308,19 @@ impl WsServer {
         Fut: Future<Output = ()> + Send + 'static,
     {
         loop {
+            let permit = match &self.limiter {
+                Some(sem) => Some(
+                    sem.clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| std::io::Error::other("connection limiter closed"))?,
+                ),
+                None => None,
+            };
             let (stream, _) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(_) => {
+                    drop(permit);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -246,6 +328,7 @@ impl WsServer {
             let server = self.clone();
             let handler = handler.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Ok((peer, ws)) = server.accept_connection(stream).await {
                     handler(peer, ws).await;
                 }
@@ -261,6 +344,7 @@ struct ParsedWsRequest {
     has_upgrade_websocket: bool,
     ws_key: Option<String>,
     ws_protocol: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 async fn read_http_head<IO: AsyncRead + Unpin>(io: &mut IO) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -307,6 +391,7 @@ fn parse_ws_request(raw: &[u8]) -> Result<ParsedWsRequest> {
     let mut has_upgrade_websocket = false;
     let mut ws_key = None;
     let mut ws_protocol = None;
+    let mut headers = Vec::new();
 
     for line in lines {
         if line.is_empty() || line.contains('\r') || line.contains('\n') {
@@ -317,6 +402,7 @@ fn parse_ws_request(raw: &[u8]) -> Result<ParsedWsRequest> {
             return Err(Error::InvalidRequest);
         }
         let value = value.trim();
+        headers.push((name.to_string(), value.to_string()));
         if name.eq_ignore_ascii_case("host") {
             if host.is_some() || value.is_empty() {
                 return Err(Error::InvalidRequest);
@@ -368,6 +454,7 @@ fn parse_ws_request(raw: &[u8]) -> Result<ParsedWsRequest> {
         has_upgrade_websocket,
         ws_key,
         ws_protocol,
+        headers,
     })
 }
 

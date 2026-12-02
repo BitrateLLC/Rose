@@ -394,3 +394,77 @@ async fn v6_serve_stream_works_over_duplex() {
     echo_task.await.unwrap();
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn v6_rejects_replayed_salt_and_empty_multi_user_update_fails_closed() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Endpoint::from(echo.local_addr().unwrap());
+    let echo_task = tokio::spawn(async move {
+        let (mut peer, _) = echo.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).await.unwrap();
+        peer.write_all(&buf).await.unwrap();
+    });
+
+    let mut cfg = V6ServerConfig::new(Endpoint::new("127.0.0.1", 0), PSK);
+    cfg.mode = V6Mode::Unshaped;
+    cfg.users = vec![SnellUser::named("alice", b"key-alice")];
+    let server = SnellV6Server::new(cfg).unwrap();
+
+    // Capture a valid v6 first flight so we can replay it byte-for-byte.
+    let mut captured = Vec::new();
+    {
+        let mut writer = WireWriter::new(&mut captured, PSK, V6Mode::Unshaped, None).unwrap();
+        write_connect(&mut writer, b"key-alice", &destination, b"ping").await;
+        writer.send_record(&[]).await.unwrap();
+    }
+
+    // 1. First delivery succeeds.
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let s1 = server.clone();
+    let t1 = tokio::spawn(async move {
+        let (peer, _) = l1.accept().await.unwrap();
+        s1.serve_connection(peer).await
+    });
+    let mut c1 = TcpStream::connect(a1).await.unwrap();
+    c1.write_all(&captured).await.unwrap();
+    let (r1, _w1) = c1.into_split();
+    let mut vr1 = WireReader::new(r1, PSK, V6Mode::Unshaped, None).await.unwrap();
+    let reply = vr1.record().await.unwrap().unwrap();
+    assert_eq!(reply[0], REPLY_TUNNEL);
+    assert_eq!(&reply[1..], b"ping");
+    drop(vr1);
+    drop(_w1);
+    echo_task.await.unwrap();
+    t1.await.unwrap().unwrap();
+
+    // 2. Exact byte replay of the same salt must be rejected with DuplicateSalt.
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let s2 = server.clone();
+    let t2 = tokio::spawn(async move {
+        let (peer, _) = l2.accept().await.unwrap();
+        s2.serve_connection(peer).await
+    });
+    let mut c2 = TcpStream::connect(a2).await.unwrap();
+    c2.write_all(&captured).await.unwrap();
+    drop(c2);
+    assert!(matches!(t2.await.unwrap(), Err(Error::DuplicateSalt)));
+
+    // 3. Updating multi-user Snell v6 to empty user list fails closed.
+    server.update_users(vec![]).unwrap();
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let t3 = tokio::spawn(async move {
+        let (peer, _) = l3.accept().await.unwrap();
+        server.serve_connection(peer).await
+    });
+    let c3 = TcpStream::connect(a3).await.unwrap();
+    let (_r3, w3) = c3.into_split();
+    let _w3 = send_connect(w3, V6Mode::Unshaped, PSK, b"", &destination).await;
+    assert!(matches!(
+        t3.await.unwrap(),
+        Err(Error::AuthenticationFailed)
+    ));
+}

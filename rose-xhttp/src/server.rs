@@ -4,8 +4,9 @@
 // (transport/internet/splithttp/hub.go).
 
 use crate::config::{
-    apply_trusted_xff, cookie_value, decode_base64_raw_url, header_str, is_valid_http_host,
-    request_host, Placement, ServerConfig, XhttpMode,
+    apply_trusted_xff_with_proxies, cookie_value, decode_base64_raw_url, header_str,
+    is_valid_http_host, parse_proxy_cidr, request_host, Placement, ProxyCidr, ServerConfig,
+    XhttpMode,
 };
 use crate::stream::{DuplexBody, ResponseBody, XhttpStream};
 use crate::upload_queue::UploadQueue;
@@ -23,27 +24,40 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 
 const DUPLEX_BUF_SIZE: usize = 64 * 1024;
+const DEFAULT_MAX_H2_CONCURRENT_STREAMS: u32 = 256;
+const PACKET_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct HttpSession {
     upload_queue: UploadQueue,
-    connected: Notify,
+    created_at: Instant,
     is_connected: Mutex<bool>,
 }
 
 impl HttpSession {
-    fn new(max_buffered_posts: usize) -> Self {
+    fn new(max_buffered_posts: usize, global_packet_bytes: Arc<AtomicUsize>) -> Self {
         Self {
-            upload_queue: UploadQueue::new(max_buffered_posts),
-            connected: Notify::new(),
+            upload_queue: UploadQueue::new_with_budget(
+                max_buffered_posts,
+                Some(global_packet_bytes),
+            ),
+            created_at: Instant::now(),
             is_connected: Mutex::new(false),
         }
+    }
+
+    fn is_connected(&self) -> bool {
+        *self
+            .is_connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn try_claim_downlink(&self) -> bool {
@@ -55,77 +69,171 @@ impl HttpSession {
             return false;
         }
         *guard = true;
-        drop(guard);
-        self.connected.notify_waiters();
         true
     }
 
-    async fn wait_connected(&self) {
-        loop {
-            let notified = self.connected.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let guard = self
-                    .is_connected
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if *guard {
-                    return;
-                }
-            }
-            notified.await;
-        }
+    fn is_expired_unconnected(&self, now: Instant, ttl: Duration) -> bool {
+        let connected = *self
+            .is_connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !connected && now.saturating_duration_since(self.created_at) >= ttl
     }
+}
+
+struct SessionTable {
+    map: HashMap<String, Arc<HttpSession>>,
+    last_sweep: Instant,
+}
+
+#[derive(Debug)]
+enum UpsertError {
+    SessionIdTooLong,
+    CapacityExceeded,
 }
 
 struct ServerState {
     config: ServerConfig,
     normalized_path: String,
-    sessions: Mutex<HashMap<String, Arc<HttpSession>>>,
+    trusted_proxies: Vec<ProxyCidr>,
+    global_packet_bytes: Arc<AtomicUsize>,
+    sessions: Mutex<SessionTable>,
+    reaper_running: AtomicBool,
     limiter: Option<Arc<Semaphore>>,
 }
 
 impl ServerState {
-    fn upsert_session(self: &Arc<Self>, session_id: &str) -> Arc<HttpSession> {
-        let mut map = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = map.get(session_id) {
-            return Arc::clone(existing);
-        }
-        let session = Arc::new(HttpSession::new(self.config.normalized_max_buffered_posts()));
-        map.insert(session_id.to_owned(), Arc::clone(&session));
-        drop(map);
-
-        let state = Arc::clone(self);
-        let id = session_id.to_owned();
-        let ttl = self.config.session_ttl;
-        let session_for_reaper = Arc::clone(&session);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(ttl) => {
-                    state.remove_session(&id, &session_for_reaper);
-                    session_for_reaper.upload_queue.close();
-                }
-                _ = session_for_reaper.wait_connected() => {}
+    fn sweep_expired(table: &mut SessionTable, ttl: Duration, now: Instant) -> Vec<Arc<HttpSession>> {
+        table.last_sweep = now;
+        let mut expired = Vec::new();
+        table.map.retain(|_, sess| {
+            if sess.is_expired_unconnected(now, ttl) {
+                expired.push(Arc::clone(sess));
+                false
+            } else {
+                true
             }
         });
+        expired
+    }
 
-        session
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self
+            .reaper_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak: Weak<ServerState> = Arc::downgrade(self);
+        let ttl = self.config.session_ttl;
+        let tick = (ttl / 3).clamp(Duration::from_millis(10), Duration::from_secs(2));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(state) = weak.upgrade() else {
+                    break;
+                };
+                let (expired, is_empty) = {
+                    let mut table = state
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let exp = Self::sweep_expired(&mut table, ttl, Instant::now());
+                    let empty = table.map.is_empty();
+                    if empty {
+                        state.reaper_running.store(false, Ordering::Release);
+                    }
+                    (exp, empty)
+                };
+                for old in expired {
+                    old.upload_queue.close();
+                }
+                if is_empty {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn upsert_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> std::result::Result<Arc<HttpSession>, UpsertError> {
+        let max_id_len = self.config.max_session_id_len.max(1);
+        if session_id.len() > max_id_len {
+            return Err(UpsertError::SessionIdTooLong);
+        }
+        let max_sessions = self.config.max_sessions.max(1);
+        let ttl = self.config.session_ttl;
+        let sweep_interval = (ttl / 2).clamp(Duration::from_millis(250), Duration::from_secs(5));
+        let now = Instant::now();
+
+        let (result, expired) = {
+            let mut table = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let mut expired = Vec::new();
+            if table.map.len() >= max_sessions
+                || now.saturating_duration_since(table.last_sweep) >= sweep_interval
+            {
+                expired = Self::sweep_expired(&mut table, ttl, now);
+            }
+
+            if let Some(existing) = table.map.get(session_id) {
+                if !existing.is_expired_unconnected(now, ttl) {
+                    (Ok(Arc::clone(existing)), expired)
+                } else {
+                    if let Some(old) = table.map.remove(session_id) {
+                        expired.push(old);
+                    }
+                    let session = Arc::new(HttpSession::new(
+                        self.config.normalized_max_buffered_posts(),
+                        Arc::clone(&self.global_packet_bytes),
+                    ));
+                    table
+                        .map
+                        .insert(session_id.to_owned(), Arc::clone(&session));
+                    (Ok(session), expired)
+                }
+            } else if table.map.len() >= max_sessions {
+                (Err(UpsertError::CapacityExceeded), expired)
+            } else {
+                let session = Arc::new(HttpSession::new(
+                    self.config.normalized_max_buffered_posts(),
+                    Arc::clone(&self.global_packet_bytes),
+                ));
+                table
+                    .map
+                    .insert(session_id.to_owned(), Arc::clone(&session));
+                (Ok(session), expired)
+            }
+        };
+
+        for old in expired {
+            old.upload_queue.close();
+        }
+        if result.is_ok() {
+            self.ensure_reaper();
+        }
+        result
     }
 
     fn remove_session(&self, session_id: &str, expected: &Arc<HttpSession>) {
-        let mut map = self
+        let mut table = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map
+        if table
+            .map
             .get(session_id)
             .is_some_and(|cur| Arc::ptr_eq(cur, expected))
         {
-            map.remove(session_id);
+            table.map.remove(session_id);
         }
     }
 }
@@ -145,14 +253,26 @@ impl XhttpServer {
     pub fn new(config: ServerConfig) -> Result<Self> {
         config.validate()?;
         let normalized_path = config.normalized_path();
+        let trusted_proxies = config
+            .trusted_proxies
+            .iter()
+            .map(|s| parse_proxy_cidr(s))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Error::InvalidConfig)?;
         let limiter = config
             .max_connections
-            .map(|limit| Arc::new(Semaphore::new(limit)));
+            .map(|limit| Arc::new(Semaphore::new(limit.max(1))));
         Ok(Self {
             state: Arc::new(ServerState {
                 config,
                 normalized_path,
-                sessions: Mutex::new(HashMap::new()),
+                trusted_proxies,
+                global_packet_bytes: Arc::new(AtomicUsize::new(0)),
+                sessions: Mutex::new(SessionTable {
+                    map: HashMap::new(),
+                    last_sweep: Instant::now(),
+                }),
+                reaper_running: AtomicBool::new(false),
                 limiter,
             }),
         })
@@ -190,7 +310,14 @@ impl XhttpServer {
                 ),
                 None => None,
             };
-            let (stream, remote_addr) = listener.accept().await?;
+            let (stream, remote_addr) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let local_addr = stream
                 .local_addr()
                 .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -198,12 +325,9 @@ impl XhttpServer {
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = server
+                let _ = server
                     .serve_tcp_arc(stream, remote_addr, local_addr, handler)
-                    .await
-                {
-                    eprintln!("xhttp connection failed: {error}");
-                }
+                    .await;
             });
         }
     }
@@ -237,8 +361,16 @@ impl XhttpServer {
         Fut: Future<Output = ()> + Send + 'static,
     {
         #[cfg(feature = "tls")]
+        rose_core::configure_tcp_stream(&stream);
+        #[cfg(feature = "tls")]
         if let Some(reality_cfg) = &self.state.config.reality {
-            return match rose_core::reality::server_handshake(stream, reality_cfg).await? {
+            return match rose_core::reality::server_handshake_with_timeout(
+                stream,
+                reality_cfg,
+                self.state.config.handshake_timeout,
+            )
+            .await?
+            {
                 rose_core::reality::HandshakeOutcome::Authenticated(tls_stream) => {
                     self.serve_io_arc(tls_stream, remote_addr, local_addr, handler)
                         .await
@@ -314,6 +446,9 @@ impl XhttpServer {
         builder
             .http2()
             .timer(TokioTimer::new())
+            .max_concurrent_streams(DEFAULT_MAX_H2_CONCURRENT_STREAMS)
+            .keep_alive_interval(Some(Duration::from_secs(30)))
+            .keep_alive_timeout(Duration::from_secs(10))
             .max_header_list_size(max_header as u32);
 
         builder
@@ -440,10 +575,22 @@ where
         return empty_response(StatusCode::BAD_REQUEST, resp_headers);
     }
 
-    let remote_addr =
-        apply_trusted_xff(req.headers(), &config.trusted_x_forwarded_for, peer_addr);
+    let remote_addr = apply_trusted_xff_with_proxies(
+        req.headers(),
+        &config.trusted_x_forwarded_for,
+        &state.trusted_proxies,
+        peer_addr,
+    );
     let current_session = if !session_id.is_empty() {
-        Some(state.upsert_session(&session_id))
+        match state.upsert_session(&session_id) {
+            Ok(session) => Some(session),
+            Err(UpsertError::SessionIdTooLong) => {
+                return empty_response(StatusCode::BAD_REQUEST, resp_headers);
+            }
+            Err(UpsertError::CapacityExceeded) => {
+                return empty_response(StatusCode::SERVICE_UNAVAILABLE, resp_headers);
+            }
+        }
     } else {
         None
     };
@@ -589,18 +736,26 @@ where
                 }
             }
             let mut incoming = req.into_body();
-            while let Some(frame) = incoming.frame().await {
-                match frame {
-                    Ok(frame) => {
-                        if let Ok(data) = frame.into_data() {
-                            if body_payload.len() + data.len() > max_each_post {
-                                return empty_response(StatusCode::PAYLOAD_TOO_LARGE, resp_headers);
+            let read_body = async {
+                while let Some(frame) = incoming.frame().await {
+                    match frame {
+                        Ok(frame) => {
+                            if let Ok(data) = frame.into_data() {
+                                if body_payload.len() + data.len() > max_each_post {
+                                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                                }
+                                body_payload.extend_from_slice(&data);
                             }
-                            body_payload.extend_from_slice(&data);
                         }
+                        Err(_) => return Err(StatusCode::BAD_REQUEST),
                     }
-                    Err(_) => return empty_response(StatusCode::BAD_REQUEST, resp_headers),
                 }
+                Ok(())
+            };
+            match tokio::time::timeout(PACKET_BODY_READ_TIMEOUT, read_body).await {
+                Ok(Ok(())) => {}
+                Ok(Err(status)) => return empty_response(status, resp_headers),
+                Err(_) => return empty_response(StatusCode::REQUEST_TIMEOUT, resp_headers),
             }
         }
 
@@ -631,11 +786,11 @@ where
 
         if session
             .upload_queue
-            .push_packet(seq, Bytes::from(payload))
+            .push_packet_checked(seq, Bytes::from(payload), session.is_connected())
             .await
             .is_err()
         {
-            return empty_response(StatusCode::INTERNAL_SERVER_ERROR, resp_headers);
+            return empty_response(StatusCode::SERVICE_UNAVAILABLE, resp_headers);
         }
 
         if body_payload_empty {

@@ -1,3 +1,4 @@
+use crate::aead::ClassicAeadUser;
 use crate::crypto::{
     derive_ss2022_user_psk_hash, evp_bytes_to_key, parse_ss2022_key, AesBlockCipher, Method,
     AES_BLOCK_LEN,
@@ -5,13 +6,16 @@ use crate::crypto::{
 use crate::replay::SaltReplayFilter;
 use crate::ss2022::Ss2022UdpSessionState;
 use crate::{aead, ss2022, Destination, Dialer, Endpoint, Error, Result, SessionContext};
-use rose_core::{with_optional_timeout, DefaultDialer};
-use std::collections::HashMap;
+use rose_core::{
+    configure_tcp_stream, relay_tcp_with_timeouts, set_zero_linger, with_optional_timeout,
+    BehaviorSeedDrainer, DefaultDialer, RelayTimeouts,
+};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 
@@ -22,6 +26,7 @@ mod tests;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INFLIGHT_UDP_DISPATCH: usize = 1024;
+const MAX_UDP_SESSIONS: usize = 8192;
 
 /// A configured Shadowsocks 2022 EIH multi-user entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,12 +141,69 @@ fn build_ss2022_user_map(
     Ok(map)
 }
 
+pub(crate) struct ClassicAeadUserStore {
+    method: Method,
+    inner: RwLock<Arc<Vec<ClassicAeadUser>>>,
+}
+
+impl ClassicAeadUserStore {
+    fn new(method: Method, users: Vec<ShadowsocksUser>) -> Result<Self> {
+        let entries = build_classic_user_list(method, users)?;
+        Ok(Self {
+            method,
+            inner: RwLock::new(Arc::new(entries)),
+        })
+    }
+
+    fn update(&self, users: Vec<ShadowsocksUser>) -> Result<()> {
+        let entries = build_classic_user_list(self.method, users)?;
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Arc::new(entries);
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Arc<Vec<ClassicAeadUser>> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(&guard)
+    }
+}
+
+fn build_classic_user_list(
+    method: Method,
+    users: Vec<ShadowsocksUser>,
+) -> Result<Vec<ClassicAeadUser>> {
+    let mut seen_keys = HashSet::with_capacity(users.len());
+    let mut entries = Vec::with_capacity(users.len());
+    for user in users {
+        if user.password.is_empty() {
+            return Err(Error::InvalidKey("password must not be empty".to_owned()));
+        }
+        let master_key = evp_bytes_to_key(user.password.as_bytes(), method.key_len());
+        if !seen_keys.insert(master_key.clone()) {
+            return Err(Error::DuplicateUser);
+        }
+        entries.push(ClassicAeadUser {
+            name: user.name,
+            master_key,
+        });
+    }
+    Ok(entries)
+}
+
 struct ServerState {
     listen: Endpoint,
     method: Method,
     master_key: Vec<u8>,
     master_block: Option<AesBlockCipher>,
     users: Option<Ss2022UserStore>,
+    classic_users: Option<ClassicAeadUserStore>,
+    behavior_seed: u64,
     salt_filter: SaltReplayFilter,
     dialer: Arc<dyn Dialer>,
     handshake_timeout: Option<Duration>,
@@ -151,7 +213,7 @@ struct ServerState {
 }
 
 /// Async Tokio Shadowsocks inbound server supporting both SIP022 (SS-2022) and
-/// SIP004 (classic AEAD) over TCP and native Full-Cone UDP.
+/// SIP004 (classic AEAD, single-user or multi-user) over TCP and native Full-Cone UDP.
 #[derive(Clone)]
 pub struct ShadowsocksServer {
     state: Arc<ServerState>,
@@ -163,23 +225,35 @@ impl ShadowsocksServer {
         if !config.users.is_empty() && !method.supports_multi_user() {
             return Err(Error::MultiUserNotSupported);
         }
-        let master_key = if method.is_2022() {
-            parse_ss2022_key(&config.password, method.key_len())?
+        let mut seed_bytes = Vec::new();
+        seed_bytes.extend_from_slice(config.password.as_bytes());
+        for u in &config.users {
+            seed_bytes.extend_from_slice(u.password.as_bytes());
+        }
+        let behavior_seed = BehaviorSeedDrainer::seed_from_bytes(&seed_bytes);
+
+        let (master_key, master_block, users, classic_users) = if method.is_2022() {
+            let mk = parse_ss2022_key(&config.password, method.key_len())?;
+            let mb = if !method.is_chacha() {
+                Some(AesBlockCipher::new(&mk)?)
+            } else {
+                None
+            };
+            let ss2022_users = if !config.users.is_empty() {
+                Some(Ss2022UserStore::new(method, config.users)?)
+            } else {
+                None
+            };
+            (mk, mb, ss2022_users, None)
+        } else if !config.users.is_empty() {
+            let store = ClassicAeadUserStore::new(method, config.users)?;
+            (Vec::new(), None, None, Some(store))
         } else {
             if config.password.is_empty() {
                 return Err(Error::InvalidKey("password must not be empty".to_owned()));
             }
-            evp_bytes_to_key(config.password.as_bytes(), method.key_len())
-        };
-        let master_block = if method.is_2022() && !method.is_chacha() {
-            Some(AesBlockCipher::new(&master_key)?)
-        } else {
-            None
-        };
-        let users = if !config.users.is_empty() {
-            Some(Ss2022UserStore::new(method, config.users)?)
-        } else {
-            None
+            let mk = evp_bytes_to_key(config.password.as_bytes(), method.key_len());
+            (mk, None, None, None)
         };
         let dialer: Arc<dyn Dialer> = config
             .dialer
@@ -196,6 +270,8 @@ impl ShadowsocksServer {
                 master_key,
                 master_block,
                 users,
+                classic_users,
+                behavior_seed,
                 salt_filter: SaltReplayFilter::new(),
                 dialer,
                 handshake_timeout: config.handshake_timeout,
@@ -206,12 +282,16 @@ impl ShadowsocksServer {
         })
     }
 
-    /// Atomically replaces the active SS-2022 EIH user list at runtime.
+    /// Atomically replaces the active user list at runtime (supports both
+    /// SS-2022 AES EIH and classic AEAD multi-user).
     pub fn update_users(&self, users: Vec<ShadowsocksUser>) -> Result<()> {
-        let Some(store) = &self.state.users else {
-            return Err(Error::MultiUserNotSupported);
-        };
-        store.update(users)
+        if let Some(store) = &self.state.users {
+            return store.update(users);
+        }
+        if let Some(store) = &self.state.classic_users {
+            return store.update(users);
+        }
+        Err(Error::MultiUserNotSupported)
     }
 
     /// Binds both TCP and UDP on `config.listen` and serves them concurrently.
@@ -250,18 +330,57 @@ impl ShadowsocksServer {
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = server.serve_tcp_connection(stream).await {
-                    eprintln!("shadowsocks tcp connection failed: {error}");
-                }
+                let _ = server.serve_tcp_connection(stream).await;
             });
         }
     }
 
     /// Serves one accepted Shadowsocks TCP connection.
     pub async fn serve_tcp_connection(&self, client: TcpStream) -> Result<()> {
+        configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         let (reader, writer) = client.into_split();
-        self.serve_tcp_stream(peer, reader, writer).await
+        if self.state.method.is_2022() {
+            let (accepted, ss_reader) = match with_optional_timeout(
+                self.state.handshake_timeout,
+                ss2022::accept_tcp(
+                    reader,
+                    self.state.method,
+                    &self.state.master_key,
+                    self.state.users.as_ref(),
+                    &self.state.salt_filter,
+                ),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // Per SIP022 §3.1.4, SS-2022 servers close with TCP RST on
+                    // invalid/replayed/bad-timestamp handshakes instead of draining.
+                    set_zero_linger(writer.as_ref());
+                    return Err(err);
+                }
+            };
+            let ss_writer = ss2022::Ss2022StreamWriter::new(
+                writer,
+                self.state.method,
+                accepted.session_psk,
+                accepted.client_salt,
+            );
+            let context = SessionContext {
+                peer,
+                user: accepted.user_name,
+            };
+            let target = self
+                .state
+                .dialer
+                .connect_tcp_metered(&context, &accepted.destination.to_endpoint())
+                .await?;
+            relay_tcp(ss_reader, ss_writer, target).await
+        } else {
+            self.serve_classic_tcp_stream(peer, reader, writer, Some(self.state.behavior_seed))
+                .await
+        }
     }
 
     /// Serves one Shadowsocks TCP session over an arbitrary split async stream.
@@ -304,29 +423,58 @@ impl ShadowsocksServer {
                 .await?;
             relay_tcp(ss_reader, ss_writer, target).await
         } else {
-            let (destination, aead_reader) = with_optional_timeout(
-                self.state.handshake_timeout,
-                aead::accept_tcp(
-                    reader,
-                    self.state.method,
-                    &self.state.master_key,
-                    &self.state.salt_filter,
-                ),
-            )
-            .await?;
-            let aead_writer = aead::AeadStreamWriter::new(
-                writer,
-                self.state.method,
-                self.state.master_key.clone(),
-            );
-            let context = SessionContext { peer, user: None };
-            let target = self
-                .state
-                .dialer
-                .connect_tcp_metered(&context, &destination.to_endpoint())
-                .await?;
-            relay_tcp(aead_reader, aead_writer, target).await
+            self.serve_classic_tcp_stream(peer, reader, writer, Some(self.state.behavior_seed))
+                .await
         }
+    }
+
+    async fn serve_classic_tcp_stream<R, W>(
+        &self,
+        peer: Option<SocketAddr>,
+        reader: R,
+        writer: W,
+        behavior_seed: Option<u64>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let single_candidate;
+        let multi_snapshot;
+        let candidates: &[ClassicAeadUser] = if let Some(store) = &self.state.classic_users {
+            multi_snapshot = store.snapshot();
+            multi_snapshot.as_slice()
+        } else {
+            single_candidate = [ClassicAeadUser {
+                name: None,
+                master_key: self.state.master_key.clone(),
+            }];
+            &single_candidate
+        };
+        let (accepted, aead_reader) = with_optional_timeout(
+            self.state.handshake_timeout,
+            aead::accept_tcp(
+                reader,
+                self.state.method,
+                candidates,
+                &self.state.salt_filter,
+                behavior_seed,
+                self.state.handshake_timeout,
+            ),
+        )
+        .await?;
+        let aead_writer =
+            aead::AeadStreamWriter::new(writer, self.state.method, accepted.master_key);
+        let context = SessionContext {
+            peer,
+            user: accepted.user_name,
+        };
+        let target = self
+            .state
+            .dialer
+            .connect_tcp_metered(&context, &accepted.destination.to_endpoint())
+            .await?;
+        relay_tcp(aead_reader, aead_writer, target).await
     }
 
     pub async fn run_udp(&self) -> Result<()> {
@@ -396,8 +544,34 @@ impl ShadowsocksServer {
         client_addr: SocketAddr,
         packet: &[u8],
     ) {
-        let Ok((dest, payload)) =
-            aead::decode_udp_packet(self.state.method, &self.state.master_key, packet)
+        let key = UdpSessionKey::Classic(client_addr);
+        let hint = {
+            let map = sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&key).and_then(|s| {
+                s.classic_user
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+        };
+
+        let single_candidate;
+        let multi_snapshot;
+        let candidates: &[ClassicAeadUser] = if let Some(store) = &self.state.classic_users {
+            multi_snapshot = store.snapshot();
+            multi_snapshot.as_slice()
+        } else {
+            single_candidate = [ClassicAeadUser {
+                name: None,
+                master_key: self.state.master_key.clone(),
+            }];
+            &single_candidate
+        };
+
+        let Ok((dest, payload, user_name, matched_key)) =
+            aead::decode_udp_packet_multi(self.state.method, candidates, hint.as_ref(), packet)
         else {
             return;
         };
@@ -405,28 +579,58 @@ impl ShadowsocksServer {
             return;
         };
 
-        let key = UdpSessionKey::Classic(client_addr);
-        let session = {
+        let (session, evicted) = {
             let mut map = sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
+            let mut evicted = Vec::new();
+            let need_replace = map.get(&key).is_some_and(|existing| {
+                let guard = existing
+                    .classic_user
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.as_ref().is_some_and(|cur| {
+                    cur.master_key != matched_key || cur.name != user_name
+                })
+            });
+            if need_replace && let Some(old) = map.remove(&key) {
+                evicted.push(old);
+            }
+            if !map.contains_key(&key) {
+                evict_udp_sessions_if_full(
+                    &mut map,
+                    self.state.udp_session_timeout,
+                    Instant::now(),
+                    &mut evicted,
+                );
+            }
+            let entry = Arc::clone(
                 map.entry(key)
                     .or_insert_with(|| Arc::new(UdpNatSession::new(client_addr, None))),
-            )
+            );
+            *entry
+                .classic_user
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ClassicAeadUser {
+                name: user_name.clone(),
+                master_key: matched_key.clone(),
+            });
+            (entry, evicted)
         };
+        for old in evicted {
+            old.abort_tasks();
+        }
         session.touch();
 
         let dialer = Arc::clone(&self.state.dialer);
         let inbound = Arc::clone(inbound);
         let method = self.state.method;
-        let master_key = self.state.master_key.clone();
         let endpoint = dest.to_endpoint();
         tokio::spawn(async move {
             let _permit = permit;
             let context = SessionContext {
                 peer: Some(client_addr),
-                user: None,
+                user: user_name,
             };
             let Ok(addresses) = dialer.resolve_udp(&context, &endpoint).await else {
                 return;
@@ -441,7 +645,7 @@ impl ShadowsocksServer {
                 move |source_addr, reply_payload| {
                     aead::encode_udp_packet(
                         method,
-                        &master_key,
+                        &matched_key,
                         &Destination::from(source_addr),
                         reply_payload,
                     )
@@ -485,14 +689,18 @@ impl ShadowsocksServer {
         let Ok(decoded) = decoded else {
             return;
         };
+        let Ok(permit) = self.state.udp_dispatch_limiter.clone().try_acquire_owned() else {
+            return;
+        };
 
         // Phase 2: AEAD + timestamp passed — commit session, lock user_psk, and
         // atomically mark packet_id in the sliding window.
         let key = UdpSessionKey::Ss2022(decoded.session_id);
-        let session = {
+        let (session, evicted) = {
             let mut map = sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut evicted = Vec::new();
             if let Some(existing) = map.get(&key) {
                 let mut st = existing
                     .ss2022
@@ -507,8 +715,14 @@ impl ShadowsocksServer {
                     return;
                 }
                 ss_state.window.add(decoded.packet_id);
-                Arc::clone(existing)
+                (Arc::clone(existing), evicted)
             } else {
+                evict_udp_sessions_if_full(
+                    &mut map,
+                    self.state.udp_session_timeout,
+                    Instant::now(),
+                    &mut evicted,
+                );
                 let Ok(mut ss_state) =
                     Ss2022UdpSessionState::new(self.state.method, decoded.user_psk.clone())
                 else {
@@ -517,16 +731,16 @@ impl ShadowsocksServer {
                 ss_state.window.add(decoded.packet_id);
                 let created = Arc::new(UdpNatSession::new(client_addr, Some(ss_state)));
                 map.insert(key, Arc::clone(&created));
-                created
+                (created, evicted)
             }
         };
+        for old in evicted {
+            old.abort_tasks();
+        }
 
         session.update_client_addr(client_addr);
         session.touch();
 
-        let Ok(permit) = self.state.udp_dispatch_limiter.clone().try_acquire_owned() else {
-            return;
-        };
         let dialer = Arc::clone(&self.state.dialer);
         let inbound = Arc::clone(inbound);
         let method = self.state.method;
@@ -579,9 +793,11 @@ pub(crate) enum UdpSessionKey {
 pub(crate) struct UdpNatSession {
     client_addr: Mutex<SocketAddr>,
     last_active: Mutex<Instant>,
+    closed: std::sync::atomic::AtomicBool,
     v4: Mutex<Option<(Arc<UdpSocket>, tokio::task::JoinHandle<()>)>>,
     v6: Mutex<Option<(Arc<UdpSocket>, tokio::task::JoinHandle<()>)>>,
     ss2022: Mutex<Option<Ss2022UdpSessionState>>,
+    classic_user: Mutex<Option<ClassicAeadUser>>,
 }
 
 impl UdpNatSession {
@@ -589,10 +805,16 @@ impl UdpNatSession {
         Self {
             client_addr: Mutex::new(client_addr),
             last_active: Mutex::new(Instant::now()),
+            closed: std::sync::atomic::AtomicBool::new(false),
             v4: Mutex::new(None),
             v6: Mutex::new(None),
             ss2022: Mutex::new(ss2022),
+            classic_user: Mutex::new(None),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn touch(&self) {
@@ -624,6 +846,7 @@ impl UdpNatSession {
     }
 
     fn abort_tasks(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
         if let Some((_, handle)) = self
             .v4
             .lock()
@@ -639,6 +862,42 @@ impl UdpNatSession {
             .take()
         {
             handle.abort();
+        }
+    }
+}
+
+impl Drop for UdpNatSession {
+    fn drop(&mut self) {
+        self.abort_tasks();
+    }
+}
+
+fn evict_udp_sessions_if_full(
+    map: &mut HashMap<UdpSessionKey, Arc<UdpNatSession>>,
+    timeout: Duration,
+    now: Instant,
+    evicted: &mut Vec<Arc<UdpNatSession>>,
+) {
+    if map.len() < MAX_UDP_SESSIONS {
+        return;
+    }
+    map.retain(|_, session| {
+        let alive = now.saturating_duration_since(session.last_active()) <= timeout;
+        if !alive {
+            evicted.push(Arc::clone(session));
+        }
+        alive
+    });
+    while map.len() >= MAX_UDP_SESSIONS {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, session)| session.last_active())
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        if let Some(old) = map.remove(&oldest_key) {
+            evicted.push(old);
         }
     }
 }
@@ -679,6 +938,9 @@ async fn send_via_udp_nat<F>(
 {
     let encoder = Arc::new(encode_reply);
     for address in addresses.into_iter().map(canonical_address) {
+        if session.is_closed() {
+            return;
+        }
         let is_v4 = address.is_ipv4();
         let existing = {
             let slot = if is_v4 { &session.v4 } else { &session.v6 };
@@ -690,6 +952,9 @@ async fn send_via_udp_nat<F>(
         let socket = if let Some(sock) = existing {
             sock
         } else {
+            if session.is_closed() {
+                return;
+            }
             let bind = if is_v4 { "0.0.0.0:0" } else { "[::]:0" };
             let Ok(created) = UdpSocket::bind(bind).await else {
                 continue;
@@ -716,6 +981,9 @@ async fn send_via_udp_nat<F>(
                         }
                         Err(_) => break,
                     };
+                    if session_clone.is_closed() {
+                        break;
+                    }
                     session_clone.touch();
                     dialer_clone.record_udp(&ctx_clone, 0, n as u64);
                     if let Ok(encoded) = encoder_clone(canonical_address(src), &rbuf[..n]) {
@@ -729,6 +997,10 @@ async fn send_via_udp_nat<F>(
             let mut guard = slot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if session.is_closed() {
+                handle.abort();
+                return;
+            }
             if let Some((already, _)) = guard.as_ref() {
                 handle.abort();
                 Arc::clone(already)
@@ -737,6 +1009,9 @@ async fn send_via_udp_nat<F>(
                 created
             }
         };
+        if session.is_closed() {
+            return;
+        }
         if let Ok(sent) = socket.send_to(payload, address).await {
             dialer.record_udp(&context, sent as u64, 0);
             break;
@@ -744,25 +1019,24 @@ async fn send_via_udp_nat<F>(
     }
 }
 
-async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: rose_core::MeteredTcpStream) -> Result<()>
+async fn relay_tcp<R, W>(
+    client_read: R,
+    client_write: W,
+    target: rose_core::MeteredTcpStream,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    let (mut target_read, mut target_write) = target.into_split();
-    let upload = async {
-        tokio::io::copy(&mut client_read, &mut target_write).await?;
-        let _ = target_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let download = async {
-        tokio::io::copy(&mut target_read, &mut client_write).await?;
-        let _ = client_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let (u, d) = tokio::join!(upload, download);
-    u?;
-    d?;
+    let (target_read, target_write) = target.into_split();
+    relay_tcp_with_timeouts(
+        client_read,
+        client_write,
+        target_read,
+        target_write,
+        RelayTimeouts::default(),
+    )
+    .await?;
     Ok(())
 }
 

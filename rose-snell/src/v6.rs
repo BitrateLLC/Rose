@@ -4,11 +4,12 @@ use crate::protocol::{
     HEADER_VERSION, NONCE_LEN, SALT_LEN,
 };
 use crate::record::derive_aead;
+use crate::salt_cache::SaltReplayCache;
 use crate::session::{self, InboundRecords, OutboundRecords};
 use crate::v6_profile::Profile;
 use crate::{Dialer, Endpoint, Error, Result};
 use aes_gcm::{aead::AeadInPlace, Aes128Gcm, Nonce};
-use rose_core::{with_optional_timeout, DefaultDialer};
+use rose_core::{configure_tcp_stream, with_optional_timeout, DefaultDialer};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use tokio::sync::Semaphore;
 mod tests;
 
 const MAX_PAYLOAD: usize = u16::MAX as usize;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Both peers must use the same mode; there is no negotiation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,14 +40,16 @@ pub struct V6ServerConfig {
     pub listen: Endpoint,
     pub psk: Vec<u8>,
     pub mode: V6Mode,
-    /// Legacy unnamed user keys. Combined with `users`; when both are empty,
-    /// the server runs in single-user mode.
+    /// Legacy unnamed user keys. Combined with `users`; when both are empty and
+    /// `multi_user` is `false`, the server runs in single-user mode.
     pub user_keys: Vec<Vec<u8>>,
     /// Multi-user entries with optional display names.
     pub users: Vec<SnellUser>,
+    /// Forces multi-user fail-closed authentication even when `users` is initially empty.
+    pub multi_user: bool,
     /// Optional custom dialer / destination policy hook.
     pub dialer: Option<Arc<dyn Dialer>>,
-    /// Optional timeout applied while reading the initial client handshake.
+    /// Optional timeout applied while reading the initial client handshake (default: 10s).
     pub handshake_timeout: Option<Duration>,
     /// Optional TCP connect timeout for the default dialer.
     pub connect_timeout: Option<Duration>,
@@ -61,8 +65,9 @@ impl V6ServerConfig {
             mode: V6Mode::Default,
             user_keys: Vec::new(),
             users: Vec::new(),
+            multi_user: false,
             dialer: None,
-            handshake_timeout: None,
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             connect_timeout: None,
             max_connections: None,
         }
@@ -75,13 +80,18 @@ pub struct SnellV6Server {
     users: Arc<UserStore>,
     dialer: Arc<dyn Dialer>,
     profile: Option<Arc<Profile>>,
+    salt_cache: Arc<SaltReplayCache>,
     limiter: Option<Arc<Semaphore>>,
 }
 
 impl SnellV6Server {
     pub fn new(config: V6ServerConfig) -> Result<Self> {
         validate_psk(&config.psk)?;
-        let users = Arc::new(UserStore::new(&config.users, &config.user_keys)?);
+        let users = Arc::new(UserStore::new(
+            &config.users,
+            &config.user_keys,
+            config.multi_user,
+        )?);
         let dialer: Arc<dyn Dialer> = config
             .dialer
             .clone()
@@ -95,13 +105,15 @@ impl SnellV6Server {
             users,
             dialer,
             profile,
+            salt_cache: Arc::new(SaltReplayCache::new()),
             limiter,
         })
     }
 
-    /// Atomically replaces the active user list at runtime.
+    /// Atomically replaces the active multi-user list at runtime.
     ///
-    /// Passing an empty list switches the server to single-user mode.
+    /// Passing an empty list keeps multi-user mode active and rejects all
+    /// subsequent connections (fail-closed) until users are added again.
     pub fn update_users(&self, users: Vec<SnellUser>) -> Result<()> {
         self.users.update(&users)
     }
@@ -128,15 +140,14 @@ impl SnellV6Server {
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = server.serve_connection(stream).await {
-                    eprintln!("snell v6 connection failed: {error}");
-                }
+                let _ = server.serve_connection(stream).await;
             });
         }
     }
 
     /// Handles one accepted connection. The caller controls listener and task lifetime.
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         let (read_half, write_half) = client.into_split();
         self.serve_stream(peer, read_half, write_half).await
@@ -167,6 +178,12 @@ impl SnellV6Server {
                 let Some(first_record) = reader.record().await? else {
                     return Err(Error::InvalidRequest);
                 };
+                // Check salt replay only after the first record decrypts cleanly.
+                if let Some(salt) = reader.client_salt
+                    && self.salt_cache.check_and_add(&salt)
+                {
+                    return Err(Error::DuplicateSalt);
+                }
                 let writer = WireWriter::new(
                     write_half,
                     &self.config.psk,
@@ -183,7 +200,7 @@ impl SnellV6Server {
             writer,
             Some(first_record),
             &self.users,
-            self.dialer.as_ref(),
+            Arc::clone(&self.dialer),
             ProtocolVersion::V6,
             MAX_PAYLOAD,
         )
@@ -206,6 +223,7 @@ fn make_profile(mode: V6Mode, psk: &[u8]) -> Option<Arc<Profile>> {
 struct WireReader<R> {
     inner: BufReader<R>,
     cipher: Option<Aes128Gcm>,
+    client_salt: Option<[u8; SALT_LEN]>,
     profile: Option<Arc<Profile>>,
     nonce: [u8; NONCE_LEN],
     seq: u32,
@@ -221,20 +239,22 @@ impl<R: AsyncRead + Unpin> WireReader<R> {
         profile: Option<Arc<Profile>>,
     ) -> Result<Self> {
         let mut inner = BufReader::new(inner);
-        let cipher = if let Some(profile) = &profile {
+        let (cipher, client_salt) = if let Some(profile) = &profile {
             let mut block = vec![0; profile.salt_block_len];
             inner.read_exact(&mut block).await?;
-            Some(derive_aead(psk, &profile.extract_salt(&block))?)
+            let salt = profile.extract_salt(&block);
+            (Some(derive_aead(psk, &salt)?), Some(salt))
         } else if mode == V6Mode::Unshaped {
             let mut salt = [0; SALT_LEN];
             inner.read_exact(&mut salt).await?;
-            Some(derive_aead(psk, &salt)?)
+            (Some(derive_aead(psk, &salt)?), Some(salt))
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             inner,
             cipher,
+            client_salt,
             profile,
             nonce: [0; NONCE_LEN],
             seq: 0,

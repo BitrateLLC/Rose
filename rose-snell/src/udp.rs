@@ -8,24 +8,91 @@ use crate::session::{InboundRecords, OutboundRecords};
 use crate::{Dialer, Endpoint, Error, Result, SessionContext};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinSet;
 
 const FORWARD: u8 = 0x01;
 const IPV4: u8 = 0x04;
 const IPV6: u8 = 0x06;
 
+const MAX_INFLIGHT_DNS_DISPATCH: usize = 64;
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct SharedUdpSockets {
+    closed: bool,
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
+    v4_tx: Option<oneshot::Sender<Arc<UdpSocket>>>,
+    v6_tx: Option<oneshot::Sender<Arc<UdpSocket>>>,
+}
+
+impl SharedUdpSockets {
+    async fn get_or_bind(&mut self, is_v4: bool) -> Option<Arc<UdpSocket>> {
+        if self.closed {
+            return None;
+        }
+        let (slot, tx, bind) = if is_v4 {
+            (&mut self.v4, &mut self.v4_tx, "0.0.0.0:0")
+        } else {
+            (&mut self.v6, &mut self.v6_tx, "[::]:0")
+        };
+        if let Some(existing) = slot.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let created = Arc::new(UdpSocket::bind(bind).await.ok()?);
+        if let Some(sender) = tx.take() {
+            let _ = sender.send(Arc::clone(&created));
+        }
+        *slot = Some(Arc::clone(&created));
+        Some(created)
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.v4 = None;
+        self.v6 = None;
+        self.v4_tx = None;
+        self.v6_tx = None;
+    }
+}
+
+async fn send_to_addresses(
+    sockets: &Arc<Mutex<SharedUdpSockets>>,
+    dialer: &dyn Dialer,
+    context: &SessionContext,
+    addresses: Vec<SocketAddr>,
+    payload: &[u8],
+) {
+    for address in addresses.into_iter().map(canonical_address) {
+        let socket = {
+            let mut guard = sockets.lock().await;
+            guard.get_or_bind(address.is_ipv4()).await
+        };
+        let Some(socket) = socket else {
+            continue;
+        };
+        if let Ok(sent) = socket.send_to(payload, address).await {
+            dialer.record_udp(context, sent as u64, 0);
+            break;
+        }
+    }
+}
+
 /// Relays one datagram per record after the caller has sent the tunnel ACK.
 ///
 /// Uses one shared unconnected `tokio::net::UdpSocket` per address family
-/// (IPv4 and IPv6, bound lazily), providing Full-Cone NAT semantics and
-/// zero-thread async event-driven receives.
+/// (IPv4 and IPv6, bound lazily), non-blocking bounded DNS dispatch so a slow
+/// domain lookup never stalls the tunnel, and idle timeout reclamation.
 pub(crate) async fn relay<R, W>(
     max_record: usize,
     strict_family: bool,
     context: &SessionContext,
-    dialer: &dyn Dialer,
+    dialer: Arc<dyn Dialer>,
     mut reader: R,
     mut writer: W,
 ) -> Result<()>
@@ -35,105 +102,152 @@ where
 {
     let (v4_tx, mut v4_rx) = oneshot::channel::<Arc<UdpSocket>>();
     let (v6_tx, mut v6_rx) = oneshot::channel::<Arc<UdpSocket>>();
+    let sockets = Arc::new(Mutex::new(SharedUdpSockets {
+        closed: false,
+        v4: None,
+        v6: None,
+        v4_tx: Some(v4_tx),
+        v6_tx: Some(v6_tx),
+    }));
+    let epoch = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let mut dns_tasks: JoinSet<()> = JoinSet::new();
 
-    let upload_fut = async {
-        let mut v4: Option<Arc<UdpSocket>> = None;
-        let mut v6: Option<Arc<UdpSocket>> = None;
-        let mut v4_tx = Some(v4_tx);
-        let mut v6_tx = Some(v6_tx);
-
-        while let Some(record) = reader.next_record().await? {
-            let Some((destination, data)) = parse_request(&record, max_record, strict_family)?
-            else {
-                continue;
-            };
-            let endpoint = match destination {
-                Destination::Literal(addr) => Endpoint::from(addr),
-                Destination::Host(host, port) => Endpoint::new(host, port),
-            };
-            // Resolution or policy failures drop only this datagram.
-            let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
-                continue;
-            };
-            for address in addresses.into_iter().map(canonical_address) {
-                let (slot, tx) = if address.is_ipv4() {
-                    (&mut v4, &mut v4_tx)
-                } else {
-                    (&mut v6, &mut v6_tx)
+    let upload_sockets = Arc::clone(&sockets);
+    let upload_dialer = Arc::clone(&dialer);
+    let upload_activity = Arc::clone(&last_activity_ms);
+    let result = {
+        let upload_fut = async {
+            while let Some(record) = reader.next_record().await? {
+                upload_activity.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let Some((destination, data)) = parse_request(&record, max_record, strict_family)?
+                else {
+                    continue;
                 };
-                let socket = if let Some(existing) = slot.as_ref() {
-                    Arc::clone(existing)
-                } else {
-                    let bind = if address.is_ipv4() {
-                        "0.0.0.0:0"
-                    } else {
-                        "[::]:0"
-                    };
-                    let Ok(created) = UdpSocket::bind(bind).await else {
-                        continue;
-                    };
-                    let created = Arc::new(created);
-                    if let Some(sender) = tx.take() {
-                        let _ = sender.send(Arc::clone(&created));
+                match destination {
+                    Destination::Literal(addr) => {
+                        let endpoint = Endpoint::from(addr);
+                        // Policy/ACL evaluation on literal IP is instant (no DNS).
+                        let Ok(addresses) = upload_dialer.resolve_udp(context, &endpoint).await
+                        else {
+                            continue;
+                        };
+                        send_to_addresses(
+                            &upload_sockets,
+                            upload_dialer.as_ref(),
+                            context,
+                            addresses,
+                            data,
+                        )
+                        .await;
                     }
-                    *slot = Some(Arc::clone(&created));
-                    created
-                };
-                if let Ok(sent) = socket.send_to(data, address).await {
-                    dialer.record_udp(context, sent as u64, 0);
-                    break;
+                    Destination::Host(host, port) => {
+                        // Reap completed DNS dispatch tasks and bound concurrent lookups.
+                        while dns_tasks.try_join_next().is_some() {}
+                        if dns_tasks.len() >= MAX_INFLIGHT_DNS_DISPATCH {
+                            continue;
+                        }
+                        let endpoint = Endpoint::new(host, port);
+                        let payload = data.to_vec();
+                        let sock_ref = Arc::clone(&upload_sockets);
+                        let dialer_ref = Arc::clone(&upload_dialer);
+                        let ctx_owned = context.clone();
+                        let activity_ref = Arc::clone(&upload_activity);
+                        dns_tasks.spawn(async move {
+                            let Ok(Ok(addresses)) = tokio::time::timeout(
+                                DNS_RESOLVE_TIMEOUT,
+                                dialer_ref.resolve_udp(&ctx_owned, &endpoint),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            activity_ref
+                                .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            send_to_addresses(
+                                &sock_ref,
+                                dialer_ref.as_ref(),
+                                &ctx_owned,
+                                addresses,
+                                &payload,
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
-        }
-        Ok::<(), Error>(())
-    };
+            // On clean upload EOF, let bounded in-flight DNS dispatches finish sending
+            // instead of aborting them prematurely.
+            while dns_tasks.join_next().await.is_some() {}
+            Ok::<(), Error>(())
+        };
 
-    let download_fut = async {
-        let mut v4: Option<Arc<UdpSocket>> = None;
-        let mut v6: Option<Arc<UdpSocket>> = None;
-        let mut v4_open = true;
-        let mut v6_open = true;
-        // Full-size buffers avoid mistaking a truncated UDP datagram for one
-        // that fits a Snell record.
-        let mut v4_buf = vec![0u8; 1 << 16];
-        let mut v6_buf = vec![0u8; 1 << 16];
-        let mut record = Vec::new();
+        let download_dialer = Arc::clone(&dialer);
+        let download_activity = Arc::clone(&last_activity_ms);
+        let download_fut = async {
+            let mut v4: Option<Arc<UdpSocket>> = None;
+            let mut v6: Option<Arc<UdpSocket>> = None;
+            let mut v4_open = true;
+            let mut v6_open = true;
+            // Full-size buffers avoid mistaking a truncated UDP datagram for one
+            // that fits a Snell record.
+            let mut v4_buf = vec![0u8; 1 << 16];
+            let mut v6_buf = vec![0u8; 1 << 16];
+            let mut record = Vec::new();
+            let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
+            idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
-            tokio::select! {
-                res = &mut v4_rx, if v4.is_none() && v4_open => {
-                    match res {
-                        Ok(sock) => v4 = Some(sock),
-                        Err(_) => v4_open = false,
+            loop {
+                tokio::select! {
+                    _ = idle_tick.tick() => {
+                        let now_ms = epoch.elapsed().as_millis() as u64;
+                        let last_ms = download_activity.load(Ordering::Relaxed);
+                        if Duration::from_millis(now_ms.saturating_sub(last_ms)) >= UDP_TUNNEL_IDLE_TIMEOUT {
+                            return Ok(());
+                        }
                     }
-                }
-                res = &mut v6_rx, if v6.is_none() && v6_open => {
-                    match res {
-                        Ok(sock) => v6 = Some(sock),
-                        Err(_) => v6_open = false,
+                    res = &mut v4_rx, if v4.is_none() && v4_open => {
+                        match res {
+                            Ok(sock) => v4 = Some(sock),
+                            Err(_) => v4_open = false,
+                        }
                     }
-                }
-                res = async { v4.as_ref().expect("v4 socket bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
-                    if let Ok((len, _)) = &res {
-                        dialer.record_udp(context, 0, *len as u64);
+                    res = &mut v6_rx, if v6.is_none() && v6_open => {
+                        match res {
+                            Ok(sock) => v6 = Some(sock),
+                            Err(_) => v6_open = false,
+                        }
                     }
-                    handle_recv(res, &v4_buf, max_record, &mut record, &mut writer).await?;
-                }
-                res = async { v6.as_ref().expect("v6 socket bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
-                    if let Ok((len, _)) = &res {
-                        dialer.record_udp(context, 0, *len as u64);
+                    res = async { v4.as_ref().expect("v4 socket bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
+                        if let Ok((len, _)) = &res {
+                            download_activity.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            download_dialer.record_udp(context, 0, *len as u64);
+                        }
+                        handle_recv(res, &v4_buf, max_record, &mut record, &mut writer).await?;
                     }
-                    handle_recv(res, &v6_buf, max_record, &mut record, &mut writer).await?;
+                    res = async { v6.as_ref().expect("v6 socket bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
+                        if let Ok((len, _)) = &res {
+                            download_activity.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            download_dialer.record_udp(context, 0, *len as u64);
+                        }
+                        handle_recv(res, &v6_buf, max_record, &mut record, &mut writer).await?;
+                    }
+                    else => return Ok(()),
                 }
-                else => return Ok(()),
             }
+        };
+
+        tokio::select! {
+            res = upload_fut => res,
+            res = download_fut => res,
         }
     };
 
-    tokio::select! {
-        res = upload_fut => res,
-        res = download_fut => res,
-    }
+    // Deterministically close shared sockets and abort+join any remaining DNS tasks
+    // before returning so no post-close bind/send can outlive the tunnel or connection permit.
+    sockets.lock().await.close();
+    dns_tasks.shutdown().await;
+    result
 }
 
 async fn handle_recv<W: OutboundRecords>(

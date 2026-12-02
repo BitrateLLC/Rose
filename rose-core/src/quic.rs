@@ -138,6 +138,254 @@ pub fn build_endpoint_config() -> quinn::EndpointConfig {
     quinn::EndpointConfig::new(Arc::new(PureHmacKey(key)))
 }
 
+/// Congestion control algorithm selection for QUIC-based servers (TUIC, Hysteria, Hysteria2).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CongestionControl {
+    #[default]
+    Bbr,
+    Cubic,
+    NewReno,
+}
+
+impl CongestionControl {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "bbr" | "" => Ok(Self::Bbr),
+            "cubic" => Ok(Self::Cubic),
+            "new_reno" | "newreno" | "reno" => Ok(Self::NewReno),
+            other => Err(Error::InvalidTlsConfig(format!(
+                "unsupported QUIC congestion_control '{other}' (expected bbr, cubic, or new_reno)"
+            ))),
+        }
+    }
+}
+
+/// Applies the selected congestion control algorithm to `transport`.
+pub fn apply_congestion_control(
+    transport: &mut quinn::TransportConfig,
+    cc: CongestionControl,
+) {
+    match cc {
+        CongestionControl::Bbr => {
+            transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+        CongestionControl::Cubic => {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+        }
+        CongestionControl::NewReno => {
+            transport.congestion_controller_factory(Arc::new(
+                quinn::congestion::NewRenoConfig::default(),
+            ));
+        }
+    }
+}
+
+/// Shared handle controlling per-connection Hysteria / Hysteria2 Brutal sending rate.
+///
+/// While `target_bps == 0` (before authentication or in BBR/`auto` mode), the
+/// controller transparently delegates to its fallback (`Bbr` or `Cubic`). Calling
+/// [`BrutalHandle::set_bps`] with a non-zero byte/sec rate switches the live
+/// QUIC connection immediately into Brutal loss-compensated pacing.
+#[derive(Clone, Debug, Default)]
+pub struct BrutalHandle {
+    target_bps: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Upper bound on Brutal target send rate (10 Gbps = 1.25 GB/s) and CWND (128 MiB)
+/// so misconfigured or untrusted bandwidth hints can never disable QUIC congestion control.
+pub const MAX_BRUTAL_BPS: u64 = 1_250_000_000;
+const MAX_BRUTAL_CWND: u64 = 128 * 1024 * 1024;
+
+impl BrutalHandle {
+    pub fn new(initial_bps: u64) -> Self {
+        Self {
+            target_bps: Arc::new(std::sync::atomic::AtomicU64::new(
+                initial_bps.min(MAX_BRUTAL_BPS),
+            )),
+        }
+    }
+
+    pub fn set_bps(&self, bytes_per_sec: u64) {
+        self.target_bps.store(
+            bytes_per_sec.min(MAX_BRUTAL_BPS),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub fn bps(&self) -> u64 {
+        self.target_bps
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Factory installing a per-connection Brutal congestion controller backed by [`BrutalHandle`].
+pub struct BrutalControllerFactory {
+    handle: BrutalHandle,
+    fallback: CongestionControl,
+}
+
+impl BrutalControllerFactory {
+    pub fn new(handle: BrutalHandle, fallback: CongestionControl) -> Self {
+        Self { handle, fallback }
+    }
+}
+
+impl quinn::congestion::ControllerFactory for BrutalControllerFactory {
+    fn build(
+        self: Arc<Self>,
+        now: std::time::Instant,
+        current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        let fallback: Box<dyn quinn::congestion::Controller> = match self.fallback {
+            CongestionControl::Bbr => {
+                Arc::new(quinn::congestion::BbrConfig::default()).build(now, current_mtu)
+            }
+            CongestionControl::Cubic => {
+                Arc::new(quinn::congestion::CubicConfig::default()).build(now, current_mtu)
+            }
+            CongestionControl::NewReno => {
+                Arc::new(quinn::congestion::NewRenoConfig::default()).build(now, current_mtu)
+            }
+        };
+        Box::new(BrutalController {
+            handle: self.handle.clone(),
+            fallback,
+            epoch: now,
+            current_mtu: u64::from(current_mtu).max(1200),
+            smoothed_rtt_secs: 0.1,
+            slots: [(0, 0, 0); 5],
+            ack_rate: 1.0,
+        })
+    }
+}
+
+struct BrutalController {
+    handle: BrutalHandle,
+    fallback: Box<dyn quinn::congestion::Controller>,
+    epoch: std::time::Instant,
+    current_mtu: u64,
+    smoothed_rtt_secs: f64,
+    /// 5-second sliding window of `(sec_bucket, acked_bytes, lost_bytes)`.
+    slots: [(u64, u64, u64); 5],
+    ack_rate: f64,
+}
+
+impl BrutalController {
+    const MIN_ACK_RATE: f64 = 0.8;
+    const MIN_SAMPLE_PKTS: u64 = 50;
+    const CWND_GAIN: f64 = 1.5;
+
+    fn record_sample(&mut self, now: std::time::Instant, acked: u64, lost: u64) {
+        let sec = now.saturating_duration_since(self.epoch).as_secs();
+        let idx = (sec % 5) as usize;
+        if self.slots[idx].0 != sec {
+            self.slots[idx] = (sec, 0, 0);
+        }
+        self.slots[idx].1 = self.slots[idx].1.saturating_add(acked);
+        self.slots[idx].2 = self.slots[idx].2.saturating_add(lost);
+
+        let min_sec = sec.saturating_sub(4);
+        let mut total_acked = 0u64;
+        let mut total_lost = 0u64;
+        for &(slot_sec, a, l) in &self.slots {
+            if slot_sec >= min_sec && slot_sec <= sec {
+                total_acked = total_acked.saturating_add(a);
+                total_lost = total_lost.saturating_add(l);
+            }
+        }
+        let total = total_acked.saturating_add(total_lost);
+        if total >= Self::MIN_SAMPLE_PKTS.saturating_mul(self.current_mtu) {
+            self.ack_rate = (total_acked as f64 / total as f64).clamp(Self::MIN_ACK_RATE, 1.0);
+        } else {
+            self.ack_rate = 1.0;
+        }
+    }
+}
+
+impl quinn::congestion::Controller for BrutalController {
+    fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+        self.fallback.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.fallback.on_ack(now, sent, bytes, app_limited, rtt);
+        let rtt_s = rtt.get().as_secs_f64();
+        if rtt_s.is_finite() && rtt_s > 0.001 {
+            self.smoothed_rtt_secs = rtt_s;
+        }
+        self.record_sample(now, bytes, 0);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: std::time::Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.fallback
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.fallback
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        if lost_bytes > 0 {
+            self.record_sample(now, 0, lost_bytes);
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.current_mtu = u64::from(new_mtu).max(1200);
+        self.fallback.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        let bps = self.handle.bps();
+        if bps == 0 {
+            return self.fallback.window();
+        }
+        let min_cwnd = self.current_mtu.saturating_mul(4).max(16_384);
+        let effective_bps = (bps.min(MAX_BRUTAL_BPS) as f64) / self.ack_rate;
+        let cwnd = (effective_bps * self.smoothed_rtt_secs * Self::CWND_GAIN) as u64;
+        cwnd.clamp(min_cwnd, MAX_BRUTAL_CWND)
+    }
+
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Self {
+            handle: self.handle.clone(),
+            fallback: self.fallback.clone_box(),
+            epoch: self.epoch,
+            current_mtu: self.current_mtu,
+            smoothed_rtt_secs: self.smoothed_rtt_secs,
+            slots: self.slots,
+            ack_rate: self.ack_rate,
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.fallback.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
 /// Builds a pure-Rust [`quinn::ServerConfig`] directly from a [`TlsConfig`].
 pub fn build_server_config(
     tls: &TlsConfig,

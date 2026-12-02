@@ -4,7 +4,9 @@ use crate::protocol::{
 };
 use crate::udp::UdpManager;
 use crate::{Dialer, Endpoint, Error, Result, SessionContext, TlsConfig, XPlusObfs, XPlusUdpSocket};
-use rose_core::quic::{self, quinn};
+use rose_core::quic::{
+    self, quinn, BrutalControllerFactory, BrutalHandle, CongestionControl,
+};
 use rose_core::{with_optional_timeout, DefaultDialer};
 use std::io;
 use std::net::SocketAddr;
@@ -100,6 +102,7 @@ struct ServerState {
     obfs: Option<XPlusObfs>,
     send_bps: u64,
     recv_bps: u64,
+    max_idle_timeout: quinn::IdleTimeout,
     server_config: quinn::ServerConfig,
     dialer: Arc<dyn Dialer>,
     handshake_timeout: Option<Duration>,
@@ -158,12 +161,7 @@ impl HysteriaServer {
             ));
         }
 
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_idle_timeout(Some(idle));
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        let transport = build_hysteria_transport(idle, None);
 
         let alpn_refs: Vec<&str> = if config.tls.alpn.is_empty() {
             vec!["hysteria"]
@@ -189,6 +187,7 @@ impl HysteriaServer {
                 obfs,
                 send_bps: config.send_bps,
                 recv_bps: config.recv_bps,
+                max_idle_timeout: idle,
                 server_config,
                 dialer,
                 handshake_timeout: config.handshake_timeout,
@@ -265,10 +264,19 @@ impl HysteriaServer {
                 None => None,
             };
             let state = Arc::clone(&self.state);
+            let mut conn_cfg = state.server_config.clone();
+            let brutal = BrutalHandle::new(0);
+            conn_cfg.transport_config(Arc::new(build_hysteria_transport(
+                state.max_idle_timeout,
+                Some(brutal.clone()),
+            )));
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok(conn) = incoming.await {
-                    let _ = handle_connection(state, conn).await;
+                let Ok(connecting) = incoming.accept_with(Arc::new(conn_cfg)) else {
+                    return;
+                };
+                if let Ok(conn) = connecting.await {
+                    let _ = handle_connection(state, conn, brutal).await;
                 }
             });
         }
@@ -276,7 +284,32 @@ impl HysteriaServer {
     }
 }
 
-async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> Result<()> {
+fn build_hysteria_transport(
+    idle: quinn::IdleTimeout,
+    brutal: Option<BrutalHandle>,
+) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(idle));
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    if let Some(handle) = brutal {
+        transport.congestion_controller_factory(Arc::new(BrutalControllerFactory::new(
+            handle,
+            CongestionControl::Bbr,
+        )));
+    } else {
+        quic::apply_congestion_control(&mut transport, CongestionControl::Bbr);
+    }
+    transport
+}
+
+async fn handle_connection(
+    state: Arc<ServerState>,
+    conn: quinn::Connection,
+    brutal: BrutalHandle,
+) -> Result<()> {
     let peer = conn.remote_address();
 
     // Step 1: Accept the dedicated Hysteria v1 Control Stream and complete ClientHello / ServerHello
@@ -318,6 +351,10 @@ async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> 
     } else {
         state.recv_bps
     };
+
+    if negotiated_send > 0 {
+        brutal.set_bps(negotiated_send);
+    }
 
     write_server_hello(
         &mut ctrl_send,

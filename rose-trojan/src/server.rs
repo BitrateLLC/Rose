@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 #[path = "../tests/unit/server.rs"]
 mod tests;
 
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A configured Trojan inbound user.
@@ -67,7 +68,7 @@ impl ServerConfig {
             tls: None,
             fallbacks: Vec::new(),
             dialer: None,
-            handshake_timeout: None,
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             connect_timeout: None,
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             max_connections: None,
@@ -212,9 +213,7 @@ impl TrojanServer {
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = server.serve_connection(stream).await {
-                    eprintln!("trojan connection failed: {error}");
-                }
+                let _ = server.serve_connection(stream).await;
             });
         }
     }
@@ -222,6 +221,7 @@ impl TrojanServer {
     /// Serves one accepted TCP connection, terminating built-in TLS 1.3 first
     /// if [`ServerConfig::tls`] is configured.
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        rose_core::configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         let local = client.local_addr().ok();
         if let Some(tls_cfg) = &self.state.tls {

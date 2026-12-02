@@ -1,17 +1,25 @@
 use crate::stream::{compute_ws_accept, HttpUpgradeStream};
 use crate::{Error, Result};
 #[cfg(feature = "tls")]
-use rose_core::reality::{server_handshake as reality_handshake, HandshakeOutcome, RealityConfig};
+use rose_core::reality::{
+    server_handshake_with_timeout as reality_handshake_with_timeout, HandshakeOutcome,
+    RealityConfig,
+};
 #[cfg(feature = "tls")]
 use rose_core::tls::{server_handshake as tls_handshake, TlsConfig, TlsStream};
-use rose_core::{with_optional_timeout, Endpoint};
+use rose_core::{
+    configure_tcp_stream, extract_trusted_xff_multi, with_optional_timeout, Endpoint,
+    TrustedProxyNet,
+};
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const MAX_HEADER_BYTES: usize = 12 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,6 +92,12 @@ pub struct ServerConfig {
     pub host: Option<String>,
     security: SecurityMode,
     pub handshake_timeout: Option<Duration>,
+    /// Optional concurrent connection cap for `serve_with` / `serve_listener_with`.
+    pub max_connections: Option<usize>,
+    /// Header names whose presence authorizes trusting `X-Forwarded-For` for peer IP.
+    pub trusted_x_forwarded_for: Vec<String>,
+    /// Optional trusted reverse-proxy CIDRs allowed to supply forwarding headers.
+    pub trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl ServerConfig {
@@ -94,7 +108,25 @@ impl ServerConfig {
             host: None,
             security: SecurityMode::Plain,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            max_connections: None,
+            trusted_x_forwarded_for: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
+    }
+
+    pub fn with_max_connections(mut self, limit: Option<usize>) -> Self {
+        self.max_connections = limit.map(|n| n.max(1));
+        self
+    }
+
+    pub fn with_trusted_x_forwarded_for(mut self, headers: Vec<String>) -> Self {
+        self.trusted_x_forwarded_for = headers;
+        self
+    }
+
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = proxies;
+        self
     }
 
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
@@ -134,6 +166,9 @@ pub struct HttpUpgradeServer {
     host: Option<String>,
     security: SecurityMode,
     handshake_timeout: Option<Duration>,
+    limiter: Option<Arc<Semaphore>>,
+    trusted_x_forwarded_for: Vec<String>,
+    trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl HttpUpgradeServer {
@@ -144,6 +179,11 @@ impl HttpUpgradeServer {
             host: config.host,
             security: config.security,
             handshake_timeout: config.handshake_timeout,
+            limiter: config
+                .max_connections
+                .map(|limit| Arc::new(Semaphore::new(limit.max(1)))),
+            trusted_x_forwarded_for: config.trusted_x_forwarded_for,
+            trusted_proxies: config.trusted_proxies,
         }
     }
 
@@ -152,7 +192,7 @@ impl HttpUpgradeServer {
         &self,
         stream: TcpStream,
     ) -> Result<(SocketAddr, HttpUpgradeStream<TransportStream>)> {
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
         let peer_addr = stream.peer_addr()?;
         let transport = match &self.security {
             SecurityMode::Plain => TransportStream::Plain(stream),
@@ -165,23 +205,35 @@ impl HttpUpgradeServer {
             }
             #[cfg(feature = "tls")]
             SecurityMode::Reality(reality_cfg) => {
-                let outcome = with_optional_timeout(
-                    self.handshake_timeout,
-                    reality_handshake(stream, reality_cfg),
-                )
-                .await?;
+                let outcome =
+                    reality_handshake_with_timeout(stream, reality_cfg, self.handshake_timeout)
+                        .await?;
                 match outcome {
                     HandshakeOutcome::Authenticated(tls) => TransportStream::Tls(tls),
                     HandshakeOutcome::FallbackHandled => return Err(Error::InvalidRequest),
                 }
             }
         };
-        let upgraded = self.accept_io(transport).await?;
-        Ok((peer_addr, upgraded))
+        let (upgraded, effective_peer) = self.accept_io_with_peer(transport, peer_addr).await?;
+        Ok((effective_peer, upgraded))
     }
 
     /// Performs the HTTPUpgrade handshake on any `AsyncRead + AsyncWrite` stream.
-    pub async fn accept_io<IO>(&self, mut io: IO) -> Result<HttpUpgradeStream<IO>>
+    pub async fn accept_io<IO>(&self, io: IO) -> Result<HttpUpgradeStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let fallback = SocketAddr::from(([0, 0, 0, 0], 0));
+        let (upgraded, _) = self.accept_io_with_peer(io, fallback).await?;
+        Ok(upgraded)
+    }
+
+    /// Performs the HTTPUpgrade handshake and resolves trusted `X-Forwarded-For` peer IP.
+    pub async fn accept_io_with_peer<IO>(
+        &self,
+        mut io: IO,
+        peer_addr: SocketAddr,
+    ) -> Result<(HttpUpgradeStream<IO>, SocketAddr)>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
@@ -227,6 +279,21 @@ impl HttpUpgradeServer {
             return Err(Error::InvalidRequest);
         }
 
+        let effective_peer = extract_trusted_xff_multi(
+            peer_addr.ip(),
+            &self.trusted_x_forwarded_for,
+            &self.trusted_proxies,
+            |name| {
+                req.headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+                    .collect()
+            },
+        )
+        .map(|ip| SocketAddr::new(ip, peer_addr.port()))
+        .unwrap_or(peer_addr);
+
         let mut resp = String::from(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
         );
@@ -244,7 +311,7 @@ impl HttpUpgradeServer {
         })
         .await?;
 
-        Ok(HttpUpgradeStream::new(io, leftover))
+        Ok((HttpUpgradeStream::new(io, leftover), effective_peer))
     }
 
     /// Binds to `config.listen` and passes each upgraded stream to `handler`.
@@ -264,9 +331,19 @@ impl HttpUpgradeServer {
         Fut: Future<Output = ()> + Send + 'static,
     {
         loop {
+            let permit = match &self.limiter {
+                Some(sem) => Some(
+                    sem.clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| std::io::Error::other("connection limiter closed"))?,
+                ),
+                None => None,
+            };
             let (stream, _) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(_) => {
+                    drop(permit);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -274,6 +351,7 @@ impl HttpUpgradeServer {
             let server = self.clone();
             let handler = handler.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Ok((peer, upgraded)) = server.accept_connection(stream).await {
                     handler(peer, upgraded).await;
                 }
@@ -288,6 +366,7 @@ struct ParsedUpgrade {
     has_connection_upgrade: bool,
     has_upgrade_websocket: bool,
     ws_key: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 async fn read_http_head<IO: AsyncRead + Unpin>(io: &mut IO) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -333,6 +412,7 @@ fn parse_upgrade_request(raw: &[u8]) -> Result<ParsedUpgrade> {
     let mut has_connection_upgrade = false;
     let mut has_upgrade_websocket = false;
     let mut ws_key = None;
+    let mut headers = Vec::new();
 
     for line in lines {
         if line.is_empty() || line.contains('\r') || line.contains('\n') {
@@ -343,6 +423,7 @@ fn parse_upgrade_request(raw: &[u8]) -> Result<ParsedUpgrade> {
             return Err(Error::InvalidRequest);
         }
         let value = value.trim();
+        headers.push((name.to_string(), value.to_string()));
         if name.eq_ignore_ascii_case("host") {
             if host.is_some() || value.is_empty() {
                 return Err(Error::InvalidRequest);
@@ -387,6 +468,7 @@ fn parse_upgrade_request(raw: &[u8]) -> Result<ParsedUpgrade> {
         has_connection_upgrade,
         has_upgrade_websocket,
         ws_key,
+        headers,
     })
 }
 

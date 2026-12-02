@@ -40,10 +40,25 @@ const HANDSHAKE_FINISHED: u8 = 0x14;
 const HANDSHAKE_KEY_UPDATE: u8 = 0x18;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_KEY_SHARE: u16 = 0x0033;
+
+/// RFC 8446 §4.1.4 SHA-256("HelloRetryRequest") magic ServerHello.random.
+pub(crate) const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+    0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+    0x33, 0x9c,
+];
+
+/// Default server TLS 1.3 cipher suite preference order.
+const SERVER_CIPHER_PREFERENCE: [CipherSuite; 3] = [
+    CipherSuite::Aes128GcmSha256,
+    CipherSuite::Aes256GcmSha384,
+    CipherSuite::ChaCha20Poly1305Sha256,
+];
 
 pub const TLS_VERSION_1_3: u16 = 0x0304;
 pub const GROUP_SECP256R1: u16 = 0x0017;
@@ -541,6 +556,7 @@ pub struct ParsedClientHello {
     pub sni: Option<String>,
     pub alpn: Vec<String>,
     pub signature_algorithms: Vec<u16>,
+    pub supported_groups: Vec<u16>,
     pub supports_tls13: bool,
     pub key_shares: Vec<(u16, Vec<u8>)>,
 }
@@ -573,6 +589,10 @@ pub async fn read_client_hello<R: AsyncRead + Unpin>(
                 return Ok(Err(raw_wire_bytes));
             }
             read_so_far += n;
+            if header[0] != RECORD_HANDSHAKE || (read_so_far >= 2 && header[1] != 0x03) {
+                raw_wire_bytes.extend_from_slice(&header[..read_so_far]);
+                return Ok(Err(raw_wire_bytes));
+            }
         }
         raw_wire_bytes.extend_from_slice(&header);
 
@@ -669,8 +689,10 @@ fn parse_client_hello_handshake(
     let mut sni = None;
     let mut alpn = Vec::new();
     let mut signature_algorithms = Vec::new();
+    let mut supported_groups = Vec::new();
     let mut supports_tls13 = false;
     let mut key_shares = Vec::new();
+    let mut seen_extensions: Vec<u16> = Vec::new();
 
     if offset + 2 <= b.len() {
         let exts_len = u16::from_be_bytes([b[offset], b[offset + 1]]) as usize;
@@ -686,6 +708,10 @@ fn parse_client_hello_handshake(
             if offset + ext_len > exts_end {
                 return Err(raw_wire_bytes);
             }
+            if seen_extensions.contains(&ext_type) {
+                return Err(raw_wire_bytes);
+            }
+            seen_extensions.push(ext_type);
             let ext = &b[offset..offset + ext_len];
             offset += ext_len;
 
@@ -705,6 +731,16 @@ fn parse_client_hello_handshake(
                                 }
                             }
                             p += name_len;
+                        }
+                    }
+                }
+                EXT_SUPPORTED_GROUPS => {
+                    if ext.len() >= 2 {
+                        let len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                        if 2 + len <= ext.len() && len % 2 == 0 {
+                            for chunk in ext[2..2 + len].chunks_exact(2) {
+                                supported_groups.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                            }
                         }
                     }
                 }
@@ -778,9 +814,20 @@ fn parse_client_hello_handshake(
         sni,
         alpn,
         signature_algorithms,
+        supported_groups,
         supports_tls13,
         key_shares,
     })
+}
+
+/// Optional handshake fingerprint mimic parameters observed from a REALITY `dest`
+/// so the authenticated server flight mirrors `dest`'s cipher, CCS, and encrypted
+/// handshake record framing lengths.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HandshakeMimic {
+    pub forced_cipher_suite: Option<CipherSuite>,
+    pub send_ccs: Option<bool>,
+    pub encrypted_hs_record_lens: Vec<usize>,
 }
 
 /// Asynchronously performs a standard TLS 1.3 server handshake over `stream`.
@@ -788,20 +835,24 @@ pub async fn server_handshake(mut stream: TcpStream, config: &TlsConfig) -> Resu
     let client_hello = match read_client_hello(&mut stream).await? {
         Ok(hello) => hello,
         Err(_) => {
+            let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 50]).await;
             return Err(Error::TlsHandshake(
                 "invalid or truncated TLS ClientHello".to_owned(),
-            ))
+            ));
         }
     };
     if !matches_server_names(&config.server_names, client_hello.sni.as_deref()) {
+        let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 112]).await;
         return Err(Error::TlsHandshake("SNI not allowed".to_owned()));
     }
-    complete_tls13_server_handshake(
+    complete_tls13_server_handshake_inner(
         stream,
         &client_hello,
         &config.certificate_chain,
         &config.signing_key,
         &config.alpn,
+        None,
+        true,
     )
     .await
 }
@@ -809,25 +860,121 @@ pub async fn server_handshake(mut stream: TcpStream, config: &TlsConfig) -> Resu
 /// Completes an async TLS 1.3 server handshake given an already-parsed
 /// `ClientHello`. Used by both standard TLS and REALITY.
 pub async fn complete_tls13_server_handshake(
-    mut stream: TcpStream,
+    stream: TcpStream,
     client_hello: &ParsedClientHello,
     certificate_chain: &[Vec<u8>],
     signing_key: &ServerSigningKey,
     server_alpn: &[String],
 ) -> Result<TlsStream> {
-    if !client_hello.supports_tls13 {
+    complete_tls13_server_handshake_inner(
+        stream,
+        client_hello,
+        certificate_chain,
+        signing_key,
+        server_alpn,
+        None,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn complete_tls13_server_handshake_with_mimic(
+    stream: TcpStream,
+    client_hello: &ParsedClientHello,
+    certificate_chain: &[Vec<u8>],
+    signing_key: &ServerSigningKey,
+    server_alpn: &[String],
+    mimic: Option<&HandshakeMimic>,
+) -> Result<TlsStream> {
+    complete_tls13_server_handshake_inner(
+        stream,
+        client_hello,
+        certificate_chain,
+        signing_key,
+        server_alpn,
+        mimic,
+        false,
+    )
+    .await
+}
+
+async fn read_client_hello_after_hrr(stream: &mut TcpStream) -> Result<ParsedClientHello> {
+    let mut handshake_bytes = Vec::new();
+    let mut expected_handshake_len: Option<usize> = None;
+    let mut skipped_ccs = false;
+
+    loop {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await?;
+        let content_type = header[0];
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if len > MAX_CIPHERTEXT_RECORD {
+            return Err(Error::TlsHandshake(
+                "oversized TLS record after HelloRetryRequest".to_owned(),
+            ));
+        }
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await?;
+
+        if content_type == RECORD_CHANGE_CIPHER_SPEC && !skipped_ccs && body == [0x01] {
+            skipped_ccs = true;
+            continue;
+        }
+        if content_type == RECORD_ALERT {
+            return Err(Error::TlsHandshake(format!(
+                "client sent TLS alert after HelloRetryRequest: {body:?}"
+            )));
+        }
+        if content_type != RECORD_HANDSHAKE {
+            return Err(Error::TlsHandshake(format!(
+                "unexpected TLS record 0x{content_type:02x} after HelloRetryRequest"
+            )));
+        }
+        handshake_bytes.extend_from_slice(&body);
+        if handshake_bytes.len() > MAX_CLIENT_HELLO_BYTES {
+            return Err(Error::TlsHandshake(
+                "ClientHello2 exceeded maximum size".to_owned(),
+            ));
+        }
+        if expected_handshake_len.is_none() && handshake_bytes.len() >= 4 {
+            if handshake_bytes[0] != HANDSHAKE_CLIENT_HELLO {
+                return Err(Error::TlsHandshake(
+                    "expected ClientHello2 after HelloRetryRequest".to_owned(),
+                ));
+            }
+            let msg_len = ((handshake_bytes[1] as usize) << 16)
+                | ((handshake_bytes[2] as usize) << 8)
+                | (handshake_bytes[3] as usize);
+            expected_handshake_len = Some(4 + msg_len);
+        }
+        if let Some(total) = expected_handshake_len
+            && handshake_bytes.len() >= total
+        {
+            handshake_bytes.truncate(total);
+            return parse_client_hello_handshake(Vec::new(), handshake_bytes).map_err(|_| {
+                Error::TlsHandshake("malformed ClientHello2 after HelloRetryRequest".to_owned())
+            });
+        }
+    }
+}
+
+async fn complete_tls13_server_handshake_inner(
+    mut stream: TcpStream,
+    initial_client_hello: &ParsedClientHello,
+    certificate_chain: &[Vec<u8>],
+    signing_key: &ServerSigningKey,
+    server_alpn: &[String],
+    mimic: Option<&HandshakeMimic>,
+    allow_hrr: bool,
+) -> Result<TlsStream> {
+    if !initial_client_hello.supports_tls13 {
         let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 70]).await;
         return Err(Error::TlsHandshake(
             "client does not support TLS 1.3".to_owned(),
         ));
     }
 
-    let suite = match client_hello
-        .cipher_suites
-        .iter()
-        .copied()
-        .find_map(CipherSuite::from_id)
-    {
+    let suite = match select_cipher_suite(&initial_client_hello.cipher_suites, mimic) {
         Some(suite) => suite,
         None => {
             let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 40]).await;
@@ -838,7 +985,98 @@ pub async fn complete_tls13_server_handshake(
     };
     let hash_alg = suite.hash_alg();
 
-    let (selected_group, server_pub_key, shared_secret) = negotiate_key_share(client_hello)?;
+    let selected_alpn = match negotiate_alpn(&initial_client_hello.alpn, server_alpn) {
+        Ok(alpn) => alpn,
+        Err(err) => {
+            let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 120]).await;
+            return Err(err);
+        }
+    };
+
+    let mut transcript = Transcript::new(hash_alg);
+    let owned_ch2: Option<ParsedClientHello>;
+    let client_hello: &ParsedClientHello;
+    let (selected_group, server_pub_key, shared_secret) =
+        match negotiate_key_share(initial_client_hello) {
+            Ok(Some(res)) => {
+                transcript.update(&initial_client_hello.handshake_bytes);
+                owned_ch2 = None;
+                client_hello = initial_client_hello;
+                res
+            }
+            Ok(None) if allow_hrr => {
+                let target_group = match select_hrr_group(&initial_client_hello.supported_groups) {
+                    Some(g) => g,
+                    None => {
+                        let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 40]).await;
+                        return Err(Error::TlsHandshake(
+                            "no shared TLS 1.3 key exchange group".to_owned(),
+                        ));
+                    }
+                };
+                // RFC 8446 §4.4.1 synthetic message_hash transcript:
+                // message_hash(0xfe) || 0x00 0x00 hash_len || Hash(ClientHello1)
+                let mut ch1_transcript = Transcript::new(hash_alg);
+                ch1_transcript.update(&initial_client_hello.handshake_bytes);
+                let ch1_hash = ch1_transcript.current_hash();
+                let mut msg_hash = Vec::with_capacity(4 + ch1_hash.len());
+                msg_hash.push(0xfe);
+                msg_hash.push(0x00);
+                msg_hash.push(0x00);
+                msg_hash.push(ch1_hash.len() as u8);
+                msg_hash.extend_from_slice(&ch1_hash);
+
+                let hrr = build_hello_retry_request(
+                    &initial_client_hello.session_id,
+                    suite.id(),
+                    target_group,
+                );
+                let mut hrr_flight = Vec::with_capacity(hrr.len() + 16);
+                append_plaintext_record(&mut hrr_flight, RECORD_HANDSHAKE, &hrr);
+                if !initial_client_hello.session_id.is_empty() {
+                    append_plaintext_record(&mut hrr_flight, RECORD_CHANGE_CIPHER_SPEC, &[0x01]);
+                }
+                stream.write_all(&hrr_flight).await?;
+                stream.flush().await?;
+
+                let ch2 = read_client_hello_after_hrr(&mut stream).await?;
+                if !ch2.supports_tls13 || !ch2.cipher_suites.contains(&suite.id()) {
+                    let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 47]).await;
+                    return Err(Error::TlsHandshake(
+                        "ClientHello2 did not preserve negotiated TLS 1.3 suite".to_owned(),
+                    ));
+                }
+                transcript.update(&msg_hash);
+                transcript.update(&hrr);
+                transcript.update(&ch2.handshake_bytes);
+                let res = match negotiate_key_share_for_group(&ch2, target_group) {
+                    Ok(Some(res)) => res,
+                    Ok(None) => {
+                        let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 47]).await;
+                        return Err(Error::TlsHandshake(
+                            "ClientHello2 missing requested HelloRetryRequest key_share".to_owned(),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 47]).await;
+                        return Err(err);
+                    }
+                };
+                owned_ch2 = Some(ch2);
+                client_hello = owned_ch2.as_ref().expect("ch2 populated");
+                res
+            }
+            Ok(None) => {
+                let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 40]).await;
+                return Err(Error::TlsHandshake(
+                    "client did not provide an X25519 or secp256r1 key_share".to_owned(),
+                ));
+            }
+            Err(err) => {
+                let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 47]).await;
+                return Err(err);
+            }
+        };
 
     let mut server_random = [0u8; 32];
     getrandom::fill(&mut server_random)
@@ -852,8 +1090,6 @@ pub async fn complete_tls13_server_handshake(
         &server_pub_key,
     );
 
-    let mut transcript = Transcript::new(hash_alg);
-    transcript.update(&client_hello.handshake_bytes);
     transcript.update(&server_hello);
     let sh_hash = transcript.current_hash();
 
@@ -868,7 +1104,6 @@ pub async fn complete_tls13_server_handshake(
     let mut server_hs_cipher = TrafficCipher::new(suite, server_hs_secret.clone());
     let mut client_hs_cipher = TrafficCipher::new(suite, client_hs_secret.clone());
 
-    let selected_alpn = negotiate_alpn(&client_hello.alpn, server_alpn);
     let encrypted_extensions = build_encrypted_extensions(selected_alpn.as_deref());
     let certificate_msg = build_certificate_message(certificate_chain);
 
@@ -893,7 +1128,10 @@ pub async fn complete_tls13_server_handshake(
 
     let mut flight = Vec::new();
     append_plaintext_record(&mut flight, RECORD_HANDSHAKE, &server_hello);
-    if !client_hello.session_id.is_empty() {
+    let send_ccs = mimic
+        .and_then(|m| m.send_ccs)
+        .unwrap_or(!client_hello.session_id.is_empty());
+    if send_ccs && owned_ch2.is_none() {
         append_plaintext_record(&mut flight, RECORD_CHANGE_CIPHER_SPEC, &[0x01]);
     }
     let mut encrypted_hs = Vec::with_capacity(
@@ -906,8 +1144,16 @@ pub async fn complete_tls13_server_handshake(
     encrypted_hs.extend_from_slice(&certificate_msg);
     encrypted_hs.extend_from_slice(&cert_verify);
     encrypted_hs.extend_from_slice(&server_finished);
-    for chunk in encrypted_hs.chunks(MAX_PLAINTEXT_RECORD) {
-        server_hs_cipher.encrypt_record(RECORD_HANDSHAKE, chunk, &mut flight)?;
+
+    let mimic_lens = mimic
+        .map(|m| m.encrypted_hs_record_lens.as_slice())
+        .unwrap_or(&[]);
+    if !mimic_lens.is_empty() {
+        emit_mimic_handshake_records(&mut server_hs_cipher, &encrypted_hs, mimic_lens, &mut flight)?;
+    } else {
+        for chunk in encrypted_hs.chunks(MAX_PLAINTEXT_RECORD) {
+            server_hs_cipher.encrypt_record(RECORD_HANDSHAKE, chunk, &mut flight)?;
+        }
     }
     stream.write_all(&flight).await?;
     stream.flush().await?;
@@ -916,8 +1162,18 @@ pub async fn complete_tls13_server_handshake(
         hash_alg.hkdf_expand_label(&client_hs_secret, b"finished", b"", hash_alg.len());
     let expected_client_verify = hash_alg.hmac(&client_finished_key, &sf_hash);
 
+    const MAX_CLIENT_FINISHED_RECORDS: usize = 8;
+    let max_finished_buf = 4 + hash_alg.len();
     let mut hs_buf = Vec::new();
+    let mut ccs_count = 0usize;
+    let mut record_count = 0usize;
     loop {
+        record_count += 1;
+        if record_count > MAX_CLIENT_FINISHED_RECORDS {
+            return Err(Error::TlsHandshake(
+                "too many TLS records before client Finished".to_owned(),
+            ));
+        }
         let mut header = [0u8; 5];
         stream.read_exact(&mut header).await?;
         let content_type = header[0];
@@ -931,7 +1187,15 @@ pub async fn complete_tls13_server_handshake(
         stream.read_exact(&mut body).await?;
 
         match content_type {
-            RECORD_CHANGE_CIPHER_SPEC => continue,
+            RECORD_CHANGE_CIPHER_SPEC => {
+                ccs_count += 1;
+                if ccs_count > 1 || body != [0x01] {
+                    return Err(Error::TlsHandshake(
+                        "unexpected or duplicate ChangeCipherSpec during handshake".to_owned(),
+                    ));
+                }
+                continue;
+            }
             RECORD_ALERT => {
                 return Err(Error::TlsHandshake(format!(
                     "client sent TLS alert: {body:?}"
@@ -941,6 +1205,11 @@ pub async fn complete_tls13_server_handshake(
                 let (inner_type, plaintext) = client_hs_cipher.decrypt_record(&header, body)?;
                 match inner_type {
                     RECORD_HANDSHAKE => {
+                        if hs_buf.len().saturating_add(plaintext.len()) > max_finished_buf {
+                            return Err(Error::TlsHandshake(
+                                "oversized client Finished handshake payload".to_owned(),
+                            ));
+                        }
                         hs_buf.extend_from_slice(&plaintext);
                         if hs_buf.len() >= 4 {
                             if hs_buf[0] != HANDSHAKE_FINISHED {
@@ -952,9 +1221,22 @@ pub async fn complete_tls13_server_handshake(
                             let msg_len = ((hs_buf[1] as usize) << 16)
                                 | ((hs_buf[2] as usize) << 8)
                                 | (hs_buf[3] as usize);
+                            if msg_len != hash_alg.len() {
+                                return Err(Error::TlsHandshake(format!(
+                                    "invalid client Finished length {msg_len}, expected {}",
+                                    hash_alg.len()
+                                )));
+                            }
                             if hs_buf.len() >= 4 + msg_len {
                                 let verify_data = &hs_buf[4..4 + msg_len];
                                 if !constant_time_eq(verify_data, &expected_client_verify) {
+                                    let mut alert_rec = Vec::new();
+                                    let _ = server_hs_cipher.encrypt_record(
+                                        RECORD_ALERT,
+                                        &[2, 51],
+                                        &mut alert_rec,
+                                    );
+                                    let _ = stream.write_all(&alert_rec).await;
                                     return Err(Error::TlsHandshake(
                                         "client Finished MAC verification failed".to_owned(),
                                     ));
@@ -990,16 +1272,19 @@ pub async fn complete_tls13_server_handshake(
 
     let (read_half, write_half) = stream.into_split();
     let tx_key_update_requested = Arc::new(AtomicBool::new(false));
+    let suppress_close_notify = Arc::new(AtomicBool::new(false));
     Ok(TlsStream {
         reader: TlsReader::new(
             read_half,
             TrafficCipher::new(suite, client_app_secret),
             Arc::clone(&tx_key_update_requested),
+            Arc::clone(&suppress_close_notify),
         ),
         writer: TlsWriter::new(
             write_half,
             TrafficCipher::new(suite, server_app_secret),
             tx_key_update_requested,
+            suppress_close_notify,
         ),
         negotiated_alpn: selected_alpn,
         server_name: client_hello.sni.clone(),
@@ -1298,40 +1583,148 @@ pub async fn client_handshake_for_test(
 
     let (read_half, write_half) = stream.into_split();
     let tx_key_update_requested = Arc::new(AtomicBool::new(false));
+    let suppress_close_notify = Arc::new(AtomicBool::new(false));
     Ok(ClientHandshakeResult {
         reader: TlsReader::new(
             read_half,
             TrafficCipher::new(suite, server_app),
             Arc::clone(&tx_key_update_requested),
+            Arc::clone(&suppress_close_notify),
         ),
         writer: TlsWriter::new(
             write_half,
             TrafficCipher::new(suite, client_app),
             tx_key_update_requested,
+            suppress_close_notify,
         ),
         server_certs,
         negotiated_alpn,
     })
 }
 
-fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<(u16, Vec<u8>, Vec<u8>)> {
-    if let Some(peer_pub) = client_hello.x25519_key_share() {
+fn select_cipher_suite(
+    client_suites: &[u16],
+    mimic: Option<&HandshakeMimic>,
+) -> Option<CipherSuite> {
+    if let Some(forced) = mimic.and_then(|m| m.forced_cipher_suite)
+        && client_suites.contains(&forced.id())
+    {
+        return Some(forced);
+    }
+    SERVER_CIPHER_PREFERENCE
+        .iter()
+        .copied()
+        .find(|suite| client_suites.contains(&suite.id()))
+}
+
+fn select_hrr_group(supported_groups: &[u16]) -> Option<u16> {
+    for &preferred in &[GROUP_X25519, GROUP_SECP256R1] {
+        if supported_groups.contains(&preferred) {
+            return Some(preferred);
+        }
+    }
+    None
+}
+
+fn build_hello_retry_request(session_id: &[u8], cipher_suite: u16, selected_group: u16) -> Vec<u8> {
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&HRR_RANDOM);
+    body.push(session_id.len() as u8);
+    body.extend_from_slice(session_id);
+    body.extend_from_slice(&cipher_suite.to_be_bytes());
+    body.push(0x00);
+
+    let mut exts = Vec::with_capacity(24);
+    exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.extend_from_slice(&TLS_VERSION_1_3.to_be_bytes());
+
+    exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.extend_from_slice(&selected_group.to_be_bytes());
+
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    build_handshake_message(HANDSHAKE_SERVER_HELLO, &body)
+}
+
+fn emit_mimic_handshake_records(
+    cipher: &mut TrafficCipher,
+    encrypted_hs: &[u8],
+    target_ct_lens: &[usize],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut offset = 0usize;
+    let total = encrypted_hs.len();
+
+    for (idx, &ct_len) in target_ct_lens.iter().enumerate() {
+        if offset >= total {
+            break;
+        }
+        // Ciphertext len = plaintext + 1 (inner_type) + pad + 16 (GCM/Poly1305 tag).
+        let target_inner_total = ct_len.saturating_sub(17).min(MAX_PLAINTEXT_RECORD);
+        let is_last_target = idx + 1 == target_ct_lens.len();
+        let remaining = total - offset;
+        let take = if is_last_target {
+            remaining.min(MAX_PLAINTEXT_RECORD)
+        } else if target_inner_total > 0 {
+            remaining.min(target_inner_total)
+        } else {
+            remaining.min(1)
+        };
+        let chunk = &encrypted_hs[offset..offset + take];
+        offset += take;
+        let pad_len = target_inner_total.saturating_sub(chunk.len());
+        cipher.encrypt_record_padded(RECORD_HANDSHAKE, chunk, pad_len, out)?;
+    }
+
+    // Flush any remaining handshake bytes if our flight exceeded dest's total capacity.
+    while offset < total {
+        let take = (total - offset).min(MAX_PLAINTEXT_RECORD);
+        let chunk = &encrypted_hs[offset..offset + take];
+        offset += take;
+        cipher.encrypt_record(RECORD_HANDSHAKE, chunk, out)?;
+    }
+    Ok(())
+}
+
+fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<Option<(u16, Vec<u8>, Vec<u8>)>> {
+    if let Some(res) = negotiate_key_share_for_group(client_hello, GROUP_X25519)? {
+        return Ok(Some(res));
+    }
+    negotiate_key_share_for_group(client_hello, GROUP_SECP256R1)
+}
+
+fn negotiate_key_share_for_group(
+    client_hello: &ParsedClientHello,
+    group: u16,
+) -> Result<Option<(u16, Vec<u8>, Vec<u8>)>> {
+    if group == GROUP_X25519 {
+        let Some(peer_pub) = client_hello.x25519_key_share() else {
+            return Ok(None);
+        };
         let mut peer_bytes = [0u8; 32];
         peer_bytes.copy_from_slice(peer_pub);
         let secret = EphemeralSecret::random_from_rng(OsRng);
         let server_pub = X25519PublicKey::from(&secret).to_bytes().to_vec();
-        let shared = secret
-            .diffie_hellman(&X25519PublicKey::from(peer_bytes))
-            .to_bytes()
-            .to_vec();
-        return Ok((GROUP_X25519, server_pub, shared));
+        let shared = secret.diffie_hellman(&X25519PublicKey::from(peer_bytes));
+        if !shared.was_contributory() {
+            return Err(Error::TlsHandshake(
+                "non-contributory X25519 key_share rejected".to_owned(),
+            ));
+        }
+        return Ok(Some((GROUP_X25519, server_pub, shared.to_bytes().to_vec())));
     }
 
-    if let Some((_, peer_pub)) = client_hello
-        .key_shares
-        .iter()
-        .find(|(group, _)| *group == GROUP_SECP256R1)
-    {
+    if group == GROUP_SECP256R1 {
+        let Some((_, peer_pub)) = client_hello
+            .key_shares
+            .iter()
+            .find(|(g, _)| *g == GROUP_SECP256R1)
+        else {
+            return Ok(None);
+        };
         let peer_key = p256::PublicKey::from_sec1_bytes(peer_pub)
             .map_err(|_| Error::TlsHandshake("invalid secp256r1 key_share".to_owned()))?;
         let secret = p256::ecdh::EphemeralSecret::random(&mut OsRng);
@@ -1342,21 +1735,24 @@ fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<(u16, Vec<u8>
             .diffie_hellman(&peer_key)
             .raw_secret_bytes()
             .to_vec();
-        return Ok((GROUP_SECP256R1, server_pub, shared));
+        return Ok(Some((GROUP_SECP256R1, server_pub, shared)));
     }
 
-    Err(Error::TlsHandshake(
-        "client did not provide an X25519 or secp256r1 key_share".to_owned(),
-    ))
+    Ok(None)
 }
 
-fn negotiate_alpn(client_alpn: &[String], server_alpn: &[String]) -> Option<String> {
+fn negotiate_alpn(client_alpn: &[String], server_alpn: &[String]) -> Result<Option<String>> {
+    if server_alpn.is_empty() || client_alpn.is_empty() {
+        return Ok(None);
+    }
     for server_proto in server_alpn {
         if client_alpn.iter().any(|c| c == server_proto) {
-            return Some(server_proto.clone());
+            return Ok(Some(server_proto.clone()));
         }
     }
-    None
+    Err(Error::TlsHandshake(
+        "no shared ALPN application protocol".to_owned(),
+    ))
 }
 
 fn build_server_hello(
@@ -1534,10 +1930,25 @@ impl TrafficCipher {
     }
 
     fn encrypt_record(&mut self, inner_type: u8, plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.encrypt_record_padded(inner_type, plaintext, 0, out)
+    }
+
+    fn encrypt_record_padded(
+        &mut self,
+        inner_type: u8,
+        plaintext: &[u8],
+        pad_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let nonce = self.next_nonce()?;
-        let mut buf = Vec::with_capacity(plaintext.len() + 1 + 16);
+        let max_pad = MAX_PLAINTEXT_RECORD.saturating_sub(plaintext.len());
+        let actual_pad = pad_len.min(max_pad);
+        let mut buf = Vec::with_capacity(plaintext.len() + 1 + actual_pad + 16);
         buf.extend_from_slice(plaintext);
         buf.push(inner_type);
+        if actual_pad > 0 {
+            buf.resize(buf.len() + actual_pad, 0);
+        }
         let ct_len = buf.len() + 16;
         let header = [
             RECORD_APPLICATION_DATA,
@@ -1575,6 +1986,11 @@ impl TrafficCipher {
         let inner_type = body
             .pop()
             .ok_or_else(|| Error::TlsHandshake("empty TLS inner plaintext".to_owned()))?;
+        if body.len() > MAX_PLAINTEXT_RECORD {
+            return Err(Error::TlsHandshake(
+                "decrypted TLS record exceeds 16384 bytes".to_owned(),
+            ));
+        }
         Ok((inner_type, body))
     }
 }
@@ -1657,6 +2073,7 @@ pub struct TlsReader<R: AsyncRead + Unpin> {
     plaintext_pos: usize,
     post_hs_buf: Vec<u8>,
     tx_key_update_requested: Arc<AtomicBool>,
+    suppress_close_notify: Arc<AtomicBool>,
     direct: bool,
     eof: bool,
 }
@@ -1666,6 +2083,7 @@ impl<R: AsyncRead + Unpin> TlsReader<R> {
         inner: R,
         cipher: TrafficCipher,
         tx_key_update_requested: Arc<AtomicBool>,
+        suppress_close_notify: Arc<AtomicBool>,
     ) -> Self {
         Self {
             inner,
@@ -1675,6 +2093,7 @@ impl<R: AsyncRead + Unpin> TlsReader<R> {
             plaintext_pos: 0,
             post_hs_buf: Vec::new(),
             tx_key_update_requested,
+            suppress_close_notify,
             direct: false,
             eof: false,
         }
@@ -1731,6 +2150,7 @@ impl<R: AsyncRead + Unpin> TlsReader<R> {
 impl<R: AsyncRead + Unpin + Send> DirectAsyncRead for TlsReader<R> {
     fn enable_direct_read(&mut self) {
         self.direct = true;
+        self.suppress_close_notify.store(true, Ordering::Release);
     }
 }
 
@@ -1882,6 +2302,7 @@ pub struct TlsWriter<W: AsyncWrite + Unpin> {
     pending: Vec<u8>,
     pending_pos: usize,
     tx_key_update_requested: Arc<AtomicBool>,
+    suppress_close_notify: Arc<AtomicBool>,
     direct: bool,
     close_notify_sent: bool,
 }
@@ -1891,6 +2312,7 @@ impl<W: AsyncWrite + Unpin> TlsWriter<W> {
         inner: W,
         cipher: TrafficCipher,
         tx_key_update_requested: Arc<AtomicBool>,
+        suppress_close_notify: Arc<AtomicBool>,
     ) -> Self {
         Self {
             inner,
@@ -1898,6 +2320,7 @@ impl<W: AsyncWrite + Unpin> TlsWriter<W> {
             pending: Vec::new(),
             pending_pos: 0,
             tx_key_update_requested,
+            suppress_close_notify,
             direct: false,
             close_notify_sent: false,
         }
@@ -1939,6 +2362,7 @@ impl<W: AsyncWrite + Unpin> TlsWriter<W> {
 impl<W: AsyncWrite + Unpin + Send> DirectAsyncWrite for TlsWriter<W> {
     fn enable_direct_write(&mut self) {
         self.direct = true;
+        self.suppress_close_notify.store(true, Ordering::Release);
     }
 }
 
@@ -1994,7 +2418,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
         if let Poll::Pending = this.poll_drain_pending(cx)? {
             return Poll::Pending;
         }
-        if !this.direct && !this.close_notify_sent {
+        if !this.direct
+            && !this.close_notify_sent
+            && !this.suppress_close_notify.load(Ordering::Acquire)
+        {
             this.maybe_enqueue_key_update()?;
             this.close_notify_sent = true;
             this.cipher

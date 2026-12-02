@@ -1,19 +1,16 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use rose_core::GenerationalReplayFilter;
+use std::time::Duration;
 
 const DEFAULT_SALT_TTL: Duration = Duration::from_secs(60);
 const MAX_SALT_ENTRIES: usize = 65_536;
 
-/// Thread-safe, strictly bounded salt replay filter for TCP handshakes.
+/// Thread-safe, strictly bounded O(1) generational salt replay filter for TCP handshakes.
 ///
 /// Callers must call [`Self::check`] before authentication and only call
 /// [`Self::add_if_absent`] *after* AEAD authentication succeeds so unauthenticated
 /// probes cannot pollute the replay table.
 pub(crate) struct SaltReplayFilter {
-    ttl: Duration,
-    max_entries: usize,
-    entries: Mutex<HashMap<[u8; 32], Instant>>,
+    filter: GenerationalReplayFilter<[u8; 32]>,
 }
 
 impl SaltReplayFilter {
@@ -23,9 +20,7 @@ impl SaltReplayFilter {
 
     pub(crate) fn with_limits(ttl: Duration, max_entries: usize) -> Self {
         Self {
-            ttl,
-            max_entries: max_entries.max(1),
-            entries: Mutex::new(HashMap::new()),
+            filter: GenerationalReplayFilter::new(ttl, max_entries.max(1)),
         }
     }
 
@@ -39,49 +34,14 @@ impl SaltReplayFilter {
     /// Read-only check: returns `true` if `salt` has not been seen within `ttl`.
     pub(crate) fn check(&self, salt: &[u8]) -> bool {
         let key = Self::normalize_key(salt);
-        let now = Instant::now();
-        let guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.get(&key) {
-            Some(seen_at) => now.saturating_duration_since(*seen_at) > self.ttl,
-            None => true,
-        }
+        !self.filter.contains(&key)
     }
 
     /// Atomically checks and records an *authenticated* `salt`.
     /// Returns `true` if fresh and inserted; `false` if already seen within `ttl`.
     pub(crate) fn add_if_absent(&self, salt: &[u8]) -> bool {
         let key = Self::normalize_key(salt);
-        let now = Instant::now();
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if let Some(seen_at) = guard.get(&key) {
-            if now.saturating_duration_since(*seen_at) <= self.ttl {
-                return false;
-            }
-        }
-
-        if guard.len() >= self.max_entries {
-            guard.retain(|_, seen_at| now.saturating_duration_since(*seen_at) <= self.ttl);
-            if guard.len() >= self.max_entries {
-                // Hard cap eviction: remove oldest entries to keep memory strictly bounded.
-                let mut by_age: Vec<([u8; 32], Instant)> =
-                    guard.iter().map(|(&k, &t)| (k, t)).collect();
-                by_age.sort_unstable_by_key(|(_, t)| *t);
-                let to_evict = (guard.len() - self.max_entries + 1).max(self.max_entries / 4);
-                for (old_key, _) in by_age.into_iter().take(to_evict) {
-                    guard.remove(&old_key);
-                }
-            }
-        }
-
-        guard.insert(key, now);
-        true
+        self.filter.check_and_insert(key)
     }
 }
 

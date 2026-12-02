@@ -1,12 +1,59 @@
 use crate::{Error, Result};
-use rose_core::{BoxFuture, DefaultDialer, Dialer, Endpoint, SessionContext};
+use rose_core::{
+    with_optional_timeout, BoxFuture, DefaultDialer, Dialer, Endpoint, SessionContext,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+
+const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Domain resolution strategy used by [`RouterDialer`] when IP-based rules
+/// (such as [`CidrRule`]) are configured.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DomainStrategy {
+    /// Evaluate rules strictly against the literal host/IP (no DNS lookup).
+    AsIs,
+    /// Match non-IP rules first; if none match and IP-based rules exist, resolve
+    /// the domain once, reject fail-closed if ANY resolved IP matches a
+    /// [`RouteAction::Reject`] rule, and dial the validated resolved IP directly
+    /// (preventing DNS rebinding).
+    #[default]
+    IpIfNonMatch,
+    /// Resolve the domain on demand as soon as an IP-based rule is encountered
+    /// in rule order, preserving exact rule precedence while still preventing
+    /// DNS rebinding by dialing the validated resolved IP directly.
+    IpOnDemand,
+}
+
+impl DomainStrategy {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "as_is" | "asis" => Ok(Self::AsIs),
+            "ip_if_non_match" | "ipifnonmatch" | "" => Ok(Self::IpIfNonMatch),
+            "ip_on_demand" | "ipondemand" => Ok(Self::IpOnDemand),
+            other => Err(Error::InvalidConfig(format!(
+                "unsupported routing domain_strategy '{other}' (expected as_is, ip_if_non_match, or ip_on_demand)"
+            ))),
+        }
+    }
+}
 
 /// Predicate evaluated by [`RouterDialer`] against each outbound request.
 pub trait RouteRule: Send + Sync + 'static {
     fn matches(&self, ctx: &SessionContext, dst: &Endpoint) -> bool;
+
+    /// Returns `true` if this rule inspects destination IP addresses and should
+    /// participate in post-DNS evaluation for domain destinations.
+    fn needs_ip(&self) -> bool {
+        false
+    }
+
+    /// Evaluates this rule against a resolved destination IP address.
+    fn matches_ip(&self, _ctx: &SessionContext, _ip: IpAddr, _port: u16) -> bool {
+        false
+    }
 }
 
 /// Matches destination hostnames equal to or ending with `.suffix` (case-insensitive).
@@ -82,6 +129,18 @@ impl ExactHostRule {
 impl RouteRule for ExactHostRule {
     fn matches(&self, _ctx: &SessionContext, dst: &Endpoint) -> bool {
         normalize_host(&dst.host) == self.host
+    }
+
+    fn needs_ip(&self) -> bool {
+        self.host.parse::<IpAddr>().is_ok()
+    }
+
+    fn matches_ip(&self, _ctx: &SessionContext, ip: IpAddr, _port: u16) -> bool {
+        let canonical = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        canonical.to_string() == self.host
     }
 }
 
@@ -200,6 +259,14 @@ impl RouteRule for CidrRule {
             .map(|ip| self.contains(ip))
             .unwrap_or(false)
     }
+
+    fn needs_ip(&self) -> bool {
+        true
+    }
+
+    fn matches_ip(&self, _ctx: &SessionContext, ip: IpAddr, _port: u16) -> bool {
+        self.contains(ip)
+    }
 }
 
 fn mask_ip(ip: IpAddr, prefix_len: u8) -> IpAddr {
@@ -254,6 +321,9 @@ pub enum RouteAction {
 pub struct RouterDialer {
     rules: Vec<(Box<dyn RouteRule>, RouteAction)>,
     default_dialer: Arc<dyn Dialer>,
+    domain_strategy: DomainStrategy,
+    dns_timeout: Duration,
+    dial_timeout: Option<Duration>,
 }
 
 impl Default for RouterDialer {
@@ -262,12 +332,42 @@ impl Default for RouterDialer {
     }
 }
 
+enum ResolvedRoute {
+    Reject,
+    Dial {
+        dialer: Arc<dyn Dialer>,
+        resolved_addrs: Option<Vec<SocketAddr>>,
+    },
+}
+
 impl RouterDialer {
     pub fn new(default_dialer: Arc<dyn Dialer>) -> Self {
         Self {
             rules: Vec::new(),
             default_dialer,
+            domain_strategy: DomainStrategy::IpIfNonMatch,
+            dns_timeout: DEFAULT_DNS_TIMEOUT,
+            dial_timeout: None,
         }
+    }
+
+    pub fn with_dns_timeout(mut self, timeout: Duration) -> Self {
+        self.dns_timeout = timeout.max(Duration::from_millis(100));
+        self
+    }
+
+    pub fn with_dial_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.dial_timeout = timeout;
+        self
+    }
+
+    pub fn with_domain_strategy(mut self, strategy: DomainStrategy) -> Self {
+        self.domain_strategy = strategy;
+        self
+    }
+
+    pub fn set_domain_strategy(&mut self, strategy: DomainStrategy) {
+        self.domain_strategy = strategy;
     }
 
     pub fn with_rule<R: RouteRule>(mut self, rule: R, action: RouteAction) -> Self {
@@ -287,13 +387,186 @@ impl RouterDialer {
         self.with_rule(rule, RouteAction::Dial(dialer))
     }
 
-    fn resolve_action(&self, ctx: &SessionContext, dst: &Endpoint) -> Option<&RouteAction> {
+    fn has_ip_rules(&self) -> bool {
+        self.rules.iter().any(|(r, _)| r.needs_ip())
+    }
+
+    fn resolve_literal_action(&self, ctx: &SessionContext, dst: &Endpoint) -> Option<&RouteAction> {
         for (rule, action) in &self.rules {
             if rule.matches(ctx, dst) {
                 return Some(action);
             }
         }
         None
+    }
+
+    async fn lookup_with_timeout(&self, dst: &Endpoint) -> rose_core::Result<Vec<SocketAddr>> {
+        let lookup_timeout = match self.dial_timeout {
+            Some(dt) => self.dns_timeout.min(dt),
+            None => self.dns_timeout,
+        };
+        let addrs: Vec<SocketAddr> = with_optional_timeout(
+            Some(lookup_timeout),
+            tokio::net::lookup_host((dst.host.as_str(), dst.port)),
+        )
+        .await?
+        .collect();
+        if addrs.is_empty() {
+            return Err(rose_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("DNS returned no addresses for {}", dst.host),
+            )));
+        }
+        Ok(addrs)
+    }
+
+    fn is_ip_rejected_by_any_rule(&self, ctx: &SessionContext, ip: IpAddr, port: u16) -> bool {
+        self.rules.iter().any(|(rule, action)| {
+            rule.needs_ip()
+                && matches!(action, RouteAction::Reject)
+                && rule.matches_ip(ctx, ip, port)
+        })
+    }
+
+    async fn resolve_route(
+        &self,
+        ctx: &SessionContext,
+        dst: &Endpoint,
+    ) -> rose_core::Result<ResolvedRoute> {
+        let is_literal_ip = strip_ipv6_brackets(&dst.host).parse::<IpAddr>().is_ok();
+
+        // Fast path: literal IP, AsIs strategy, or no IP-based rules configured.
+        if is_literal_ip
+            || self.domain_strategy == DomainStrategy::AsIs
+            || !self.has_ip_rules()
+        {
+            return Ok(match self.resolve_literal_action(ctx, dst) {
+                Some(RouteAction::Reject) => ResolvedRoute::Reject,
+                Some(RouteAction::Dial(d)) => ResolvedRoute::Dial {
+                    dialer: Arc::clone(d),
+                    resolved_addrs: None,
+                },
+                None => ResolvedRoute::Dial {
+                    dialer: Arc::clone(&self.default_dialer),
+                    resolved_addrs: None,
+                },
+            });
+        }
+
+        match self.domain_strategy {
+            DomainStrategy::AsIs => unreachable!(),
+            DomainStrategy::IpIfNonMatch => {
+                // Phase 1: evaluate non-IP rules first (domain/port/user rules).
+                for (rule, action) in &self.rules {
+                    if !rule.needs_ip() && rule.matches(ctx, dst) {
+                        return Ok(match action {
+                            RouteAction::Reject => ResolvedRoute::Reject,
+                            RouteAction::Dial(d) => ResolvedRoute::Dial {
+                                dialer: Arc::clone(d),
+                                resolved_addrs: None,
+                            },
+                        });
+                    }
+                }
+                // Phase 2: resolve DNS once under bounded timeout and evaluate IP rules fail-closed.
+                let addrs = self.lookup_with_timeout(dst).await?;
+                // Fail-closed: if ANY resolved IP hits a Reject IP rule, deny the connection.
+                for (rule, action) in &self.rules {
+                    if rule.needs_ip()
+                        && matches!(action, RouteAction::Reject)
+                        && addrs.iter().any(|a| rule.matches_ip(ctx, a.ip(), dst.port))
+                    {
+                        return Ok(ResolvedRoute::Reject);
+                    }
+                }
+                // Otherwise pick the first matching Dial IP rule (or default dialer) and pin
+                // the validated resolved SocketAddrs to prevent DNS rebinding.
+                for (rule, action) in &self.rules {
+                    if rule.needs_ip()
+                        && addrs.iter().any(|a| rule.matches_ip(ctx, a.ip(), dst.port))
+                    {
+                        return Ok(match action {
+                            RouteAction::Reject => ResolvedRoute::Reject,
+                            RouteAction::Dial(d) => ResolvedRoute::Dial {
+                                dialer: Arc::clone(d),
+                                resolved_addrs: Some(addrs),
+                            },
+                        });
+                    }
+                }
+                Ok(ResolvedRoute::Dial {
+                    dialer: Arc::clone(&self.default_dialer),
+                    resolved_addrs: Some(addrs),
+                })
+            }
+            DomainStrategy::IpOnDemand => {
+                let mut resolved_cache: Option<Vec<SocketAddr>> = None;
+                for (rule, action) in &self.rules {
+                    if !rule.needs_ip() {
+                        if rule.matches(ctx, dst) {
+                            return Ok(match action {
+                                RouteAction::Reject => ResolvedRoute::Reject,
+                                RouteAction::Dial(d) => {
+                                    // If DNS already happened, never let failover hit any
+                                    // IP matched by a Reject rule.
+                                    let safe_addrs = resolved_cache.map(|list| {
+                                        list.into_iter()
+                                            .filter(|a| {
+                                                !self.is_ip_rejected_by_any_rule(
+                                                    ctx,
+                                                    a.ip(),
+                                                    dst.port,
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                    });
+                                    if matches!(&safe_addrs, Some(v) if v.is_empty()) {
+                                        return Ok(ResolvedRoute::Reject);
+                                    }
+                                    ResolvedRoute::Dial {
+                                        dialer: Arc::clone(d),
+                                        resolved_addrs: safe_addrs,
+                                    }
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    let addrs = match &resolved_cache {
+                        Some(cached) => cached,
+                        None => {
+                            let list = self.lookup_with_timeout(dst).await?;
+                            resolved_cache.insert(list)
+                        }
+                    };
+                    if addrs.iter().any(|a| rule.matches_ip(ctx, a.ip(), dst.port)) {
+                        return Ok(match action {
+                            RouteAction::Reject => ResolvedRoute::Reject,
+                            RouteAction::Dial(d) => {
+                                // Only allow dialing IPs that actually matched this Dial
+                                // rule so multi-IP failover can never bypass later Reject rules.
+                                let matched_addrs: Vec<SocketAddr> = addrs
+                                    .iter()
+                                    .copied()
+                                    .filter(|a| rule.matches_ip(ctx, a.ip(), dst.port))
+                                    .collect();
+                                if matched_addrs.is_empty() {
+                                    return Ok(ResolvedRoute::Reject);
+                                }
+                                ResolvedRoute::Dial {
+                                    dialer: Arc::clone(d),
+                                    resolved_addrs: Some(matched_addrs),
+                                }
+                            }
+                        });
+                    }
+                }
+                Ok(ResolvedRoute::Dial {
+                    dialer: Arc::clone(&self.default_dialer),
+                    resolved_addrs: resolved_cache,
+                })
+            }
+        }
     }
 }
 
@@ -303,16 +576,46 @@ impl Dialer for RouterDialer {
         context: &'a SessionContext,
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, rose_core::Result<TcpStream>> {
-        match self.resolve_action(context, destination) {
-            Some(RouteAction::Reject) => Box::pin(async move {
-                Err(rose_core::Error::PolicyDenied(destination.to_string()))
-            }),
-            Some(RouteAction::Dial(dialer)) => {
-                let dialer = Arc::clone(dialer);
-                Box::pin(async move { dialer.connect_tcp(context, destination).await })
+        Box::pin(async move {
+            let started = Instant::now();
+            match self.resolve_route(context, destination).await? {
+                ResolvedRoute::Reject => {
+                    Err(rose_core::Error::PolicyDenied(destination.to_string()))
+                }
+                ResolvedRoute::Dial {
+                    dialer,
+                    resolved_addrs: None,
+                } => dialer.connect_tcp(context, destination).await,
+                ResolvedRoute::Dial {
+                    dialer,
+                    resolved_addrs: Some(addrs),
+                } => {
+                    let mut last_err = None;
+                    for addr in addrs {
+                        let remaining = self.dial_timeout.map(|t| t.saturating_sub(started.elapsed()));
+                        if matches!(remaining, Some(d) if d.is_zero()) {
+                            return Err(rose_core::Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "connect timeout exceeded across resolved addresses",
+                            )));
+                        }
+                        let pinned = Endpoint::from(addr);
+                        match with_optional_timeout(
+                            remaining,
+                            dialer.connect_tcp(context, &pinned),
+                        )
+                        .await
+                        {
+                            Ok(stream) => return Ok(stream),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    Err(last_err.unwrap_or_else(|| {
+                        rose_core::Error::PolicyDenied(destination.to_string())
+                    }))
+                }
             }
-            None => self.default_dialer.connect_tcp(context, destination),
-        }
+        })
     }
 
     fn open_session(
@@ -327,16 +630,46 @@ impl Dialer for RouterDialer {
         context: &'a SessionContext,
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, rose_core::Result<rose_core::MeteredTcpStream>> {
-        match self.resolve_action(context, destination) {
-            Some(RouteAction::Reject) => Box::pin(async move {
-                Err(rose_core::Error::PolicyDenied(destination.to_string()))
-            }),
-            Some(RouteAction::Dial(dialer)) => {
-                let dialer = Arc::clone(dialer);
-                Box::pin(async move { dialer.connect_tcp_metered(context, destination).await })
+        Box::pin(async move {
+            let started = Instant::now();
+            match self.resolve_route(context, destination).await? {
+                ResolvedRoute::Reject => {
+                    Err(rose_core::Error::PolicyDenied(destination.to_string()))
+                }
+                ResolvedRoute::Dial {
+                    dialer,
+                    resolved_addrs: None,
+                } => dialer.connect_tcp_metered(context, destination).await,
+                ResolvedRoute::Dial {
+                    dialer,
+                    resolved_addrs: Some(addrs),
+                } => {
+                    let mut last_err = None;
+                    for addr in addrs {
+                        let remaining = self.dial_timeout.map(|t| t.saturating_sub(started.elapsed()));
+                        if matches!(remaining, Some(d) if d.is_zero()) {
+                            return Err(rose_core::Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "connect timeout exceeded across resolved addresses",
+                            )));
+                        }
+                        let pinned = Endpoint::from(addr);
+                        match with_optional_timeout(
+                            remaining,
+                            dialer.connect_tcp_metered(context, &pinned),
+                        )
+                        .await
+                        {
+                            Ok(stream) => return Ok(stream),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    Err(last_err.unwrap_or_else(|| {
+                        rose_core::Error::PolicyDenied(destination.to_string())
+                    }))
+                }
             }
-            None => self.default_dialer.connect_tcp_metered(context, destination),
-        }
+        })
     }
 
     fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
@@ -348,16 +681,40 @@ impl Dialer for RouterDialer {
         context: &'a SessionContext,
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, rose_core::Result<Vec<SocketAddr>>> {
-        match self.resolve_action(context, destination) {
-            Some(RouteAction::Reject) => Box::pin(async move {
-                Err(rose_core::Error::PolicyDenied(destination.to_string()))
-            }),
-            Some(RouteAction::Dial(dialer)) => {
-                let dialer = Arc::clone(dialer);
-                Box::pin(async move { dialer.resolve_udp(context, destination).await })
+        Box::pin(async move {
+            match self.resolve_route(context, destination).await? {
+                ResolvedRoute::Reject => {
+                    Err(rose_core::Error::PolicyDenied(destination.to_string()))
+                }
+                ResolvedRoute::Dial {
+                    dialer,
+                    resolved_addrs: None,
+                } => dialer.resolve_udp(context, destination).await,
+                ResolvedRoute::Dial {
+                    dialer,
+                    resolved_addrs: Some(addrs),
+                } => {
+                    // Delegate each pinned literal IP through the inner dialer so
+                    // custom policies / HookedDialer audit hooks still run (no extra DNS).
+                    let mut out = Vec::with_capacity(addrs.len());
+                    let mut last_err = None;
+                    for addr in addrs {
+                        let pinned = Endpoint::from(addr);
+                        match dialer.resolve_udp(context, &pinned).await {
+                            Ok(resolved) => out.extend(resolved),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    if out.is_empty() {
+                        Err(last_err.unwrap_or_else(|| {
+                            rose_core::Error::PolicyDenied(destination.to_string())
+                        }))
+                    } else {
+                        Ok(out)
+                    }
+                }
             }
-            None => self.default_dialer.resolve_udp(context, destination),
-        }
+        })
     }
 }
 
