@@ -27,6 +27,7 @@ anytls = ["dep:rose-anytls"]
 naive = ["dep:rose-naive"]
 
 # Integrated / L3 / QUIC protocol adapters
+bud = ["dep:rose-bud"]
 hysteria = ["dep:rose-hysteria"]
 hysteria2 = ["dep:rose-hysteria2"]
 tuic = ["dep:rose-tuic"]
@@ -59,6 +60,7 @@ stream-protocols = [
     "naive",
 ]
 integrated-protocols = [
+    "bud",
     "hysteria",
     "hysteria2",
     "tuic",
@@ -85,6 +87,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 rose-anytls = { version = "0.1.0", path = "../rose-anytls", optional = true }
+rose-bud = { version = "0.1.0", path = "../rose-bud", optional = true }
 rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo", optional = true }
 rose-grpc = { version = "0.1.0", path = "../rose-grpc", optional = true }
 rose-h2 = { version = "0.1.0", path = "../rose-h2", optional = true }

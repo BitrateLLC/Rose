@@ -19,6 +19,7 @@ agent = ["dep:rose-agent"]
 [dependencies]
 rose-agent = { version = "0.1.0", path = "../rose-agent", optional = true }
 rose-anytls = { version = "0.1.0", path = "../rose-anytls" }
+rose-bud = { version = "0.1.0", path = "../rose-bud" }
 rose-core = { version = "0.1.0", path = "../rose-core", features = ["tls", "quic"] }
 rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo" }
 rose-grpc = { version = "0.1.0", path = "../rose-grpc" }

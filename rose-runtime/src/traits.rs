@@ -162,7 +162,7 @@ pub trait StreamTransport: Send + Sync + 'static {
 ///
 /// Implemented both by [`ComposedInbound`](crate::ComposedInbound) (pairing any
 /// [`StreamTransport`] with any [`StreamProtocol`]) and by standalone/integrated
-/// protocol inbounds (Hysteria, Hysteria2, TUIC, MASQUE, WireGuard, UDP servers,
+/// protocol inbounds (Hysteria, Hysteria2, TUIC, Bud, MASQUE, WireGuard, UDP servers,
 /// or custom user inbounds).
 pub trait Inbound: Send + Sync + 'static {
     /// Unique tag identifying this inbound inside a [`Runtime`](crate::Runtime).

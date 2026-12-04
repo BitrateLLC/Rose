@@ -1,0 +1,869 @@
+//! The Bud proxy server: TCP relay on bidirectional streams and UDP relay on QUIC
+//! datagrams, on top of the transport's [`BudListener`].
+
+use crate::congestion::{BrutalFactory, CongestionControl, bbr_factory, cubic_factory};
+use crate::listener::{
+    BudIncoming, BudListener, BudListenerConfig, BudUser, CongestionSelector, ServerSettings,
+};
+use crate::protocol::{
+    DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, Settings, Status,
+    encode_tcp_response, random_padding, read_tcp_request,
+};
+use crate::quic::QuicPolicy;
+use crate::stream::{abort, relay};
+use crate::udp::{Direction, FlowKey, Mux, UdpCounters, UdpStats};
+use crate::{BudTransport, Error, Result, ServerKeys};
+use bytes::Bytes;
+use rose_core::udp::canonical_address;
+use rose_core::{
+    DefaultDialer, Destination, Dialer, Endpoint, SessionContext, with_optional_timeout,
+};
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::{Semaphore, watch};
+
+/// How long a stream may take to deliver its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connections get to finish after a graceful shutdown was requested.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// Name resolutions for UDP destinations running at once, per connection.
+const MAX_CONCURRENT_RESOLVES: usize = 32;
+/// Resolved UDP destinations remembered per connection.
+const MAX_ROUTES: usize = 4096;
+/// How often idle UDP sessions and flows are collected.
+const REAP_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Configuration of a [`BudServer`].
+#[derive(Clone, Debug)]
+pub struct BudServerConfig {
+    /// The UDP address to listen on.
+    pub listen: Endpoint,
+    /// The server's static key pair.
+    pub keys: ServerKeys,
+    /// The users allowed to connect. [`BudUser::send_rate_limit`] caps the Brutal rate of
+    /// a user's connections.
+    pub users: Vec<BudUser>,
+    /// Transport tuning: idle timeout (180 s), windows (8 MiB per stream, 20 MiB per
+    /// connection), initial RTT. A congestion controller set here overrides
+    /// [`BudServerConfig::congestion`] for connections that do not use Brutal.
+    pub transport: BudTransport,
+    /// Whether requests sent with the client's first flight are accepted.
+    pub accept_zero_rtt: bool,
+    /// Congestion control of the server's sending direction.
+    ///
+    /// With [`CongestionControl::Brutal`] a connection is sent to at the receive rate
+    /// its client declared, capped by [`BudServerConfig::max_send_rate`] and the user's
+    /// limit; a client that declared nothing gets the lower of those two limits, and BBR
+    /// when neither is set. With Cubic or BBR, declared rates are ignored.
+    pub congestion: CongestionControl,
+    /// Upper bound in bytes per second for the Brutal rate of any connection.
+    pub max_send_rate: Option<u64>,
+    /// The server's receive rate in bytes per second, announced to clients as the cap of
+    /// their Brutal rate. `0` announces nothing.
+    pub recv_rate: u64,
+    /// Whether UDP is relayed.
+    pub udp_enabled: bool,
+    /// Flow identifiers accepted from each client (the receive table size).
+    pub flow_table_size: u32,
+    /// The advice given to clients on QUIC flows inside the tunnel.
+    pub quic_advice: QuicPolicy,
+    /// Limit for connecting to a TCP destination.
+    pub dial_timeout: Option<Duration>,
+    /// How long a client gets to prove that its first flight is not a replay. Until
+    /// then, destinations are dialled but no client data is forwarded.
+    pub handshake_timeout: Duration,
+    /// Idle time after which a UDP session (and its outbound socket) is dropped.
+    pub udp_idle_timeout: Duration,
+    /// UDP sessions one connection may have at once.
+    pub max_udp_sessions: usize,
+    /// Responses are padded with a random number of bytes up to this.
+    pub response_padding: u16,
+    /// Size of the transport's replay cache.
+    pub replay_cache_capacity: usize,
+}
+
+impl BudServerConfig {
+    pub fn new(listen: Endpoint, keys: ServerKeys, users: Vec<BudUser>) -> Self {
+        Self {
+            listen,
+            keys,
+            users,
+            transport: BudTransport::server_default(),
+            accept_zero_rtt: true,
+            congestion: CongestionControl::default(),
+            max_send_rate: None,
+            recv_rate: 0,
+            udp_enabled: true,
+            flow_table_size: DEFAULT_FLOW_TABLE_SIZE,
+            quic_advice: QuicPolicy::Auto,
+            dial_timeout: Some(Duration::from_secs(10)),
+            handshake_timeout: Duration::from_secs(10),
+            udp_idle_timeout: Duration::from_secs(60),
+            max_udp_sessions: 256,
+            response_padding: 0,
+            replay_cache_capacity: 1 << 18,
+        }
+    }
+
+    pub fn with_congestion(mut self, congestion: CongestionControl) -> Self {
+        self.congestion = congestion;
+        self
+    }
+
+    pub fn with_max_send_rate(mut self, bytes_per_second: Option<u64>) -> Self {
+        self.max_send_rate = bytes_per_second;
+        self
+    }
+
+    pub fn with_recv_rate(mut self, bytes_per_second: u64) -> Self {
+        self.recv_rate = bytes_per_second;
+        self
+    }
+
+    pub fn with_udp_enabled(mut self, enabled: bool) -> Self {
+        self.udp_enabled = enabled;
+        self
+    }
+
+    pub fn with_accept_zero_rtt(mut self, accept: bool) -> Self {
+        self.accept_zero_rtt = accept;
+        self
+    }
+
+    pub fn with_dial_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.dial_timeout = timeout;
+        self
+    }
+
+    pub fn with_udp_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.udp_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_quic_advice(mut self, advice: QuicPolicy) -> Self {
+        self.quic_advice = advice;
+        self
+    }
+}
+
+/// The rate a connection is sent to under Brutal: the client's declared receive rate,
+/// capped by the server-wide and the per-user limit. `None` when nothing fixes a rate.
+pub(crate) fn brutal_send_rate(
+    declared: u64,
+    server_limit: Option<u64>,
+    user_limit: Option<u64>,
+) -> Option<u64> {
+    [Some(declared), server_limit, user_limit]
+        .into_iter()
+        .flatten()
+        .filter(|rate| *rate > 0)
+        .min()
+}
+
+struct Inner<D> {
+    config: BudServerConfig,
+    users: RwLock<Vec<BudUser>>,
+    dialer: Arc<D>,
+    listeners: Mutex<Vec<Weak<BudListener>>>,
+    relays: Mutex<Vec<Weak<UdpRelay<D>>>>,
+}
+
+/// Async Tokio pure-Rust Bud proxy server.
+pub struct BudServer<D: Dialer = DefaultDialer> {
+    inner: Arc<Inner<D>>,
+}
+
+impl<D: Dialer> Clone for BudServer<D> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<D: Dialer> fmt::Debug for BudServer<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BudServer")
+            .field("listen", &self.inner.config.listen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BudServer<DefaultDialer> {
+    pub fn new(config: BudServerConfig) -> Result<Self> {
+        let dial_timeout = config.dial_timeout;
+        Self::with_dialer(config, DefaultDialer::new(dial_timeout))
+    }
+}
+
+impl<D: Dialer + 'static> BudServer<D> {
+    pub fn with_dialer(config: BudServerConfig, dialer: D) -> Result<Self> {
+        if config.users.is_empty() {
+            return Err(Error::MissingUsers);
+        }
+        if config.flow_table_size > MAX_FLOW_TABLE_SIZE {
+            return Err(Error::Config("flow_table_size exceeds MAX_FLOW_TABLE_SIZE"));
+        }
+        if config.max_udp_sessions == 0 || config.handshake_timeout.is_zero() {
+            return Err(Error::Config(
+                "max_udp_sessions and handshake_timeout must be non-zero",
+            ));
+        }
+        let users = config.users.clone();
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                users: RwLock::new(users),
+                dialer: Arc::new(dialer),
+                listeners: Mutex::new(Vec::new()),
+                relays: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    /// Replaces the set of users, for this server's listeners and for future ones.
+    /// Established connections are not affected.
+    pub fn update_users(&self, users: Vec<BudUser>) -> Result<()> {
+        if users.is_empty() {
+            return Err(Error::MissingUsers);
+        }
+        let mut listeners = self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|listener| listener.strong_count() > 0);
+        for listener in listeners.iter().filter_map(Weak::upgrade) {
+            listener.set_users(users.clone())?;
+        }
+        *self.inner.users.write().unwrap_or_else(|e| e.into_inner()) = users;
+        Ok(())
+    }
+
+    /// The settings every client receives in handshake message 2.
+    fn settings(&self) -> Settings {
+        let config = &self.inner.config;
+        Settings {
+            udp: config.udp_enabled,
+            rx_rate: config.recv_rate,
+            flow_table_size: config.flow_table_size,
+            quic: config.quic_advice,
+        }
+    }
+
+    /// The transport configuration this server listens with.
+    fn listener_config(&self) -> BudListenerConfig {
+        let config = &self.inner.config;
+        let users = self
+            .inner
+            .users
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut listener = BudListenerConfig::new(config.keys.clone(), users);
+        listener.transport = config.transport.clone();
+        if listener.transport.congestion.is_none() {
+            listener.transport.congestion = Some(match config.congestion {
+                CongestionControl::Cubic => cubic_factory(),
+                // Connections without a known rate fall back to BBR.
+                CongestionControl::Bbr | CongestionControl::Brutal => bbr_factory(),
+            });
+        }
+        listener.settings = ServerSettings::Static(self.settings().encode());
+        listener.accept_zero_rtt = config.accept_zero_rtt;
+        listener.replay_cache_capacity = config.replay_cache_capacity;
+        if config.congestion == CongestionControl::Brutal {
+            let server_limit = config.max_send_rate;
+            let selector: CongestionSelector = Arc::new(move |user, client_hello| {
+                let declared = Hello::decode(client_hello).map_or(0, |hello| hello.rx_rate);
+                let rate = brutal_send_rate(declared, server_limit, user.send_rate_limit)?;
+                Some(BrutalFactory::new(rate))
+            });
+            listener.congestion_selector = Some(selector);
+        }
+        listener
+    }
+
+    /// Binds the UDP socket on [`BudServerConfig::listen`].
+    pub async fn bind(&self) -> Result<Arc<BudListener>> {
+        let address = self
+            .inner
+            .config
+            .listen
+            .resolve()
+            .await
+            .map_err(Error::Core)?;
+        self.bind_socket(std::net::UdpSocket::bind(address)?)
+    }
+
+    /// Starts listening on an already bound UDP socket.
+    pub fn bind_socket(&self, socket: std::net::UdpSocket) -> Result<Arc<BudListener>> {
+        let listener = Arc::new(BudListener::from_socket(socket, self.listener_config())?);
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&listener));
+        Ok(listener)
+    }
+
+    /// Binds and serves until the listener is closed.
+    pub async fn serve(&self) -> Result<()> {
+        let listener = self.bind().await?;
+        self.serve_listener(listener).await
+    }
+
+    /// Same as [`BudServer::serve`].
+    pub async fn run(&self) -> Result<()> {
+        self.serve().await
+    }
+
+    /// Binds and serves until `shutdown` resolves, then closes every connection and
+    /// gives the endpoint a moment to tell the clients.
+    pub async fn run_until(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
+        let listener = self.bind().await?;
+        self.serve_listener_until(listener, shutdown).await
+    }
+
+    /// Serves the connections of `listener` until it is closed.
+    pub async fn serve_listener(&self, listener: Arc<BudListener>) -> Result<()> {
+        while let Some(incoming) = listener.accept().await {
+            let server = self.clone();
+            tokio::spawn(async move {
+                let _ = server.serve_connection(incoming).await;
+            });
+        }
+        Ok(())
+    }
+
+    /// Serves the connections of `listener` until `shutdown` resolves, then closes the
+    /// listener with every connection and waits briefly for the endpoint to drain.
+    pub async fn serve_listener_until(
+        &self,
+        listener: Arc<BudListener>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
+        tokio::select! {
+            result = self.serve_listener(listener.clone()) => result,
+            () = shutdown => {
+                listener.close(0u32.into(), b"shutdown");
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE, listener.endpoint().wait_idle()).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Serves one connection until it closes.
+    pub async fn serve_connection(&self, mut incoming: BudIncoming) -> Result<()> {
+        let config = &self.inner.config;
+        let connection = incoming.connection.clone();
+        let hello = Hello::decode(&incoming.client_hello).unwrap_or_default();
+        let context = SessionContext {
+            peer: Some(incoming.remote_address),
+            user: Some(incoming.user.name.clone()),
+        };
+
+        // Data sent with the first flight may be a replay until the client has shown
+        // that it is live. Destinations are dialled right away, but nothing a client
+        // sent is forwarded before that.
+        let (confirmed_tx, confirmed) = watch::channel(None::<bool>);
+        let handshake_timeout = config.handshake_timeout;
+        let confirming = connection.clone();
+        tokio::spawn(async move {
+            let live = tokio::time::timeout(handshake_timeout, incoming.handshake_confirmed())
+                .await
+                .unwrap_or(false);
+            if !live {
+                confirming.close(0u32.into(), b"");
+            }
+            let _ = confirmed_tx.send(Some(live));
+        });
+
+        let udp = (config.udp_enabled && hello.features & FEATURE_UDP != 0).then(|| {
+            let relay = UdpRelay::new(
+                connection.clone(),
+                self.inner.dialer.clone(),
+                context.clone(),
+                Mux::new(
+                    config.flow_table_size,
+                    hello.flow_table_size,
+                    Arc::new(UdpCounters::default()),
+                ),
+                config.udp_idle_timeout,
+                config.max_udp_sessions,
+            );
+            let mut relays = self.inner.relays.lock().unwrap_or_else(|e| e.into_inner());
+            relays.retain(|relay| relay.strong_count() > 0);
+            relays.push(Arc::downgrade(&relay));
+            relay
+        });
+        let datagrams = udp.clone().map(|relay| {
+            let mut confirmed = confirmed.clone();
+            tokio::spawn(async move {
+                if !wait_confirmed(&mut confirmed).await {
+                    return;
+                }
+                relay.run().await;
+            })
+        });
+
+        while let Ok((send, recv)) = connection.accept_bi().await {
+            let server = self.clone();
+            let context = context.clone();
+            let confirmed = confirmed.clone();
+            tokio::spawn(async move {
+                server.handle_stream(send, recv, context, confirmed).await;
+            });
+        }
+
+        if let Some(task) = datagrams {
+            task.abort();
+        }
+        if let Some(relay) = udp {
+            relay.shutdown();
+        }
+        Ok(())
+    }
+
+    async fn handle_stream(
+        &self,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        context: SessionContext,
+        mut confirmed: watch::Receiver<Option<bool>>,
+    ) {
+        let config = &self.inner.config;
+        let padding = random_padding(config.response_padding);
+        let destination =
+            match tokio::time::timeout(REQUEST_TIMEOUT, read_tcp_request(&mut recv)).await {
+                Ok(Ok(destination)) => destination,
+                _ => {
+                    let response = encode_tcp_response(Status::BadRequest, padding);
+                    let _ = send.write_all(&response).await;
+                    let _ = send.finish();
+                    let _ = recv.stop(crate::stream::STREAM_ABORTED.into());
+                    return;
+                }
+            };
+
+        let endpoint = Endpoint::new(destination.address.to_string(), destination.port);
+        let dialled = with_optional_timeout(
+            config.dial_timeout,
+            self.inner.dialer.connect_tcp_metered(&context, &endpoint),
+        )
+        .await;
+        let remote = match dialled {
+            Ok(remote) => remote,
+            Err(error) => {
+                let response = encode_tcp_response(Status::from_dial_error(&error), padding);
+                let _ = send.write_all(&response).await;
+                let _ = send.finish();
+                let _ = recv.stop(crate::stream::STREAM_ABORTED.into());
+                return;
+            }
+        };
+        let _ = remote.set_nodelay(true);
+        if send
+            .write_all(&encode_tcp_response(Status::Ok, padding))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if !wait_confirmed(&mut confirmed).await {
+            abort(&mut send, &mut recv);
+            return;
+        }
+        let (reader, writer) = remote.into_split();
+        let _ = relay(send, recv, reader, writer).await;
+    }
+
+    /// Counters of the UDP relays of all live connections, summed.
+    pub fn udp_stats(&self) -> UdpStats {
+        let mut total = UdpStats::default();
+        for relay in self.live_relays() {
+            let stats = relay.counters.snapshot();
+            total.tx_compact += stats.tx_compact;
+            total.tx_full += stats.tx_full;
+            total.tx_fragmented += stats.tx_fragmented;
+            total.tx_fragments += stats.tx_fragments;
+            total.rx_compact += stats.rx_compact;
+            total.rx_full += stats.rx_full;
+            total.rx_fragments += stats.rx_fragments;
+            total.rx_reassembled += stats.rx_reassembled;
+            total.flow_acks_sent += stats.flow_acks_sent;
+            total.flow_acks_received += stats.flow_acks_received;
+            total.flow_resets_sent += stats.flow_resets_sent;
+            total.flow_resets_received += stats.flow_resets_received;
+            total.quic_flows += stats.quic_flows;
+            total.dropped_blocked += stats.dropped_blocked;
+            total.dropped_oversize += stats.dropped_oversize;
+            total.dropped_unknown_flow += stats.dropped_unknown_flow;
+            total.dropped_malformed += stats.dropped_malformed;
+        }
+        total
+    }
+
+    /// Makes every live connection forget the flow identifiers its client bound, as if
+    /// the receive tables had been lost. Clients recover through FlowReset. For tests.
+    #[doc(hidden)]
+    pub fn forget_udp_flows(&self) {
+        for relay in self.live_relays() {
+            relay
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mux
+                .forget_received_flows();
+        }
+    }
+
+    fn live_relays(&self) -> Vec<Arc<UdpRelay<D>>> {
+        self.inner
+            .relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+}
+
+/// Waits for the verdict on a connection's first flight.
+async fn wait_confirmed(confirmed: &mut watch::Receiver<Option<bool>>) -> bool {
+    match confirmed.wait_for(Option::is_some).await {
+        Ok(verdict) => *verdict == Some(true),
+        Err(_) => false,
+    }
+}
+
+/// One UDP session of a client: the outbound sockets all its flows share, which is
+/// what makes the relay a full-cone NAT.
+struct Session {
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
+    /// Milliseconds since the relay started at which the session was last used.
+    last_active: Arc<AtomicU64>,
+    closed: watch::Sender<bool>,
+}
+
+struct UdpState {
+    mux: Mux,
+    sessions: HashMap<u64, Session>,
+    /// Destinations the dialer resolved and allowed.
+    routes: HashMap<FlowKey, SocketAddr>,
+}
+
+/// The UDP relay of one connection.
+struct UdpRelay<D> {
+    connection: quinn::Connection,
+    dialer: Arc<D>,
+    context: SessionContext,
+    counters: Arc<UdpCounters>,
+    state: Mutex<UdpState>,
+    resolves: Arc<Semaphore>,
+    idle_timeout: Duration,
+    max_sessions: usize,
+    epoch: Instant,
+}
+
+impl<D: Dialer + 'static> UdpRelay<D> {
+    fn new(
+        connection: quinn::Connection,
+        dialer: Arc<D>,
+        context: SessionContext,
+        mux: Mux,
+        idle_timeout: Duration,
+        max_sessions: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            connection,
+            dialer,
+            context,
+            counters: mux.counters(),
+            state: Mutex::new(UdpState {
+                mux,
+                sessions: HashMap::new(),
+                routes: HashMap::new(),
+            }),
+            resolves: Arc::new(Semaphore::new(MAX_CONCURRENT_RESOLVES)),
+            idle_timeout,
+            max_sessions,
+            epoch: Instant::now(),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Reads datagrams until the connection closes.
+    async fn run(self: Arc<Self>) {
+        let mut reap = tokio::time::interval(
+            REAP_INTERVAL.min(self.idle_timeout.max(Duration::from_millis(100))),
+        );
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                datagram = self.connection.read_datagram() => match datagram {
+                    Ok(datagram) => self.on_datagram(datagram).await,
+                    Err(_) => break,
+                },
+                _ = reap.tick() => self.reap(),
+            }
+        }
+        self.shutdown();
+    }
+
+    /// Handles one datagram from the client. The common case (a known destination)
+    /// completes without waiting and without leaving this task.
+    async fn on_datagram(self: &Arc<Self>, datagram: Bytes) {
+        let now = Instant::now();
+        let mut replies = Vec::new();
+        let step = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.mux.receive(datagram, now, &mut replies) {
+                None => None,
+                Some(received) => {
+                    let key = FlowKey {
+                        session: received.session,
+                        dest: received.dest,
+                    };
+                    match state.routes.get(&key).copied() {
+                        Some(target) => self
+                            .route(&mut state, key.session, target, &received.payload, now)
+                            .map(|socket| Step::Send(socket, target, received.payload)),
+                        None => Some(Step::Resolve(key, received.payload)),
+                    }
+                }
+            }
+        };
+        for reply in replies {
+            let _ = self.connection.send_datagram(reply);
+        }
+        match step {
+            None => {}
+            Some(Step::Send(socket, target, payload)) => {
+                self.send(&socket, target, &payload).await;
+            }
+            Some(Step::Resolve(key, payload)) => {
+                // Resolution may take long; it must not hold up other flows.
+                let Ok(permit) = self.resolves.clone().try_acquire_owned() else {
+                    return;
+                };
+                let relay = self.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    relay.resolve_and_send(key, payload).await;
+                });
+            }
+        }
+    }
+
+    /// Asks the dialer where `key.dest` is (and whether it is allowed), remembers the
+    /// answer and sends the packet.
+    async fn resolve_and_send(self: Arc<Self>, key: FlowKey, payload: Bytes) {
+        let endpoint = Endpoint::new(key.dest.address.to_string(), key.dest.port);
+        let Ok(addresses) = self.dialer.resolve_udp(&self.context, &endpoint).await else {
+            return;
+        };
+        let now = Instant::now();
+        for target in addresses.into_iter().map(canonical_address) {
+            let socket = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let socket = self.route(&mut state, key.session, target, &payload, now);
+                if socket.is_some() {
+                    if state.routes.len() >= MAX_ROUTES {
+                        state.routes.clear();
+                    }
+                    state.routes.insert(key.clone(), target);
+                }
+                socket
+            };
+            // No socket for this address family (or no room for the session): try the
+            // next address.
+            if let Some(socket) = socket {
+                self.send(&socket, target, &payload).await;
+                return;
+            }
+        }
+    }
+
+    /// Looks at an uplink packet for the QUIC rules and returns the session socket that
+    /// reaches `target`, creating the session and the socket when needed.
+    fn route(
+        self: &Arc<Self>,
+        state: &mut UdpState,
+        session_id: u64,
+        target: SocketAddr,
+        payload: &[u8],
+        now: Instant,
+    ) -> Option<Arc<UdpSocket>> {
+        // Flows are tracked under the address the remote will answer from.
+        let flow = FlowKey {
+            session: session_id,
+            dest: Destination::from(target),
+        };
+        state.mux.observe_uplink(&flow, payload, false, now);
+
+        if !state.sessions.contains_key(&session_id) {
+            if state.sessions.len() >= self.max_sessions {
+                return None;
+            }
+            state.sessions.insert(
+                session_id,
+                Session {
+                    v4: None,
+                    v6: None,
+                    last_active: Arc::new(AtomicU64::new(0)),
+                    closed: watch::Sender::new(false),
+                },
+            );
+        }
+        let session = state.sessions.get_mut(&session_id)?;
+        session.last_active.store(self.now_ms(), Ordering::Relaxed);
+        let slot = if target.is_ipv4() {
+            &mut session.v4
+        } else {
+            &mut session.v6
+        };
+        if let Some(socket) = slot {
+            return Some(socket.clone());
+        }
+        let bind: SocketAddr = if target.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = std::net::UdpSocket::bind(bind).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        let socket = Arc::new(UdpSocket::from_std(socket).ok()?);
+        *slot = Some(socket.clone());
+        tokio::spawn(self.clone().receive_loop(
+            session_id,
+            socket.clone(),
+            session.last_active.clone(),
+            session.closed.subscribe(),
+        ));
+        Some(socket)
+    }
+
+    async fn send(&self, socket: &UdpSocket, target: SocketAddr, payload: &[u8]) {
+        let sent = match socket.try_send_to(payload, target) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                socket.send_to(payload, target).await
+            }
+            result => result,
+        };
+        if let Ok(sent) = sent {
+            self.dialer.record_udp(&self.context, sent as u64, 0);
+        }
+    }
+
+    /// Relays what one outbound socket receives back to the client.
+    async fn receive_loop(
+        self: Arc<Self>,
+        session_id: u64,
+        socket: Arc<UdpSocket>,
+        last_active: Arc<AtomicU64>,
+        mut closed: watch::Receiver<bool>,
+    ) {
+        let mut buffer = vec![0u8; 65_535];
+        let mut datagrams = Vec::new();
+        loop {
+            let received = tokio::select! {
+                received = socket.recv_from(&mut buffer) => received,
+                _ = closed.changed() => break,
+            };
+            let (len, source) = match received {
+                Ok(received) => received,
+                Err(error) if is_transient(&error) => continue,
+                Err(_) => break,
+            };
+            let Some(max_datagram) = self.connection.max_datagram_size() else {
+                break;
+            };
+            last_active.store(self.now_ms(), Ordering::Relaxed);
+            self.dialer.record_udp(&self.context, 0, len as u64);
+            let key = FlowKey {
+                session: session_id,
+                dest: Destination::from(canonical_address(source)),
+            };
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mux
+                .encode(
+                    &key,
+                    &buffer[..len],
+                    Direction::Down,
+                    max_datagram,
+                    Instant::now(),
+                    &mut datagrams,
+                );
+            for datagram in datagrams.drain(..) {
+                if self.connection.send_datagram(datagram).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Drops sessions and flows that were idle for too long.
+    fn reap(&self) {
+        let now_ms = self.now_ms();
+        let idle_ms = self.idle_timeout.as_millis() as u64;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let expired: Vec<u64> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                now_ms.saturating_sub(session.last_active.load(Ordering::Relaxed)) > idle_ms
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(session) = state.sessions.remove(&id) {
+                let _ = session.closed.send(true);
+            }
+            state.mux.remove_session(id);
+            state.routes.retain(|key, _| key.session != id);
+        }
+        state.mux.sweep(Instant::now(), self.idle_timeout);
+    }
+
+    /// Ends every session.
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, session) in state.sessions.drain() {
+            let _ = session.closed.send(true);
+        }
+        state.routes.clear();
+    }
+}
+
+enum Step {
+    Send(Arc<UdpSocket>, SocketAddr, Bytes),
+    Resolve(FlowKey, Bytes),
+}
+
+fn is_transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/proxy_server.rs"]
+mod tests;
