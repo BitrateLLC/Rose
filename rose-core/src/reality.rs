@@ -1,6 +1,10 @@
+use crate::policy::with_optional_timeout;
+use crate::tcp::{configure_tcp_stream, relay_bidirectional_with_timeouts, RelayTimeouts};
 use crate::tls::{
-    build_client_hello_handshake, complete_tls13_server_handshake, decode_base64_url,
-    encode_base64_url_nopad, read_client_hello, ParsedClientHello, ServerSigningKey, TlsStream,
+    build_client_hello_handshake, complete_tls13_server_handshake_with_mimic, decode_base64_url,
+    encode_base64_url_nopad, read_client_hello, CipherSuite, HandshakeMimic, ParsedClientHello,
+    ServerSigningKey, TlsStream, RECORD_APPLICATION_DATA, RECORD_CHANGE_CIPHER_SPEC,
+    RECORD_HANDSHAKE,
 };
 use crate::{Endpoint, Error, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -9,8 +13,8 @@ use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Sha256, Sha512};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
@@ -18,10 +22,15 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 #[path = "../tests/unit/reality.rs"]
 mod tests;
 
+const DEFAULT_DEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const DEST_PROBE_POST_RECORD_IDLE: Duration = Duration::from_millis(80);
+const DEST_PROBE_MAX_RECORDS: usize = 8;
+
 /// Configuration for XTLS/REALITY inbound termination.
 #[derive(Clone, Debug)]
 pub struct RealityConfig {
-    /// Allowed SNI values (e.g. `["www.apple.com"]`). Empty accepts any SNI.
+    /// Allowed SNI values (e.g. `["www.apple.com"]`). Must contain at least one hostname.
     pub server_names: Vec<String>,
     /// 32-byte X25519 static private key.
     pub private_key: [u8; 32],
@@ -31,8 +40,19 @@ pub struct RealityConfig {
     pub dest: Endpoint,
     /// Optional maximum allowed clock skew between client timestamp and server time.
     pub max_time_diff: Option<Duration>,
+    /// Optional minimum accepted client version `[major, minor, patch]` (Xray `minClientVer`).
+    pub min_client_ver: Option<[u8; 3]>,
+    /// Optional maximum accepted client version `[major, minor, patch]` (Xray `maxClientVer`).
+    pub max_client_ver: Option<[u8; 3]>,
     /// Optional ALPN protocols to negotiate with authenticated REALITY clients.
     pub alpn: Vec<String>,
+    /// Connect timeout when dialing `dest` for fallback splicing or handshake imitation.
+    pub dest_connect_timeout: Option<Duration>,
+    /// Idle timeout for fallback TCP relay (never bounded by `handshake_timeout`).
+    pub fallback_idle_timeout: Option<Duration>,
+    /// Whether authenticated handshakes probe `dest` to mirror its cipher suite, CCS,
+    /// RTT, and encrypted handshake record lengths (enabled by default).
+    pub imitate_dest: bool,
 }
 
 impl RealityConfig {
@@ -43,7 +63,12 @@ impl RealityConfig {
             short_ids: Vec::new(),
             dest,
             max_time_diff: None,
+            min_client_ver: None,
+            max_client_ver: None,
             alpn: Vec::new(),
+            dest_connect_timeout: Some(DEFAULT_DEST_CONNECT_TIMEOUT),
+            fallback_idle_timeout: Some(DEFAULT_FALLBACK_IDLE_TIMEOUT),
+            imitate_dest: true,
         }
     }
 
@@ -79,8 +104,33 @@ impl RealityConfig {
         self
     }
 
+    pub fn with_min_client_ver(mut self, ver: [u8; 3]) -> Self {
+        self.min_client_ver = Some(ver);
+        self
+    }
+
+    pub fn with_max_client_ver(mut self, ver: [u8; 3]) -> Self {
+        self.max_client_ver = Some(ver);
+        self
+    }
+
     pub fn with_alpn(mut self, alpn: Vec<String>) -> Self {
         self.alpn = alpn;
+        self
+    }
+
+    pub fn with_dest_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.dest_connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_fallback_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.fallback_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_imitate_dest(mut self, imitate: bool) -> Self {
+        self.imitate_dest = imitate;
         self
     }
 
@@ -97,6 +147,11 @@ impl RealityConfig {
         if self.dest.host.is_empty() || self.dest.port == 0 {
             return Err(Error::InvalidRealityConfig(
                 "REALITY dest host and non-zero port are required".to_owned(),
+            ));
+        }
+        if !self.server_names.iter().any(|s| !s.trim().is_empty()) {
+            return Err(Error::InvalidRealityConfig(
+                "REALITY requires at least one non-empty server_names entry".to_owned(),
             ));
         }
         Ok(())
@@ -141,22 +196,59 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Parses a dotted client version string like `"1.8.0"` or `"25.1.1"` into `[u8; 3]`.
+pub fn parse_client_ver(ver: &str) -> Result<[u8; 3]> {
+    let trimmed = ver.trim();
+    let mut parts = [0u8; 3];
+    let tokens: Vec<&str> = trimmed.split('.').collect();
+    if tokens.is_empty() || tokens.len() > 3 {
+        return Err(Error::InvalidRealityConfig(format!(
+            "invalid REALITY client version {ver:?}: expected x[.y[.z]]"
+        )));
+    }
+    for (i, tok) in tokens.iter().enumerate() {
+        parts[i] = tok.parse::<u8>().map_err(|_| {
+            Error::InvalidRealityConfig(format!("invalid REALITY client version component {tok:?}"))
+        })?;
+    }
+    Ok(parts)
+}
+
 /// Outcome of a REALITY server handshake.
 pub enum HandshakeOutcome {
     Authenticated(TlsStream),
     FallbackHandled,
 }
 
-/// Asynchronously performs a REALITY server handshake on `stream`,
-/// transparently falling back to `config.dest` on authentication failure.
+/// Asynchronously performs a REALITY server handshake on `stream` without an
+/// explicit handshake timeout (fallback connections remain unbounded by handshake
+/// timeout). Prefer [`server_handshake_with_timeout`] in production listeners.
 pub async fn server_handshake(
-    mut stream: TcpStream,
+    stream: TcpStream,
     config: &RealityConfig,
 ) -> Result<HandshakeOutcome> {
-    let client_hello = match read_client_hello(&mut stream).await? {
+    server_handshake_with_timeout(stream, config, None).await
+}
+
+/// Asynchronously performs a REALITY server handshake on `stream`.
+///
+/// `handshake_timeout` bounds **only** reading the initial `ClientHello` and
+/// completing the authenticated TLS 1.3 handshake (including optional `dest`
+/// handshake probing). Unauthenticated fallback traffic spliced to `config.dest`
+/// is **never** truncated by `handshake_timeout`, matching real destination
+/// behavior against active probers.
+pub async fn server_handshake_with_timeout(
+    mut stream: TcpStream,
+    config: &RealityConfig,
+    handshake_timeout: Option<Duration>,
+) -> Result<HandshakeOutcome> {
+    let started = Instant::now();
+    let client_hello = match with_optional_timeout(handshake_timeout, read_client_hello(&mut stream))
+        .await?
+    {
         Ok(hello) => hello,
         Err(raw_bytes) => {
-            fallback_splice(stream, &raw_bytes, &config.dest).await?;
+            fallback_splice(stream, &raw_bytes, config).await?;
             return Ok(HandshakeOutcome::FallbackHandled);
         }
     };
@@ -167,8 +259,21 @@ pub async fn server_handshake(
         .as_secs();
 
     let Some(auth_key) = verify_client_hello(&client_hello, config, now_unix) else {
-        fallback_splice(stream, &client_hello.raw_wire_bytes, &config.dest).await?;
+        fallback_splice(stream, &client_hello.raw_wire_bytes, config).await?;
         return Ok(HandshakeOutcome::FallbackHandled);
+    };
+
+    let remaining_budget = handshake_timeout.map(|t| t.saturating_sub(started.elapsed()));
+    let mimic = if config.imitate_dest {
+        let probe_budget = match (remaining_budget, config.dest_connect_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => Some(DEFAULT_DEST_CONNECT_TIMEOUT),
+        };
+        probe_dest_handshake(&client_hello, &config.dest, probe_budget).await
+    } else {
+        None
     };
 
     let mut seed = [0u8; 32];
@@ -178,12 +283,17 @@ pub async fn server_handshake(
     let ed_pub = ed_key.verifying_key().to_bytes();
     let cert_der = build_reality_ed25519_cert(&ed_pub, &auth_key);
 
-    let tls_stream = complete_tls13_server_handshake(
-        stream,
-        &client_hello,
-        &[cert_der],
-        &ServerSigningKey::Ed25519(ed_key),
-        &config.alpn,
+    let hs_budget = handshake_timeout.map(|t| t.saturating_sub(started.elapsed()));
+    let tls_stream = with_optional_timeout(
+        hs_budget,
+        complete_tls13_server_handshake_with_mimic(
+            stream,
+            &client_hello,
+            &[cert_der],
+            &ServerSigningKey::Ed25519(ed_key),
+            &config.alpn,
+            mimic.as_ref(),
+        ),
     )
     .await?;
     Ok(HandshakeOutcome::Authenticated(tls_stream))
@@ -197,7 +307,9 @@ pub(crate) fn verify_client_hello(
     if !hello.supports_tls13 || hello.session_id.len() != 32 {
         return None;
     }
-    if !crate::tls::matches_server_names(&config.server_names, hello.sni.as_deref()) {
+    if !config.server_names.iter().any(|s| !s.trim().is_empty())
+        || !crate::tls::matches_server_names(&config.server_names, hello.sni.as_deref())
+    {
         return None;
     }
     let client_x25519 = hello.x25519_key_share()?;
@@ -206,6 +318,9 @@ pub(crate) fn verify_client_hello(
 
     let server_secret = StaticSecret::from(config.private_key);
     let shared = server_secret.diffie_hellman(&X25519PublicKey::from(client_pub_bytes));
+    if !shared.was_contributory() {
+        return None;
+    }
 
     let hkdf = Hkdf::<Sha256>::new(Some(&hello.random[..20]), shared.as_bytes());
     let mut auth_key = [0u8; 32];
@@ -231,6 +346,18 @@ pub(crate) fn verify_client_hello(
         )
         .ok()?;
     if plaintext.len() != 16 {
+        return None;
+    }
+
+    let client_ver = [plaintext[0], plaintext[1], plaintext[2]];
+    if let Some(min_ver) = config.min_client_ver
+        && client_ver < min_ver
+    {
+        return None;
+    }
+    if let Some(max_ver) = config.max_client_ver
+        && client_ver > max_ver
+    {
         return None;
     }
 
@@ -339,17 +466,140 @@ fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn fallback_splice(
-    mut client: TcpStream,
-    initial_bytes: &[u8],
+/// Connects to `dest`, forwards a sanitized copy of `ClientHello` (with random
+/// `session_id` so the REALITY auth tag is never exposed to `dest`), and observes
+/// `dest`'s chosen TLS 1.3 cipher suite, CCS usage, and encrypted handshake record
+/// lengths so our authenticated TLS 1.3 flight mirrors `dest` on the wire.
+async fn probe_dest_handshake(
+    client_hello: &ParsedClientHello,
     dest: &Endpoint,
-) -> Result<()> {
-    let target_addr = dest.resolve().await?;
-    let mut target = TcpStream::connect(target_addr).await?;
-    if !initial_bytes.is_empty() {
-        target.write_all(initial_bytes).await?;
+    budget: Option<Duration>,
+) -> Option<HandshakeMimic> {
+    let deadline = budget.map(|d| Instant::now() + d);
+    let mut sanitized = client_hello.raw_wire_bytes.clone();
+    // Replace the 32-byte session_id in the first record with random bytes.
+    // If ClientHello was fragmented across records or session_id cannot be
+    // safely located and overwritten, abort probing rather than leaking the
+    // REALITY auth tag to `dest`.
+    if sanitized.len() < 5 {
+        return None;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    let first_rec_len = u16::from_be_bytes([sanitized[3], sanitized[4]]) as usize;
+    let wire_sid_start = 5 + client_hello.session_id_offset;
+    let sid_end = wire_sid_start.checked_add(32)?;
+    if 5 + first_rec_len < sid_end
+        || sanitized.len() < sid_end
+        || client_hello.session_id.len() != 32
+        || &sanitized[wire_sid_start..sid_end] != client_hello.session_id.as_slice()
+    {
+        return None;
+    }
+    let mut fake_sid = [0u8; 32];
+    if getrandom::fill(&mut fake_sid).is_err() {
+        return None;
+    }
+    sanitized[wire_sid_start..sid_end].copy_from_slice(&fake_sid);
+
+    let rem = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    let mut target = with_optional_timeout(
+        rem(),
+        TcpStream::connect((dest.host.as_str(), dest.port)),
+    )
+    .await
+    .ok()?;
+    configure_tcp_stream(&target);
+    with_optional_timeout(rem(), target.write_all(&sanitized))
+        .await
+        .ok()?;
+    let _ = with_optional_timeout(rem(), target.flush()).await;
+
+    let mut mimic = HandshakeMimic::default();
+    let mut saw_server_hello = false;
+
+    for _ in 0..DEST_PROBE_MAX_RECORDS {
+        let read_timeout = if !mimic.encrypted_hs_record_lens.is_empty() {
+            Some(DEST_PROBE_POST_RECORD_IDLE)
+        } else {
+            rem().map(|d| d.min(Duration::from_secs(3)))
+        };
+        let mut hdr = [0u8; 5];
+        if with_optional_timeout(read_timeout, target.read_exact(&mut hdr))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let rec_type = hdr[0];
+        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        if rec_len > 16_384 + 256 {
+            break;
+        }
+        let mut body = vec![0u8; rec_len];
+        if with_optional_timeout(rem(), target.read_exact(&mut body))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        match rec_type {
+            RECORD_HANDSHAKE => {
+                // Parse ServerHello cipher suite: [0x02, len(3), ver(2), random(32), sid_len(1), sid..., cipher(2)]
+                if !saw_server_hello && body.len() >= 41 && body[0] == 0x02 {
+                    // Reject HelloRetryRequest (RFC 8446 §4.1.4 magic random) immediately
+                    // instead of waiting 3s for encrypted handshake records that won't arrive.
+                    if &body[6..38] == crate::tls::HRR_RANDOM.as_slice() {
+                        break;
+                    }
+                    let sid_len = body[38] as usize;
+                    if body.len() >= 39 + sid_len + 2 {
+                        let cs_id = u16::from_be_bytes([body[39 + sid_len], body[40 + sid_len]]);
+                        mimic.forced_cipher_suite = CipherSuite::from_id(cs_id);
+                        saw_server_hello = true;
+                    }
+                }
+            }
+            RECORD_CHANGE_CIPHER_SPEC => {
+                mimic.send_ccs = Some(true);
+            }
+            RECORD_APPLICATION_DATA => {
+                if saw_server_hello {
+                    if mimic.send_ccs.is_none() {
+                        mimic.send_ccs = Some(false);
+                    }
+                    mimic.encrypted_hs_record_lens.push(rec_len);
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if saw_server_hello {
+        Some(mimic)
+    } else {
+        None
+    }
+}
+
+async fn fallback_splice(
+    client: TcpStream,
+    initial_bytes: &[u8],
+    config: &RealityConfig,
+) -> Result<()> {
+    let mut target = with_optional_timeout(
+        config.dest_connect_timeout,
+        TcpStream::connect((config.dest.host.as_str(), config.dest.port)),
+    )
+    .await?;
+    configure_tcp_stream(&target);
+    configure_tcp_stream(&client);
+    if !initial_bytes.is_empty() {
+        with_optional_timeout(config.dest_connect_timeout, target.write_all(initial_bytes)).await?;
+    }
+    let mut timeouts = RelayTimeouts::default();
+    if let Some(idle) = config.fallback_idle_timeout {
+        timeouts.idle = idle;
+    }
+    let _ = relay_bidirectional_with_timeouts(client, target, timeouts).await;
     Ok(())
 }
 

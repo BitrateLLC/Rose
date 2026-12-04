@@ -176,7 +176,7 @@ async fn run_fallback<R, W>(
     metadata: &FallbackMetadata,
     first: Vec<u8>,
     reader: R,
-    mut client_write: W,
+    client_write: W,
     connect_timeout: Option<Duration>,
 ) -> Result<()>
 where
@@ -190,7 +190,7 @@ where
             .map_err(Error::from)
     })
     .await?;
-    let (mut target_read, mut target_write) = target.into_split();
+    let (target_read, mut target_write) = target.into_split();
 
     if fb.xver != 0 {
         let header = encode_proxy_protocol(fb.xver, metadata.peer, metadata.local);
@@ -199,42 +199,35 @@ where
     target_write.write_all(&first).await?;
     target_write.flush().await?;
 
-    let mut client_read = reader;
-    let upload = async {
-        tokio::io::copy(&mut client_read, &mut target_write).await?;
-        let _ = target_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let download = async {
-        tokio::io::copy(&mut target_read, &mut client_write).await?;
-        let _ = client_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let (u, d) = tokio::join!(upload, download);
-    u?;
-    d?;
+    rose_core::relay_tcp_with_timeouts(
+        reader,
+        client_write,
+        target_read,
+        target_write,
+        rose_core::RelayTimeouts::default(),
+    )
+    .await?;
     Ok(())
 }
 
-async fn relay_tcp<R, W>(mut client_read: R, mut client_write: W, target: rose_core::MeteredTcpStream) -> Result<()>
+async fn relay_tcp<R, W>(
+    client_read: R,
+    client_write: W,
+    target: rose_core::MeteredTcpStream,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    let (mut target_read, mut target_write) = target.into_split();
-    let upload = async {
-        tokio::io::copy(&mut client_read, &mut target_write).await?;
-        let _ = target_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let download = async {
-        tokio::io::copy(&mut target_read, &mut client_write).await?;
-        let _ = client_write.shutdown().await;
-        Ok::<(), Error>(())
-    };
-    let (u, d) = tokio::join!(upload, download);
-    u?;
-    d?;
+    let (target_read, target_write) = target.into_split();
+    rose_core::relay_tcp_with_timeouts(
+        client_read,
+        client_write,
+        target_read,
+        target_write,
+        rose_core::RelayTimeouts::default(),
+    )
+    .await?;
     Ok(())
 }
 

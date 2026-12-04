@@ -154,8 +154,14 @@ pub struct ServerConfig {
     pub read_header_timeout: Duration,
     /// Idle TTL for half-open sessions before `GET` arrives (default `30s`).
     pub session_ttl: Duration,
+    /// Maximum concurrent pending/active sessions tracked in memory (default `4096`).
+    pub max_sessions: usize,
+    /// Maximum byte length allowed for `session_id` (default `128`).
+    pub max_session_id_len: usize,
     /// Header names whose presence authorizes trusting `X-Forwarded-For` for peer IP.
     pub trusted_x_forwarded_for: Vec<String>,
+    /// Optional trusted reverse-proxy CIDRs / IPs allowed to supply forwarding headers.
+    pub trusted_proxies: Vec<String>,
     /// Optional concurrent TCP connection cap for `run` / `run_listener`.
     pub max_connections: Option<usize>,
     /// Optional built-in pure-Rust TLS 1.3 inbound termination (`rose_core::tls`).
@@ -164,7 +170,7 @@ pub struct ServerConfig {
     /// Optional built-in XTLS/REALITY inbound termination (`rose_core::reality`).
     #[cfg(feature = "tls")]
     pub reality: Option<rose_core::RealityConfig>,
-    /// Optional timeout applied to the built-in TLS 1.3 server handshake.
+    /// Optional timeout applied to the built-in TLS 1.3 / REALITY server handshake (default: `10s`).
     #[cfg(feature = "tls")]
     pub handshake_timeout: Option<Duration>,
 }
@@ -201,14 +207,17 @@ impl ServerConfig {
             server_max_header_bytes: 8192,
             read_header_timeout: Duration::from_secs(4),
             session_ttl: Duration::from_secs(30),
+            max_sessions: 4096,
+            max_session_id_len: 128,
             trusted_x_forwarded_for: Vec::new(),
+            trusted_proxies: Vec::new(),
             max_connections: None,
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "tls")]
             reality: None,
             #[cfg(feature = "tls")]
-            handshake_timeout: None,
+            handshake_timeout: Some(Duration::from_secs(10)),
         }
     }
 
@@ -265,6 +274,14 @@ impl ServerConfig {
             return Err(Error::InvalidConfig(
                 "x_padding_placement must be header, queryInHeader, cookie, or query".to_owned(),
             ));
+        }
+        if self.max_connections == Some(0) {
+            return Err(Error::InvalidConfig(
+                "max_connections must be at least 1".to_owned(),
+            ));
+        }
+        for proxy in &self.trusted_proxies {
+            parse_proxy_cidr(proxy).map_err(Error::InvalidConfig)?;
         }
         #[cfg(feature = "tls")]
         {
@@ -476,32 +493,212 @@ fn strip_host_port(host: &str) -> Option<&str> {
     Some(&host[..idx])
 }
 
-/// Matches Xray-core `common/protocol/http.ApplyTrustedXForwardedFor`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProxyCidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl ProxyCidr {
+    fn matches(&self, ip: IpAddr) -> bool {
+        let canonical = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        match (*self, canonical) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
+pub(crate) fn parse_proxy_cidr(spec: &str) -> std::result::Result<ProxyCidr, String> {
+    let trimmed = spec.trim();
+    let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (trimmed, None),
+    };
+    let ip: IpAddr = ip_str
+        .parse()
+        .map_err(|_| format!("invalid trusted proxy IP/CIDR '{spec}'"))?;
+    match ip {
+        IpAddr::V4(v4) => {
+            let prefix: u32 = match prefix_opt {
+                Some(p) => p
+                    .parse()
+                    .map_err(|_| format!("invalid IPv4 prefix in '{spec}'"))?,
+                None => 32,
+            };
+            if prefix > 32 {
+                return Err(format!("IPv4 prefix > 32 in '{spec}'"));
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            Ok(ProxyCidr::V4 {
+                network: u32::from(v4) & mask,
+                mask,
+            })
+        }
+        IpAddr::V6(v6) => {
+            let prefix: u32 = match prefix_opt {
+                Some(p) => p
+                    .parse()
+                    .map_err(|_| format!("invalid IPv6 prefix in '{spec}'"))?,
+                None => 128,
+            };
+            if prefix > 128 {
+                return Err(format!("IPv6 prefix > 128 in '{spec}'"));
+            }
+            // Normalize IPv4-mapped IPv6 CIDRs (e.g. `::ffff:10.0.0.0/104` or bare `::ffff:127.0.0.1`)
+            // to IPv4 so `matches()` aligns with IPv4 canonicalization.
+            if let Some(mapped) = v6.to_ipv4_mapped()
+                && prefix >= 96
+            {
+                let v4_prefix = prefix - 96;
+                let mask = if v4_prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - v4_prefix)
+                };
+                return Ok(ProxyCidr::V4 {
+                    network: u32::from(mapped) & mask,
+                    mask,
+                });
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            Ok(ProxyCidr::V6 {
+                network: u128::from(v6) & mask,
+                mask,
+            })
+        }
+    }
+}
+
+fn parse_ip_token(token: &str) -> Option<IpAddr> {
+    let raw = token.trim().trim_matches('"');
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned = raw
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or(raw);
+    if let Ok(ip) = cleaned.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    raw.parse::<SocketAddr>().ok().map(|sa| sa.ip())
+}
+
+fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+}
+
+fn extract_xff_values_right_to_left<'a, I>(
+    values: I,
+    trusted_proxies: &[ProxyCidr],
+) -> Option<IpAddr>
+where
+    I: DoubleEndedIterator<Item = &'a str>,
+{
+    let mut fallback = None;
+    for val in values.rev() {
+        for candidate in val.rsplit(',') {
+            let Some(ip) = parse_ip_token(candidate) else {
+                continue;
+            };
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+            let is_proxy_hop = if trusted_proxies.is_empty() {
+                is_private_or_loopback_ip(ip)
+            } else {
+                trusted_proxies.iter().any(|c| c.matches(ip))
+            };
+            if !is_proxy_hop {
+                return Some(ip);
+            }
+        }
+    }
+    fallback
+}
+
+/// Unified trusted forwarding header extractor (matches `rose-core`'s
+/// `extract_trusted_xff_multi` across all 5 HTTP transports).
+pub(crate) fn apply_trusted_xff_with_proxies(
+    headers: &HeaderMap,
+    trusted: &[String],
+    trusted_proxies: &[ProxyCidr],
+    remote_addr: SocketAddr,
+) -> SocketAddr {
+    if trusted.is_empty() {
+        return remote_addr;
+    }
+    if !trusted_proxies.is_empty()
+        && !trusted_proxies.iter().any(|c| c.matches(remote_addr.ip()))
+    {
+        return remote_addr;
+    }
+    for name in trusted {
+        let trimmed = name.trim();
+        let Ok(hn) = HeaderName::from_bytes(trimmed.as_bytes()) else {
+            continue;
+        };
+        let vals: Vec<&str> = headers
+            .get_all(&hn)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if vals.is_empty() {
+            continue;
+        }
+        // First try extracting right-to-left across all lines of the configured header
+        // (covers X-Forwarded-For, single-value CF-Connecting-IP/X-Real-IP, and custom multi-IP headers).
+        if let Some(ip) = extract_xff_values_right_to_left(vals.iter().copied(), trusted_proxies) {
+            return SocketAddr::new(ip, 0);
+        }
+        // If the configured header is a non-IP marker header (e.g. CF-Ray), fall back to X-Forwarded-For.
+        if !trimmed.eq_ignore_ascii_case("x-forwarded-for") {
+            let xff_vals: Vec<&str> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            if let Some(ip) =
+                extract_xff_values_right_to_left(xff_vals.iter().copied(), trusted_proxies)
+            {
+                return SocketAddr::new(ip, 0);
+            }
+        }
+    }
+    remote_addr
+}
+
+#[cfg(test)]
 pub(crate) fn apply_trusted_xff(
     headers: &HeaderMap,
     trusted: &[String],
     remote_addr: SocketAddr,
 ) -> SocketAddr {
-    let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-    else {
-        return remote_addr;
-    };
-    let is_trusted = trusted.iter().any(|name| {
-        HeaderName::from_bytes(name.as_bytes())
-            .ok()
-            .is_some_and(|hn| headers.get_all(&hn).iter().next().is_some())
-    });
-    if !is_trusted {
-        return remote_addr;
-    }
-    let first = xff.split(',').next().unwrap_or("").trim();
-    match first.parse::<IpAddr>() {
-        Ok(ip) => SocketAddr::new(ip, 0),
-        Err(_) => remote_addr,
-    }
+    apply_trusted_xff_with_proxies(headers, trusted, &[], remote_addr)
 }
 
 pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {

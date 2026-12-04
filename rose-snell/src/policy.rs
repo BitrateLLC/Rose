@@ -26,18 +26,30 @@ impl SnellUser {
 }
 
 pub(crate) struct UserStore {
+    /// Fixed at construction time: multi-user mode never silently downgrades to
+    /// unauthenticated single-user PSK mode when updated to an empty user list.
+    multi_user: bool,
     inner: RwLock<HashMap<Vec<u8>, Option<String>>>,
 }
 
 impl UserStore {
-    pub(crate) fn new(users: &[SnellUser], legacy_keys: &[Vec<u8>]) -> Result<Self> {
+    pub(crate) fn new(
+        users: &[SnellUser],
+        legacy_keys: &[Vec<u8>],
+        explicit_multi_user: bool,
+    ) -> Result<Self> {
         let map = build_user_map(users, legacy_keys)?;
+        let multi_user = explicit_multi_user || !map.is_empty();
         Ok(Self {
+            multi_user,
             inner: RwLock::new(map),
         })
     }
 
     pub(crate) fn update(&self, users: &[SnellUser]) -> Result<()> {
+        if !self.multi_user {
+            return Err(Error::AuthenticationFailed);
+        }
         let map = build_user_map(users, &[])?;
         let mut guard = self
             .inner
@@ -49,17 +61,18 @@ impl UserStore {
 
     /// Authenticates `client_id`.
     ///
-    /// In single-user mode (no users configured), always succeeds with `Ok(None)`.
-    /// In multi-user mode, returns `Ok(user_name)` when matched or
-    /// `Err(Error::AuthenticationFailed)` otherwise.
+    /// In single-user mode (`multi_user == false`), always succeeds with `Ok(None)`.
+    /// In multi-user mode (`multi_user == true`), returns `Ok(user_name)` when matched
+    /// or `Err(Error::AuthenticationFailed)` otherwise — including when the user table
+    /// is currently empty (fail-closed).
     pub(crate) fn authenticate(&self, client_id: &[u8]) -> Result<Option<String>> {
+        if !self.multi_user {
+            return Ok(None);
+        }
         let guard = self
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_empty() {
-            return Ok(None);
-        }
         guard
             .get(client_id)
             .cloned()

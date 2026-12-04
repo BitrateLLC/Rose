@@ -8,10 +8,13 @@ use bytes::Bytes;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 const STREAM_QUEUE_CAPACITY: usize = 64;
+const MAX_UNCONNECTED_SESSION_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GLOBAL_BUFFERED_PACKET_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Eq, PartialEq)]
 struct OrderedPacket {
@@ -37,9 +40,29 @@ struct QueueState {
     stream_eof: bool,
     stream_chunks: VecDeque<io::Result<Bytes>>,
     heap: BinaryHeap<Reverse<OrderedPacket>>,
+    buffered_bytes: usize,
+    global_bytes: Option<Arc<AtomicUsize>>,
     next_seq: u64,
     overflowed: bool,
     max_packets: usize,
+}
+
+impl QueueState {
+    fn release_global(&mut self, bytes: usize) {
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
+        if let Some(g) = &self.global_bytes {
+            g.fetch_sub(bytes, AtomicOrdering::AcqRel);
+        }
+    }
+}
+
+impl Drop for QueueState {
+    fn drop(&mut self) {
+        let rem = self.buffered_bytes;
+        if rem > 0 {
+            self.release_global(rem);
+        }
+    }
 }
 
 struct QueueInner {
@@ -62,7 +85,15 @@ pub(crate) struct StreamUpWriter {
 }
 
 impl UploadQueue {
+    #[cfg(test)]
     pub(crate) fn new(max_packets: usize) -> Self {
+        Self::new_with_budget(max_packets, None)
+    }
+
+    pub(crate) fn new_with_budget(
+        max_packets: usize,
+        global_bytes: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
             inner: Arc::new(QueueInner {
                 state: Mutex::new(QueueState {
@@ -71,6 +102,8 @@ impl UploadQueue {
                     stream_eof: false,
                     stream_chunks: VecDeque::new(),
                     heap: BinaryHeap::new(),
+                    buffered_bytes: 0,
+                    global_bytes,
                     next_seq: 0,
                     overflowed: false,
                     max_packets: max_packets.max(1),
@@ -97,13 +130,32 @@ impl UploadQueue {
             return Err(Error::StreamConflict);
         }
         state.stream_attached = true;
+        // Release any pre-buffered packet-up payloads when transitioning to stream-up.
+        state.heap.clear();
+        let rem = state.buffered_bytes;
+        if rem > 0 {
+            state.release_global(rem);
+        }
         Ok(StreamUpWriter {
             inner: Arc::clone(&self.inner),
         })
     }
 
     /// Pushes a sequenced `packet-up` payload into the reassembly queue.
+    #[cfg(test)]
     pub(crate) async fn push_packet(&self, seq: u64, payload: Bytes) -> Result<()> {
+        self.push_packet_checked(seq, payload, true).await
+    }
+
+    /// Pushes a sequenced `packet-up` payload while enforcing per-session
+    /// unconnected byte caps and server-wide global buffered byte caps.
+    pub(crate) async fn push_packet_checked(
+        &self,
+        seq: u64,
+        payload: Bytes,
+        is_connected: bool,
+    ) -> Result<()> {
+        let payload_len = payload.len();
         loop {
             let notified = self.inner.space_notify.notified();
             tokio::pin!(notified);
@@ -127,11 +179,30 @@ impl UploadQueue {
                 if seq < state.next_seq {
                     return Ok(());
                 }
+                if !is_connected
+                    && state.buffered_bytes.saturating_add(payload_len)
+                        > MAX_UNCONNECTED_SESSION_BYTES
+                {
+                    return Err(Error::PacketQueueOverflow);
+                }
                 if state.heap.len() < state.max_packets * 2 {
+                    if let Some(g) = &state.global_bytes {
+                        let prev = g.fetch_add(payload_len, AtomicOrdering::AcqRel);
+                        if prev.saturating_add(payload_len) > MAX_GLOBAL_BUFFERED_PACKET_BYTES {
+                            g.fetch_sub(payload_len, AtomicOrdering::AcqRel);
+                            return Err(Error::PacketQueueOverflow);
+                        }
+                    }
+                    state.buffered_bytes = state.buffered_bytes.saturating_add(payload_len);
                     state.heap.push(Reverse(OrderedPacket { seq, payload }));
                     drop(state);
                     self.inner.data_notify.notify_waiters();
                     return Ok(());
+                }
+                if !is_connected {
+                    // Never park unauthenticated/unconnected POST bodies in memory waiting
+                    // for space; fail fast so attackers cannot pin 256+ MiB per HTTP/2 conn.
+                    return Err(Error::PacketQueueOverflow);
                 }
             }
 
@@ -168,11 +239,13 @@ impl UploadQueue {
                     }
                     while let Some(Reverse(top)) = state.heap.peek() {
                         if top.seq < state.next_seq {
-                            state.heap.pop();
+                            let stale = state.heap.pop().expect("peeked packet").0;
+                            state.release_global(stale.payload.len());
                             continue;
                         }
                         if top.seq == state.next_seq {
                             let packet = state.heap.pop().expect("peeked packet").0;
+                            state.release_global(packet.payload.len());
                             state.next_seq = packet.seq.saturating_add(1);
                             if !packet.payload.is_empty() {
                                 drop(state);
@@ -183,6 +256,11 @@ impl UploadQueue {
                         }
                         if state.heap.len() > state.max_packets {
                             state.overflowed = true;
+                            state.heap.clear();
+                            let rem = state.buffered_bytes;
+                            if rem > 0 {
+                                state.release_global(rem);
+                            }
                             drop(state);
                             self.inner.space_notify.notify_waiters();
                             return Err(io::Error::other("packet queue is too large"));
@@ -206,6 +284,11 @@ impl UploadQueue {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
+        state.heap.clear();
+        let rem = state.buffered_bytes;
+        if rem > 0 {
+            state.release_global(rem);
+        }
         drop(state);
         self.inner.data_notify.notify_waiters();
         self.inner.space_notify.notify_waiters();

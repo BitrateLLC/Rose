@@ -153,7 +153,7 @@ async fn full_cone_nat_reuses_source_port_and_accepts_other_sources() {
             TEST_MAX_RECORD,
             false,
             &ctx,
-            &dialer,
+            Arc::new(dialer),
             ChannelInbound { rx: requests },
             ChannelOutbound { tx: output },
         )
@@ -255,7 +255,7 @@ async fn udp_policy_filters_denied_destinations_only() {
             crate::protocol::MAX_PAYLOAD_LEN,
             false,
             &ctx,
-            &dialer,
+            Arc::new(dialer),
             ChannelInbound { rx: requests },
             ChannelOutbound { tx: output },
         )
@@ -304,7 +304,7 @@ async fn write_failure_cancels_pending_record_reader() {
             u16::MAX as usize,
             false,
             &ctx,
-            &dialer,
+            Arc::new(dialer),
             ChannelInbound { rx: requests },
             FailingOutbound,
         )

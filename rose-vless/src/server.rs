@@ -1,7 +1,8 @@
 use crate::vision::FLOW_VISION;
 use crate::{session, Dialer, Endpoint, Error, Result, TlsConfig, Uuid};
 use rose_core::reality::{self, HandshakeOutcome, RealityConfig};
-use rose_core::{tls, with_optional_timeout, DefaultDialer};
+use rose_core::xudp::XudpRegistry;
+use rose_core::{configure_tcp_stream, tls, with_optional_timeout, DefaultDialer};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -86,7 +87,7 @@ impl ServerConfig {
             users,
             security: SecurityMode::None,
             dialer: None,
-            handshake_timeout: None,
+            handshake_timeout: Some(Duration::from_secs(10)),
             connect_timeout: None,
             max_connections: None,
         }
@@ -164,6 +165,7 @@ struct ServerState {
     users: UserStore,
     security: SecurityMode,
     dialer: Arc<dyn Dialer>,
+    xudp_registry: Arc<XudpRegistry>,
     handshake_timeout: Option<Duration>,
     limiter: Option<Arc<Semaphore>>,
 }
@@ -198,6 +200,7 @@ impl VlessServer {
                 users,
                 security: config.security,
                 dialer,
+                xudp_registry: Arc::new(XudpRegistry::new()),
                 handshake_timeout: config.handshake_timeout,
                 limiter,
             }),
@@ -231,9 +234,7 @@ impl VlessServer {
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = server.serve_connection(stream).await {
-                    eprintln!("vless connection failed: {error}");
-                }
+                let _ = server.serve_connection(stream).await;
             });
         }
     }
@@ -241,6 +242,7 @@ impl VlessServer {
     /// Serves one accepted TCP connection according to the configured
     /// [`SecurityMode`] (`None`, `Tls`, or `Reality`).
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
+        configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         match &self.state.security {
             SecurityMode::None => {
@@ -251,6 +253,7 @@ impl VlessServer {
                     writer,
                     &self.state.users,
                     self.state.dialer.as_ref(),
+                    Arc::clone(&self.state.xudp_registry),
                     self.state.handshake_timeout,
                 )
                 .await
@@ -269,12 +272,19 @@ impl VlessServer {
                     writer,
                     &self.state.users,
                     self.state.dialer.as_ref(),
+                    Arc::clone(&self.state.xudp_registry),
                     self.state.handshake_timeout,
                 )
                 .await
             }
             SecurityMode::Reality(reality_cfg) => {
-                match reality::server_handshake(client, reality_cfg).await? {
+                match reality::server_handshake_with_timeout(
+                    client,
+                    reality_cfg,
+                    self.state.handshake_timeout,
+                )
+                .await?
+                {
                     HandshakeOutcome::Authenticated(tls_stream) => {
                         let (reader, writer) = tls_stream.split();
                         session::serve_tls(
@@ -283,6 +293,7 @@ impl VlessServer {
                             writer,
                             &self.state.users,
                             self.state.dialer.as_ref(),
+                            Arc::clone(&self.state.xudp_registry),
                             self.state.handshake_timeout,
                         )
                         .await
@@ -311,6 +322,7 @@ impl VlessServer {
             writer,
             &self.state.users,
             self.state.dialer.as_ref(),
+            Arc::clone(&self.state.xudp_registry),
             self.state.handshake_timeout,
         )
         .await

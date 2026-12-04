@@ -7,7 +7,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
 
@@ -217,7 +217,7 @@ impl DokodemoServer {
 
     /// Serves one accepted TCP connection.
     pub async fn serve_connection(&self, client: TcpStream) -> Result<()> {
-        let _ = client.set_nodelay(true);
+        rose_core::configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         let local = client.local_addr().ok();
 
@@ -595,27 +595,24 @@ fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 async fn relay_tcp<CR, CW, UR, UW>(
-    mut client_r: CR,
-    mut client_w: CW,
-    mut upstream_r: UR,
-    mut upstream_w: UW,
+    client_r: CR,
+    client_w: CW,
+    upstream_r: UR,
+    upstream_w: UW,
 ) where
     CR: AsyncRead + Unpin,
     CW: AsyncWrite + Unpin,
     UR: AsyncRead + Unpin,
     UW: AsyncWrite + Unpin,
 {
-    let c2u = async {
-        tokio::io::copy(&mut client_r, &mut upstream_w).await?;
-        let _ = upstream_w.shutdown().await;
-        Ok::<(), io::Error>(())
-    };
-    let u2c = async {
-        tokio::io::copy(&mut upstream_r, &mut client_w).await?;
-        let _ = client_w.shutdown().await;
-        Ok::<(), io::Error>(())
-    };
-    let _ = tokio::try_join!(c2u, u2c);
+    let _ = rose_core::relay_tcp_with_timeouts(
+        client_r,
+        client_w,
+        upstream_r,
+        upstream_w,
+        rose_core::RelayTimeouts::default(),
+    )
+    .await;
 }
 
 fn is_transient_udp_error(err: &io::Error) -> bool {

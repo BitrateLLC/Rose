@@ -16,8 +16,8 @@ use rose_runtime::transports::{
     ShadowTlsTransport, WsTransport, XhttpTransport,
 };
 use rose_runtime::{
-    CidrRule, ComposedInbound, DomainSuffixRule, ExactHostRule, Inbound, PortRule, RouterDialer,
-    Runtime, ShutdownSignal, StreamProtocol, StreamTransport, TcpTransport, UserRule,
+    CidrRule, ComposedInbound, DomainStrategy, DomainSuffixRule, ExactHostRule, Inbound, PortRule,
+    RouterDialer, Runtime, ShutdownSignal, StreamProtocol, StreamTransport, TcpTransport, UserRule,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -41,12 +41,12 @@ pub fn load_file(path: &Path) -> ConfigResult<LoadedServer> {
 pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
     let root = json::parse(raw).map_err(|e| e.to_string())?;
     let obj = expect_object(&root, "root")?;
+    reject_unknown_keys(obj, &["routing", "inbounds"], "root")?;
 
     let dialer = match obj.get("routing") {
         Some(v) => parse_routing(v, "routing")?,
         None => Arc::new(DefaultDialer::new(Some(Duration::from_secs(15)))),
     };
-    let dialer_times_out = dialer_times_out(obj);
 
     let inbounds_arr: &[JsonValue] = match obj.get("inbounds") {
         Some(v) => expect_array(v, "inbounds")?,
@@ -59,7 +59,7 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
     for (idx, item) in inbounds_arr.iter().enumerate() {
         let path = format!("inbounds[{idx}]");
         let item_obj = expect_object(item, &path)?;
-        let built = build_inbounds(item_obj, &path, Arc::clone(&dialer), dialer_times_out)?;
+        let built = build_inbounds(item_obj, &path, Arc::clone(&dialer))?;
         for (inbound, summary) in built {
             runtime
                 .add_arc_inbound(inbound)
@@ -74,29 +74,42 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
     })
 }
 
-/// Whether the shared dialer gives up on a destination by itself. Without a `routing`
-/// block it does, after 15 s; a `routing` block without `connect_timeout_secs` makes a
-/// dialer that waits as long as the system does.
-fn dialer_times_out(root: &BTreeMap<String, JsonValue>) -> bool {
-    match root.get("routing") {
-        Some(JsonValue::Object(routing)) => !matches!(
-            routing.get("connect_timeout_secs"),
-            None | Some(JsonValue::Null)
-        ),
-        _ => true,
-    }
-}
-
 fn parse_routing(val: &JsonValue, path: &str) -> ConfigResult<Arc<dyn Dialer>> {
     let obj = expect_object(val, path)?;
-    let connect_timeout = opt_u64(obj, "connect_timeout_secs", path)?.map(Duration::from_secs);
-    let mut router = RouterDialer::new(Arc::new(DefaultDialer::new(connect_timeout)));
+    reject_unknown_keys(
+        obj,
+        &["connect_timeout_secs", "domain_strategy", "rules"],
+        path,
+    )?;
+    let connect_timeout = opt_u64(obj, "connect_timeout_secs", path)?
+        .map(Duration::from_secs)
+        .or(Some(Duration::from_secs(15)));
+    let mut router =
+        RouterDialer::new(Arc::new(DefaultDialer::new(connect_timeout))).with_dial_timeout(connect_timeout);
+    if let Some(ds) = opt_str(obj, "domain_strategy", path)? {
+        let strategy =
+            DomainStrategy::parse(ds).map_err(|e| format!("{path}.domain_strategy: {e}"))?;
+        router = router.with_domain_strategy(strategy);
+    }
 
     if let Some(rules_val) = obj.get("rules") {
         let rules = expect_array(rules_val, &format!("{path}.rules"))?;
         for (idx, rule_val) in rules.iter().enumerate() {
             let rpath = format!("{path}.rules[{idx}]");
             let robj = expect_object(rule_val, &rpath)?;
+            reject_unknown_keys(
+                robj,
+                &[
+                    "action",
+                    "cidr",
+                    "domain_suffix",
+                    "host",
+                    "port",
+                    "port_range",
+                    "user",
+                ],
+                &rpath,
+            )?;
             let action = opt_str(robj, "action", &rpath)?.unwrap_or("reject");
             if !action.eq_ignore_ascii_case("reject") {
                 return Err(format!(
@@ -177,7 +190,6 @@ fn build_inbounds(
     obj: &BTreeMap<String, JsonValue>,
     path: &str,
     dialer: Arc<dyn Dialer>,
-    dialer_times_out: bool,
 ) -> ConfigResult<Vec<(Arc<dyn Inbound>, String)>> {
     let tag = req_str(obj, "tag", path)?.to_owned();
     let proto_type = req_str(obj, "type", path)?.to_ascii_lowercase();
@@ -204,7 +216,10 @@ fn build_inbounds(
     }
 
     let max_connections = opt_usize(obj, "max_connections", path)?;
-    let handshake_timeout = opt_u64(obj, "handshake_timeout_secs", path)?.map(Duration::from_secs);
+    let handshake_timeout = opt_u64(obj, "handshake_timeout_secs", path)?
+        .map(Duration::from_secs)
+        .or(Some(Duration::from_secs(10)));
+    validate_inbound_keys(obj, &proto_type, path)?;
 
     // 1. Integrated QUIC protocols (standalone Inbounds, no external transport layer).
     match proto_type.as_str() {
@@ -238,8 +253,21 @@ fn build_inbounds(
             if let Some(sal) = opt_str(obj, "salamander", path)? {
                 cfg = cfg.with_salamander(sal);
             }
+            if let Some(bps) = opt_u64(obj, "send_bps", path)? {
+                cfg = cfg.with_send_bps(bps);
+            } else if let Some(up_mbps) = opt_u64(obj, "up_mbps", path)? {
+                cfg = cfg.with_send_bps(up_mbps.saturating_mul(125_000));
+            }
             if let Some(bps) = opt_u64(obj, "recv_bps", path)? {
                 cfg = cfg.with_recv_bps(bps);
+            } else if let Some(down_mbps) = opt_u64(obj, "down_mbps", path)? {
+                cfg = cfg.with_recv_bps(down_mbps.saturating_mul(125_000));
+            }
+            if let Some(ignore) = opt_bool(obj, "ignore_client_bandwidth", path)? {
+                cfg = cfg.with_ignore_client_bandwidth(ignore);
+            }
+            if let Some(auth_secs) = opt_u64(obj, "auth_timeout_secs", path)? {
+                cfg = cfg.with_auth_timeout(Duration::from_secs(auth_secs.max(1)));
             }
             if let Some(udp) = opt_bool(obj, "udp", path)? {
                 cfg = cfg.with_udp_enabled(udp);
@@ -253,7 +281,12 @@ fn build_inbounds(
             reject_transport_field(obj, path, "tuic")?;
             let tls_cfg = tls.ok_or_else(|| format!("{path}.tls is required for tuic"))?;
             let users = parse_tuic_users(obj, path)?;
-            let cfg = rose_tuic::ServerConfig::new(listen.clone(), users, tls_cfg);
+            let mut cfg = rose_tuic::ServerConfig::new(listen.clone(), users, tls_cfg);
+            if let Some(cc) = opt_str(obj, "congestion_control", path)? {
+                let parsed = rose_core::quic::CongestionControl::parse(cc)
+                    .map_err(|e| format!("{path}.congestion_control: {e}"))?;
+                cfg = cfg.with_congestion_control(parsed);
+            }
             let server = rose_tuic::TuicServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = format!("{tag} (tuic @ {listen})");
@@ -261,7 +294,7 @@ fn build_inbounds(
         }
         "bud" => {
             reject_transport_field(obj, path, "bud")?;
-            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout, dialer_times_out)?;
+            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout)?;
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = format!("{tag} (bud @ {listen})");
@@ -290,31 +323,50 @@ fn build_inbounds(
     }
 
     // 2. Direct VLESS over TCP+TLS/REALITY (also handles `"transport": null` and preserves Vision).
-    let is_direct_tcp_transport = match obj.get("transport") {
-        None | Some(JsonValue::Null) => true,
-        Some(v) => v.as_object().is_some_and(|m| match m.get("type") {
-            None | Some(JsonValue::Null) => true,
-            Some(t) => t.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tcp")),
-        }),
+    let (is_direct_tcp_transport, tcp_accept_proxy_protocol) = match obj.get("transport") {
+        None | Some(JsonValue::Null) => (true, false),
+        Some(v) => {
+            let tobj = expect_object(v, &format!("{path}.transport"))?;
+            let kind = opt_str(tobj, "type", &format!("{path}.transport"))?
+                .unwrap_or("tcp")
+                .to_ascii_lowercase();
+            validate_transport_keys(tobj, &kind, &format!("{path}.transport"))?;
+            let pp = if kind == "tcp" {
+                opt_bool(tobj, "accept_proxy_protocol", &format!("{path}.transport"))?
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            (kind == "tcp", pp)
+        }
     };
     if proto_type == "vless" && is_direct_tcp_transport && (tls.is_some() || reality.is_some()) {
         let users = parse_vless_users(obj, path)?;
-        let mut cfg = rose_vless::ServerConfig::new(listen.clone(), users);
-        if let Some(t) = tls {
-            cfg = cfg.with_tls(t);
-        } else if let Some(r) = reality {
-            cfg = cfg.with_reality(r);
+        if tcp_accept_proxy_protocol {
+            if users.iter().any(|u| u.flow == rose_vless::FLOW_VISION) {
+                return Err(format!(
+                    "{path}.transport.accept_proxy_protocol: PROXY protocol is not supported together with VLESS xtls-rprx-vision"
+                ));
+            }
+            // Fall through to ComposedInbound(TcpTransport + VlessProtocol) so PROXY protocol works.
+        } else {
+            let mut cfg = rose_vless::ServerConfig::new(listen.clone(), users);
+            if let Some(t) = tls {
+                cfg = cfg.with_tls(t);
+            } else if let Some(r) = reality {
+                cfg = cfg.with_reality(r);
+            }
+            cfg.dialer = Some(dialer);
+            if let Some(mc) = max_connections {
+                cfg.max_connections = Some(mc);
+            }
+            if let Some(ht) = handshake_timeout {
+                cfg.handshake_timeout = Some(ht);
+            }
+            let server = rose_vless::VlessServer::new(cfg).map_err(|e| format!("{path}: {e}"))?;
+            let summary = format!("{tag} (vless+tls/reality @ {listen})");
+            return Ok(vec![(Arc::new(DirectVlessInbound { tag, server }), summary)]);
         }
-        cfg.dialer = Some(dialer);
-        if let Some(mc) = max_connections {
-            cfg.max_connections = Some(mc);
-        }
-        if let Some(ht) = handshake_timeout {
-            cfg.handshake_timeout = Some(ht);
-        }
-        let server = rose_vless::VlessServer::new(cfg).map_err(|e| format!("{path}: {e}"))?;
-        let summary = format!("{tag} (vless+tls/reality @ {listen})");
-        return Ok(vec![(Arc::new(DirectVlessInbound { tag, server }), summary)]);
     }
 
     // 3. Build StreamProtocol + optional paired UDP inbound (shadowsocks / dokodemo).
@@ -353,6 +405,7 @@ fn build_inbounds(
                 for (i, item) in fb_arr.iter().enumerate() {
                     let fpath = format!("{path}.fallbacks[{i}]");
                     let fobj = expect_object(item, &fpath)?;
+                    reject_unknown_keys(fobj, &["dest", "name", "alpn", "path", "xver"], &fpath)?;
                     let dest = parse_endpoint(req_str(fobj, "dest", &fpath)?, &format!("{fpath}.dest"))?;
                     let mut fb = rose_trojan::Fallback::new(dest);
                     if let Some(name) = opt_str(fobj, "name", &fpath)? {
@@ -410,6 +463,7 @@ fn build_inbounds(
             match version {
                 4 | 5 => {
                     let mut cfg = rose_snell::ServerConfig::new(listen.clone(), psk.as_bytes());
+                    cfg.multi_user = obj.get("users").is_some_and(|v| !matches!(v, JsonValue::Null));
                     cfg.users = parse_snell_users(obj, path)?;
                     if let Some(obfs) = opt_str(obj, "obfs", path)? {
                         cfg.obfs_mode = match obfs.to_ascii_lowercase().as_str() {
@@ -429,6 +483,7 @@ fn build_inbounds(
                 }
                 6 => {
                     let mut cfg = rose_snell::V6ServerConfig::new(listen.clone(), psk.as_bytes());
+                    cfg.multi_user = obj.get("users").is_some_and(|v| !matches!(v, JsonValue::Null));
                     cfg.users = parse_snell_users(obj, path)?;
                     if let Some(mode) = opt_str(obj, "mode", path)? {
                         cfg.mode = match mode.to_ascii_lowercase().as_str() {
@@ -440,6 +495,7 @@ fn build_inbounds(
                             }
                         };
                     }
+                    guard_snell_unsafe_raw(cfg.mode, listen_host, obj, path)?;
                     cfg.dialer = Some(dialer);
                     if let Some(ht) = handshake_timeout {
                         cfg.handshake_timeout = Some(ht);
@@ -465,6 +521,7 @@ fn build_inbounds(
             }
             let psk = req_str(obj, "psk", path)?;
             let mut cfg = rose_snell::V6ServerConfig::new(listen.clone(), psk.as_bytes());
+            cfg.multi_user = obj.get("users").is_some_and(|v| !matches!(v, JsonValue::Null));
             cfg.users = parse_snell_users(obj, path)?;
             if let Some(mode) = opt_str(obj, "mode", path)? {
                 cfg.mode = match mode.to_ascii_lowercase().as_str() {
@@ -474,6 +531,7 @@ fn build_inbounds(
                     other => return Err(format!("{path}.mode: unknown snell-v6 mode '{other}'")),
                 };
             }
+            guard_snell_unsafe_raw(cfg.mode, listen_host, obj, path)?;
             cfg.dialer = Some(dialer);
             if let Some(ht) = handshake_timeout {
                 cfg.handshake_timeout = Some(ht);
@@ -490,6 +548,8 @@ fn build_inbounds(
                 .collect::<Vec<_>>();
             if !users.is_empty() {
                 cfg = cfg.with_users(users);
+            } else {
+                warn_if_public_open_proxy(&tag, "socks", listen_host);
             }
             cfg.dialer = Some(dialer);
             if let Some(ht) = handshake_timeout {
@@ -506,6 +566,8 @@ fn build_inbounds(
                 .collect::<Vec<_>>();
             if !users.is_empty() {
                 cfg = cfg.with_users(users);
+            } else {
+                warn_if_public_open_proxy(&tag, "http", listen_host);
             }
             cfg.dialer = Some(dialer);
             if let Some(ht) = handshake_timeout {
@@ -523,6 +585,8 @@ fn build_inbounds(
                 .collect::<Vec<_>>();
             if !users.is_empty() {
                 cfg = cfg.with_users(users);
+            } else {
+                warn_if_public_open_proxy(&tag, "mixed", listen_host);
             }
             cfg.dialer = Some(dialer);
             if let Some(ht) = handshake_timeout {
@@ -649,7 +713,7 @@ fn build_transport(
     max_connections: Option<usize>,
     handshake_timeout: Option<Duration>,
 ) -> ConfigResult<Arc<dyn StreamTransport>> {
-    let Some(val) = val else {
+    let Some(val) = val.filter(|v| !matches!(v, JsonValue::Null)) else {
         let mut tcp = TcpTransport::bind(listen);
         if let Some(mc) = max_connections {
             tcp = tcp
@@ -669,10 +733,19 @@ fn build_transport(
 
     let obj = expect_object(val, path)?;
     let kind = opt_str(obj, "type", path)?.unwrap_or("tcp").to_ascii_lowercase();
+    validate_transport_keys(obj, &kind, path)?;
 
     match kind.as_str() {
         "tcp" => {
             let mut tcp = TcpTransport::bind(listen);
+            if let Some(pp) = opt_bool(obj, "accept_proxy_protocol", path)? {
+                tcp = tcp.with_accept_proxy_protocol(pp);
+            }
+            if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
+                let tp = rose_core::parse_trusted_proxies(&tp_raw)
+                    .map_err(|e| format!("{path}.trusted_proxies: {e}"))?;
+                tcp = tcp.with_trusted_proxies(tp);
+            }
             if let Some(mc) = max_connections {
                 tcp = tcp
                     .with_max_connections(Some(mc))
@@ -696,6 +769,17 @@ fn build_transport(
             if let Some(h) = opt_str(obj, "host", path)? {
                 cfg = cfg.with_host(h);
             }
+            if let Some(xff) = opt_string_vec(obj, "trusted_x_forwarded_for", path)? {
+                cfg = cfg.with_trusted_x_forwarded_for(xff);
+            }
+            if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
+                let tp = rose_core::parse_trusted_proxies(&tp_raw)
+                    .map_err(|e| format!("{path}.trusted_proxies: {e}"))?;
+                cfg = cfg.with_trusted_proxies(tp);
+            }
+            if let Some(mc) = max_connections {
+                cfg = cfg.with_max_connections(Some(mc));
+            }
             if let Some(t) = tls {
                 cfg = cfg.with_tls(t);
             } else if let Some(r) = reality {
@@ -713,6 +797,17 @@ fn build_transport(
             }
             if let Some(a) = opt_str(obj, "authority", path)? {
                 cfg = cfg.with_authority(a);
+            }
+            if let Some(xff) = opt_string_vec(obj, "trusted_x_forwarded_for", path)? {
+                cfg = cfg.with_trusted_x_forwarded_for(xff);
+            }
+            if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
+                let tp = rose_core::parse_trusted_proxies(&tp_raw)
+                    .map_err(|e| format!("{path}.trusted_proxies: {e}"))?;
+                cfg = cfg.with_trusted_proxies(tp);
+            }
+            if let Some(mc) = max_connections {
+                cfg = cfg.with_max_connections(Some(mc));
             }
             if let Some(t) = tls {
                 cfg = cfg.with_tls(t);
@@ -741,6 +836,15 @@ fn build_transport(
                     other => return Err(format!("{path}.mode: unknown xhttp mode '{other}'")),
                 };
             }
+            if let Some(xff) = opt_string_vec(obj, "trusted_x_forwarded_for", path)? {
+                cfg.trusted_x_forwarded_for = xff;
+            }
+            if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
+                cfg.trusted_proxies = tp_raw;
+            }
+            if let Some(ms) = opt_u64(obj, "max_sessions", path)? {
+                cfg.max_sessions = (ms as usize).max(1);
+            }
             cfg.tls = tls;
             cfg.reality = reality;
             if let Some(mc) = max_connections {
@@ -761,6 +865,17 @@ fn build_transport(
             if let Some(h) = opt_str(obj, "host", path)? {
                 cfg = cfg.with_host(h);
             }
+            if let Some(xff) = opt_string_vec(obj, "trusted_x_forwarded_for", path)? {
+                cfg = cfg.with_trusted_x_forwarded_for(xff);
+            }
+            if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
+                let tp = rose_core::parse_trusted_proxies(&tp_raw)
+                    .map_err(|e| format!("{path}.trusted_proxies: {e}"))?;
+                cfg = cfg.with_trusted_proxies(tp);
+            }
+            if let Some(mc) = max_connections {
+                cfg = cfg.with_max_connections(Some(mc));
+            }
             if let Some(t) = tls {
                 cfg = cfg.with_tls(t);
             } else if let Some(r) = reality {
@@ -780,6 +895,14 @@ fn build_transport(
             }
             if let Some(hosts) = opt_string_vec(obj, "hosts", path)? {
                 cfg = cfg.with_hosts(hosts);
+            }
+            if let Some(xff) = opt_string_vec(obj, "trusted_x_forwarded_for", path)? {
+                cfg = cfg.with_trusted_x_forwarded_for(xff);
+            }
+            if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
+                let tp = rose_core::parse_trusted_proxies(&tp_raw)
+                    .map_err(|e| format!("{path}.trusted_proxies: {e}"))?;
+                cfg = cfg.with_trusted_proxies(tp);
             }
             cfg.tls = tls;
             cfg.reality = reality;
@@ -911,6 +1034,18 @@ fn build_transport(
 
 fn parse_tls(val: &JsonValue, path: &str) -> ConfigResult<TlsConfig> {
     let obj = expect_object(val, path)?;
+    reject_unknown_keys(
+        obj,
+        &[
+            "cert_pem",
+            "key_pem",
+            "cert_path",
+            "key_path",
+            "alpn",
+            "server_names",
+        ],
+        path,
+    )?;
     let mut cfg = if let (Some(cert_pem), Some(key_pem)) = (
         opt_str(obj, "cert_pem", path)?,
         opt_str(obj, "key_pem", path)?,
@@ -933,6 +1068,22 @@ fn parse_tls(val: &JsonValue, path: &str) -> ConfigResult<TlsConfig> {
 
 fn parse_reality(val: &JsonValue, path: &str) -> ConfigResult<RealityConfig> {
     let obj = expect_object(val, path)?;
+    reject_unknown_keys(
+        obj,
+        &[
+            "private_key",
+            "dest",
+            "server_names",
+            "short_ids",
+            "alpn",
+            "max_time_diff_secs",
+            "min_client_ver",
+            "max_client_ver",
+            "dest_connect_timeout_secs",
+            "imitate_dest",
+        ],
+        path,
+    )?;
     let priv_key = req_str(obj, "private_key", path)?;
     let dest = parse_endpoint(req_str(obj, "dest", path)?, &format!("{path}.dest"))?;
     let mut cfg = RealityConfig::from_base64url_key(priv_key, dest)
@@ -950,6 +1101,22 @@ fn parse_reality(val: &JsonValue, path: &str) -> ConfigResult<RealityConfig> {
     }
     if let Some(diff) = opt_u64(obj, "max_time_diff_secs", path)? {
         cfg = cfg.with_max_time_diff(Duration::from_secs(diff));
+    }
+    if let Some(min_v) = opt_str(obj, "min_client_ver", path)? {
+        let ver = rose_core::reality::parse_client_ver(min_v)
+            .map_err(|e| format!("{path}.min_client_ver: {e}"))?;
+        cfg = cfg.with_min_client_ver(ver);
+    }
+    if let Some(max_v) = opt_str(obj, "max_client_ver", path)? {
+        let ver = rose_core::reality::parse_client_ver(max_v)
+            .map_err(|e| format!("{path}.max_client_ver: {e}"))?;
+        cfg = cfg.with_max_client_ver(ver);
+    }
+    if let Some(secs) = opt_u64(obj, "dest_connect_timeout_secs", path)? {
+        cfg = cfg.with_dest_connect_timeout(Some(Duration::from_secs(secs.max(1))));
+    }
+    if let Some(imitate) = opt_bool(obj, "imitate_dest", path)? {
+        cfg = cfg.with_imitate_dest(imitate);
     }
     cfg.validate().map_err(|e| format!("{path}: {e}"))?;
     Ok(cfg)
@@ -1191,20 +1358,16 @@ fn bud_config(
     path: &str,
     listen: Endpoint,
     handshake_timeout: Option<Duration>,
-    dialer_times_out: bool,
 ) -> ConfigResult<rose_bud::BudServerConfig> {
     let keys = rose_bud::ServerKeys::from_base64(req_str(obj, "private_key", path)?)
         .map_err(|e| format!("{path}.private_key: {e}"))?;
     let users = parse_bud_users(obj, path)?;
     let user_limits = users.iter().any(|user| user.send_rate_limit.is_some());
     let mut cfg = rose_bud::BudServerConfig::new(listen, keys, users);
-    // Destinations are dialled through the shared dialer. Its connect timeout
-    // (`routing.connect_timeout_secs`) applies as for every other inbound; when it has
-    // none, Bud's own (10 s) stays, so that a destination that does not answer is
-    // reported to the client instead of holding its stream for minutes.
-    if dialer_times_out {
-        cfg = cfg.with_dial_timeout(None);
-    }
+    // Destinations are dialled through the shared dialer, which always gives up by
+    // itself (`routing.connect_timeout_secs`, 15 s when not set), as for every other
+    // inbound. Bud's own dial timeout would only cut that short.
+    cfg = cfg.with_dial_timeout(None);
     if let Some(cc) = opt_str(obj, "congestion", path)? {
         cfg = cfg.with_congestion(
             cc.to_ascii_lowercase()
@@ -1273,6 +1436,7 @@ fn parse_bud_users(
     for (i, item) in arr.iter().enumerate() {
         let upath = format!("{path}.users[{i}]");
         let uobj = expect_object(item, &upath)?;
+        reject_unknown_keys(uobj, &["name", "key", "secret", "send_mbps"], &upath)?;
         let name = req_str(uobj, "name", &upath)?;
         if name.is_empty() {
             return Err(format!("{upath}.name must not be empty"));
@@ -1479,6 +1643,150 @@ fn opt_string_vec(
     }
 }
 
+fn reject_unknown_keys(
+    obj: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+    path: &str,
+) -> ConfigResult<()> {
+    for key in obj.keys() {
+        if !allowed.iter().any(|a| *a == key.as_str()) {
+            return Err(format!("{path}.{key}: unknown configuration field"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_inbound_keys(
+    obj: &BTreeMap<String, JsonValue>,
+    proto_type: &str,
+    path: &str,
+) -> ConfigResult<()> {
+    const COMMON: &[&str] = &[
+        "tag",
+        "type",
+        "listen",
+        "port",
+        "tls",
+        "reality",
+        "transport",
+        "max_connections",
+        "handshake_timeout_secs",
+    ];
+    let extra: &[&str] = match proto_type {
+        "hysteria" => &["users", "allow_anonymous", "obfs"],
+        "hysteria2" => &[
+            "users",
+            "salamander",
+            "send_bps",
+            "up_mbps",
+            "recv_bps",
+            "down_mbps",
+            "ignore_client_bandwidth",
+            "auth_timeout_secs",
+            "udp",
+        ],
+        "tuic" => &["users", "congestion_control"],
+        "bud" => &[
+            "private_key",
+            "users",
+            "congestion",
+            "max_send_mbps",
+            "recv_mbps",
+            "idle_timeout_secs",
+            "udp",
+            "zero_rtt",
+            "quic",
+        ],
+        "masque" => &["users", "allow_anonymous"],
+        "vless" | "vmess" | "anytls" | "naive" => &["users"],
+        "trojan" => &["users", "fallbacks"],
+        "shadowsocks" => &["method", "password", "users", "udp"],
+        "snell" => &[
+            "psk",
+            "version",
+            "users",
+            "obfs",
+            "mode",
+            "allow_unsafe_raw_public",
+        ],
+        "snell-v6" => &["psk", "version", "users", "mode", "allow_unsafe_raw_public"],
+        "socks" | "http" | "mixed" => &["users"],
+        "dokodemo" => &["target", "udp"],
+        _ => return Ok(()),
+    };
+    for key in obj.keys() {
+        if !COMMON.contains(&key.as_str()) && !extra.contains(&key.as_str()) {
+            return Err(format!(
+                "{path}.{key}: unknown configuration field for inbound type '{proto_type}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_transport_keys(
+    obj: &BTreeMap<String, JsonValue>,
+    kind: &str,
+    path: &str,
+) -> ConfigResult<()> {
+    let allowed: &[&str] = match kind {
+        "tcp" => &["type", "accept_proxy_protocol", "trusted_proxies"],
+        "ws" | "httpupgrade" => &["type", "path", "host", "trusted_x_forwarded_for", "trusted_proxies"],
+        "grpc" => &["type", "service_name", "authority", "trusted_x_forwarded_for", "trusted_proxies"],
+        "xhttp" => &[
+            "type",
+            "path",
+            "host",
+            "mode",
+            "trusted_x_forwarded_for",
+            "trusted_proxies",
+            "max_sessions",
+        ],
+        "h2" => &["type", "path", "hosts", "trusted_x_forwarded_for", "trusted_proxies"],
+        "quic" => &["type"],
+        "mkcp" => &["type", "security", "seed", "header", "dns_domain"],
+        "obfs" => &["type", "mode"],
+        "shadowtls" => &["type", "version", "handshake", "password", "users", "strict_mode"],
+        _ => return Ok(()),
+    };
+    reject_unknown_keys(obj, allowed, path)
+}
+
+fn is_loopback_listen(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn guard_snell_unsafe_raw(
+    mode: rose_snell::V6Mode,
+    listen_host: &str,
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+) -> ConfigResult<()> {
+    if mode == rose_snell::V6Mode::UnsafeRaw && !is_loopback_listen(listen_host) {
+        if !opt_bool(obj, "allow_unsafe_raw_public", path)?.unwrap_or(false) {
+            return Err(format!(
+                "{path}.mode: 'unsafe-raw' disables encryption and PSK authentication; bind to loopback (127.0.0.1/::1) or set 'allow_unsafe_raw_public': true to override"
+            ));
+        }
+        eprintln!(
+            "[rose] WARNING: inbound at {path} runs Snell v6 in plaintext 'unsafe-raw' mode on non-loopback address {listen_host}"
+        );
+    }
+    Ok(())
+}
+
+fn warn_if_public_open_proxy(tag: &str, proto: &str, listen_host: &str) {
+    if !is_loopback_listen(listen_host) {
+        eprintln!(
+            "[rose] WARNING: inbound '{tag}' ({proto}) has no users configured and binds non-loopback address {listen_host} (open proxy risk)"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,6 +1887,92 @@ mod tests {
             ]
         }"#;
         assert!(load_str(bad_ver).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_public_snell_unsafe_raw() {
+        // Misnamed top-level key
+        let bad_root = r#"{ "bogus": 1, "inbounds": [] }"#;
+        assert!(load_str(bad_root).is_err());
+
+        // Common typo: handshake_timeout instead of handshake_timeout_secs
+        let bad_inbound = r#"{
+            "inbounds": [
+                {
+                    "tag": "socks-typo",
+                    "type": "socks",
+                    "listen": "127.0.0.1",
+                    "port": 1080,
+                    "handshake_timeout": 5
+                }
+            ]
+        }"#;
+        assert!(load_str(bad_inbound).is_err());
+
+        // Unknown transport key
+        let bad_transport = r#"{
+            "inbounds": [
+                {
+                    "tag": "vless-typo",
+                    "type": "vless",
+                    "listen": "127.0.0.1",
+                    "port": 10001,
+                    "users": [{ "name": "alice", "uuid": "11111111-2222-3333-4444-555555555555" }],
+                    "transport": { "type": "ws", "path": "/ws", "unknown_opt": true }
+                }
+            ]
+        }"#;
+        assert!(load_str(bad_transport).is_err());
+
+        // Unknown routing key
+        let bad_routing = r#"{ "routing": { "bogus": true }, "inbounds": [] }"#;
+        assert!(load_str(bad_routing).is_err());
+
+        // Snell v6 unsafe-raw on non-loopback is rejected by default
+        let public_unsafe_raw = r#"{
+            "inbounds": [
+                {
+                    "tag": "s6-raw",
+                    "type": "snell-v6",
+                    "listen": "0.0.0.0",
+                    "port": 10006,
+                    "psk": "psk-v6-secret-key",
+                    "mode": "unsafe-raw"
+                }
+            ]
+        }"#;
+        assert!(load_str(public_unsafe_raw).is_err());
+
+        // Snell v6 unsafe-raw on loopback is allowed
+        let local_unsafe_raw = r#"{
+            "inbounds": [
+                {
+                    "tag": "s6-raw-local",
+                    "type": "snell-v6",
+                    "listen": "127.0.0.1",
+                    "port": 10006,
+                    "psk": "psk-v6-secret-key",
+                    "mode": "unsafe-raw"
+                }
+            ]
+        }"#;
+        assert!(load_str(local_unsafe_raw).is_ok());
+
+        // Explicit opt-in allows non-loopback unsafe-raw
+        let explicit_unsafe_raw = r#"{
+            "inbounds": [
+                {
+                    "tag": "s6-raw-optin",
+                    "type": "snell-v6",
+                    "listen": "0.0.0.0",
+                    "port": 10006,
+                    "psk": "psk-v6-secret-key",
+                    "mode": "unsafe-raw",
+                    "allow_unsafe_raw_public": true
+                }
+            ]
+        }"#;
+        assert!(load_str(explicit_unsafe_raw).is_ok());
     }
 
     fn bud_inbound(private_key: &str, body: &str) -> String {
@@ -1693,64 +2087,56 @@ mod tests {
     }
 
     /// The options of a Bud inbound as the server would run with them.
-    fn bud_options(body: &str, root: &str) -> rose_bud::BudServerConfig {
+    fn bud_options(body: &str) -> rose_bud::BudServerConfig {
         let private_key = rose_bud::ServerKeys::generate().secret_base64();
         let user_key = rose_bud::UserKey::generate().to_base64();
         let raw = format!(
-            r#"{{ {root} "inbound": {{ "private_key": "{private_key}", "users": [{{ "name": "alice", "key": "{user_key}" }}] {body} }} }}"#
+            r#"{{ "private_key": "{private_key}", "users": [{{ "name": "alice", "key": "{user_key}" }}] {body} }}"#
         );
         let parsed = json::parse(&raw).unwrap();
-        let root = expect_object(&parsed, "root").unwrap();
-        let inbound = expect_object(&root["inbound"], "inbound").unwrap();
-        bud_config(
-            inbound,
-            "inbound",
-            Endpoint::new("127.0.0.1", 4433),
-            None,
-            dialer_times_out(root),
-        )
-        .unwrap()
+        let inbound = expect_object(&parsed, "inbound").unwrap();
+        bud_config(inbound, "inbound", Endpoint::new("127.0.0.1", 4433), None).unwrap()
     }
 
     #[test]
     fn bud_inbound_defaults() {
-        let cfg = bud_options("", "");
+        let cfg = bud_options("");
         assert_eq!(cfg.congestion, rose_bud::CongestionControl::Bbr);
         assert_eq!(cfg.max_send_rate, None);
         assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(180));
         assert_eq!(cfg.handshake_timeout, Duration::from_secs(10));
         assert!(cfg.udp_enabled && cfg.accept_zero_rtt);
+        // The shared dialer always gives up by itself (`routing.connect_timeout_secs`,
+        // 15 s when not set), so Bud does not put a shorter limit of its own in front.
+        assert_eq!(cfg.dial_timeout, None);
 
         let cfg = bud_options(
             r#", "congestion": "Brutal", "max_send_mbps": 0.5, "idle_timeout_secs": 30"#,
-            "",
         );
         assert_eq!(cfg.congestion, rose_bud::CongestionControl::Brutal);
         assert_eq!(cfg.max_send_rate, Some(62_500));
         assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(30));
     }
 
-    /// Bud leaves the time a destination gets to the shared dialer, but only when
-    /// that dialer has a limit: a destination that never answers must not hold a
-    /// client's stream for as long as the system keeps trying.
+    /// Typing mistakes must not silently turn an option off.
     #[test]
-    fn bud_inbound_keeps_its_dial_timeout_when_the_dialer_has_none() {
-        // No `routing` block: the default dialer gives up after 15 s.
-        assert_eq!(bud_options("", "").dial_timeout, None);
-        assert_eq!(
-            bud_options("", r#""routing": { "connect_timeout_secs": 30 },"#).dial_timeout,
-            None
-        );
-        for routing in [
-            r#""routing": {},"#,
-            r#""routing": { "rules": [] },"#,
-            r#""routing": { "connect_timeout_secs": null },"#,
+    fn bud_inbound_rejects_unknown_fields() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+        for (body, expect) in [
+            (format!(r#"{users}, "congestion_control": "bbr""#), ".congestion_control: unknown"),
+            (format!(r#"{users}, "max_send_mpbs": 100"#), ".max_send_mpbs: unknown"),
+            (format!(r#"{users}, "salamander": "x""#), ".salamander: unknown"),
+            (
+                format!(r#""users": [{{ "name": "alice", "key": "{user_key}", "send_mpbs": 5 }}]"#),
+                ".users[0].send_mpbs: unknown",
+            ),
         ] {
-            assert_eq!(
-                bud_options("", routing).dial_timeout,
-                Some(Duration::from_secs(10)),
-                "{routing}"
-            );
+            let message = load_str(&bud_inbound(&private_key, &body))
+                .err()
+                .expect("config must be rejected");
+            assert!(message.contains(expect), "{body}: {message}");
         }
     }
 }

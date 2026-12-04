@@ -5,7 +5,9 @@ use crate::protocol::{
 use crate::udp::{UdpRelayMode, UdpState};
 use crate::{Error, Result};
 use rose_core::quic::quinn::{self, Connection, Endpoint as QuicEndpoint, TransportConfig};
-use rose_core::quic::{build_endpoint_config, build_server_config};
+use rose_core::quic::{
+    apply_congestion_control, build_endpoint_config, build_server_config, CongestionControl,
+};
 use rose_core::tls::TlsConfig;
 use rose_core::{with_optional_timeout, DefaultDialer, Dialer, Endpoint, SessionContext, Uuid};
 use std::collections::VecDeque;
@@ -64,6 +66,7 @@ pub struct ServerConfig {
     pub listen: Endpoint,
     pub users: Vec<TuicUser>,
     pub tls: TlsConfig,
+    pub congestion_control: CongestionControl,
     pub auth_timeout: Duration,
     pub dial_timeout: Option<Duration>,
     pub udp_idle_timeout: Duration,
@@ -76,11 +79,17 @@ impl ServerConfig {
             listen,
             users,
             tls,
+            congestion_control: CongestionControl::Bbr,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
             dial_timeout: Some(DEFAULT_DIAL_TIMEOUT),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             max_idle_timeout: DEFAULT_MAX_IDLE_TIMEOUT,
         }
+    }
+
+    pub fn with_congestion_control(mut self, cc: CongestionControl) -> Self {
+        self.congestion_control = cc;
+        self
     }
 
     pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
@@ -121,6 +130,7 @@ pub struct TuicServer<D: Dialer = DefaultDialer> {
     listen: Endpoint,
     users: Arc<RwLock<Vec<TuicUser>>>,
     tls: TlsConfig,
+    congestion_control: CongestionControl,
     auth_timeout: Duration,
     dial_timeout: Option<Duration>,
     udp_idle_timeout: Duration,
@@ -134,6 +144,7 @@ impl<D: Dialer> Clone for TuicServer<D> {
             listen: self.listen.clone(),
             users: Arc::clone(&self.users),
             tls: self.tls.clone(),
+            congestion_control: self.congestion_control,
             auth_timeout: self.auth_timeout,
             dial_timeout: self.dial_timeout,
             udp_idle_timeout: self.udp_idle_timeout,
@@ -158,6 +169,7 @@ impl<D: Dialer + 'static> TuicServer<D> {
             listen: config.listen,
             users: Arc::new(RwLock::new(config.users)),
             tls: config.tls,
+            congestion_control: config.congestion_control,
             auth_timeout: config.auth_timeout,
             dial_timeout: config.dial_timeout,
             udp_idle_timeout: config.udp_idle_timeout,
@@ -181,6 +193,7 @@ impl<D: Dialer + 'static> TuicServer<D> {
 
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        apply_congestion_control(&mut transport, self.congestion_control);
         if let Ok(idle) = self.max_idle_timeout.try_into() {
             transport.max_idle_timeout(Some(idle));
         }

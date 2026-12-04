@@ -69,7 +69,7 @@ impl Method {
     }
 
     pub fn supports_multi_user(self) -> bool {
-        matches!(self, Self::Blake3Aes128Gcm | Self::Blake3Aes256Gcm)
+        !matches!(self, Self::Blake3ChaCha20Poly1305)
     }
 
     pub fn key_len(self) -> usize {

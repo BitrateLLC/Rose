@@ -567,7 +567,7 @@ User=${RUN_USER}
 Group=${RUN_GROUP}
 WorkingDirectory=${INSTALL_DIR}
 ${cap_block}
-LimitNOFILE=65536
+LimitNOFILE=1048576
 ${exec_block}
 Restart=on-failure
 RestartSec=3s
@@ -794,9 +794,19 @@ do_install() {
 {
   "routing": {
     "connect_timeout_secs": 15,
+    "domain_strategy": "ip_if_non_match",
     "rules": [
+      { "cidr": "0.0.0.0/8", "action": "reject" },
+      { "cidr": "10.0.0.0/8", "action": "reject" },
+      { "cidr": "100.64.0.0/10", "action": "reject" },
       { "cidr": "127.0.0.0/8", "action": "reject" },
+      { "cidr": "169.254.0.0/16", "action": "reject" },
+      { "cidr": "172.16.0.0/12", "action": "reject" },
+      { "cidr": "192.168.0.0/16", "action": "reject" },
+      { "cidr": "::/128", "action": "reject" },
       { "cidr": "::1/128", "action": "reject" },
+      { "cidr": "fc00::/7", "action": "reject" },
+      { "cidr": "fe80::/10", "action": "reject" },
       { "port": 25, "action": "reject" }
     ]
   },

@@ -569,6 +569,120 @@ async fn composed_inbound_upgrade_order_shutdown_signal_and_reap_work() {
     handle.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn router_dialer_dns_aware_acl_blocks_localhost_bypass() {
+    use rose_runtime::DomainStrategy;
+
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = echo_listener.accept().await {
+            let mut b = [0u8; 4];
+            if s.read_exact(&mut b).await.is_ok() {
+                let _ = s.write_all(&b).await;
+            }
+        }
+    });
+
+    let ctx = SessionContext::default();
+    let localhost = Endpoint::new("localhost", echo_port);
+
+    // Default IpIfNonMatch rejects "localhost" when 127.0.0.0/8 is blocked.
+    let router_default = RouterDialer::default().reject(CidrRule::parse("127.0.0.0/8").unwrap());
+    assert!(matches!(
+        router_default.connect_tcp(&ctx, &localhost).await,
+        Err(rose_core::Error::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        router_default.resolve_udp(&ctx, &localhost).await,
+        Err(rose_core::Error::PolicyDenied(_))
+    ));
+
+    // IpOnDemand also rejects "localhost" against 127.0.0.0/8.
+    let router_on_demand = RouterDialer::default()
+        .with_domain_strategy(DomainStrategy::IpOnDemand)
+        .reject(CidrRule::parse("127.0.0.0/8").unwrap());
+    assert!(matches!(
+        router_on_demand.connect_tcp(&ctx, &localhost).await,
+        Err(rose_core::Error::PolicyDenied(_))
+    ));
+
+    // AsIs skips DNS resolution and allows "localhost" through to the echo listener.
+    let router_as_is = RouterDialer::default()
+        .with_domain_strategy(DomainStrategy::AsIs)
+        .reject(CidrRule::parse("127.0.0.0/8").unwrap());
+    let mut s = router_as_is.connect_tcp(&ctx, &localhost).await.unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    s.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+    echo_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_transport_parses_proxy_protocol_v1_and_v2() {
+    struct PeerEchoProtocol;
+    impl StreamProtocol for PeerEchoProtocol {
+        fn protocol_name(&self) -> &'static str {
+            "peer-echo"
+        }
+        fn serve_stream<'a>(
+            &'a self,
+            mut stream: BoxedStream,
+            meta: StreamMeta,
+        ) -> BoxFuture<'a, rose_runtime::Result<()>> {
+            Box::pin(async move {
+                let mut payload = [0u8; 4];
+                stream.read_exact(&mut payload).await?;
+                let peer_str = meta
+                    .peer_addr
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "none".into());
+                let resp = format!("{peer_str}:{}", std::str::from_utf8(&payload).unwrap());
+                stream.write_all(resp.as_bytes()).await?;
+                stream.shutdown().await?;
+                Ok(())
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let transport = Arc::new(TcpTransport::from_listener(listener).with_accept_proxy_protocol(true));
+    let inbound = ComposedInbound::new(
+        "pp-test",
+        transport,
+        Arc::new(PeerEchoProtocol),
+    );
+    let handle = Runtime::new().with_inbound(inbound).unwrap().start();
+
+    // 1. PROXY protocol v1
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(b"PROXY TCP4 203.0.113.5 198.51.100.1 54321 443\r\nPING")
+        .await
+        .unwrap();
+    let mut r1 = String::new();
+    c1.read_to_string(&mut r1).await.unwrap();
+    assert_eq!(r1, "203.0.113.5:54321:PING");
+
+    // 2. PROXY protocol v2 (IPv4 TCP)
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    let mut v2 = Vec::new();
+    v2.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+    v2.extend_from_slice(&[0x21, 0x11, 0x00, 0x0c]);
+    v2.extend_from_slice(&[198, 51, 100, 77]); // src ip
+    v2.extend_from_slice(&[127, 0, 0, 1]); // dst ip
+    v2.extend_from_slice(&44444u16.to_be_bytes()); // src port
+    v2.extend_from_slice(&443u16.to_be_bytes()); // dst port
+    v2.extend_from_slice(b"PONG");
+    c2.write_all(&v2).await.unwrap();
+    let mut r2 = String::new();
+    c2.read_to_string(&mut r2).await.unwrap();
+    assert_eq!(r2, "198.51.100.77:44444:PONG");
+
+    handle.shutdown().await.unwrap();
+}
+
 #[cfg(feature = "bud")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bud_inbound_uses_shared_dialer_and_tells_clients_about_shutdown() {

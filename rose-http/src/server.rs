@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -252,6 +252,7 @@ impl HttpProxyServer {
         client: TcpStream,
         permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<()> {
+        rose_core::configure_tcp_stream(&client);
         let peer = client.peer_addr().ok();
         #[cfg(feature = "tls")]
         if let Some(tls_cfg) = &self.state.tls {
@@ -446,10 +447,13 @@ async fn handle_request(
         tokio::spawn(async move {
             let _hold_permit = permit;
             if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                let mut io = TokioIo::new(upgraded);
-                let mut target = target;
-                let _ = tokio::io::copy_bidirectional(&mut io, &mut target).await;
-                let _ = target.shutdown().await;
+                let io = TokioIo::new(upgraded);
+                let _ = rose_core::relay_bidirectional_with_timeouts(
+                    io,
+                    target,
+                    rose_core::RelayTimeouts::default(),
+                )
+                .await;
             }
         });
         return plain_response(StatusCode::OK, "");

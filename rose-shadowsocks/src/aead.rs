@@ -6,37 +6,109 @@ use crate::{Destination, Error, Result};
 use rose_core::address::{
     decode_socks5_destination, encode_socks5_destination, read_socks5_destination,
 };
+use rose_core::BehaviorSeedDrainer;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub(crate) const MAX_CHUNK_PAYLOAD: usize = 0x3fff;
 
-/// Reads a classic Shadowsocks AEAD (SIP004) TCP handshake:
-/// `salt + AEAD-chunked(SOCKS5_Addr + early_data)`.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassicAeadUser {
+    pub name: Option<String>,
+    pub master_key: Vec<u8>,
+}
+
+pub(crate) struct AcceptedAeadTcp {
+    pub destination: Destination,
+    pub user_name: Option<String>,
+    pub master_key: Vec<u8>,
+}
+
+/// Reads a classic Shadowsocks AEAD (SIP004) TCP handshake (single-user or
+/// multi-user trial-decrypt): `salt + AEAD-chunked(SOCKS5_Addr + early_data)`.
 pub(crate) async fn accept_tcp<R: AsyncRead + Unpin>(
     mut reader: R,
     method: Method,
-    master_key: &[u8],
+    candidates: &[ClassicAeadUser],
     salt_filter: &SaltReplayFilter,
-) -> Result<(Destination, AeadStreamReader<R>)> {
+    behavior_seed: Option<u64>,
+    drain_timeout: Option<Duration>,
+) -> Result<(AcceptedAeadTcp, AeadStreamReader<R>)> {
     let salt_len = method.salt_len();
     let mut salt = vec![0u8; salt_len];
     reader.read_exact(&mut salt).await?;
     if !salt_filter.check(&salt) {
+        if let Some(seed) = behavior_seed {
+            let mut drainer = BehaviorSeedDrainer::new(seed);
+            drainer.acknowledge(salt_len);
+            drainer.drain(&mut reader, drain_timeout).await;
+        }
         return Err(Error::ReplayDetected);
     }
 
-    let subkey = derive_aead_subkey(master_key, &salt, method.key_len());
-    let cipher = AeadCipher::new(method, &subkey)?;
-    let mut stream_reader = AeadStreamReader::new(reader, cipher);
+    let mut enc_len = [0u8; 2 + AEAD_TAG_LEN];
+    reader.read_exact(&mut enc_len).await?;
+
+    let mut matched: Option<(Option<String>, Vec<u8>, AeadCipher, usize)> = None;
+    let zero_nonce = [0u8; NONCE_LEN];
+    for user in candidates {
+        let subkey = derive_aead_subkey(&user.master_key, &salt, method.key_len());
+        let cipher = AeadCipher::new(method, &subkey)?;
+        let mut trial = enc_len.to_vec();
+        if cipher.decrypt_in_place(&zero_nonce, &mut trial).is_ok() {
+            let raw_len = u16::from_be_bytes([trial[0], trial[1]]) as usize;
+            if (1..=MAX_CHUNK_PAYLOAD).contains(&raw_len) {
+                matched = Some((user.name.clone(), user.master_key.clone(), cipher, raw_len));
+                break;
+            }
+        }
+    }
+
+    let Some((user_name, master_key, cipher, first_payload_len)) = matched else {
+        if let Some(seed) = behavior_seed {
+            let mut drainer = BehaviorSeedDrainer::new(seed);
+            drainer.acknowledge(salt_len + enc_len.len());
+            drainer.drain(&mut reader, drain_timeout).await;
+        }
+        return Err(Error::Crypto);
+    };
+
+    let mut nonce = [0u8; NONCE_LEN];
+    increment_nonce_le(&mut nonce);
+    let mut stream_reader =
+        AeadStreamReader::from_first_length(reader, cipher, nonce, first_payload_len);
+
     // Authenticate and parse the first AEAD chunk before recording the salt.
-    let destination = read_socks5_destination(&mut stream_reader).await?;
+    let destination = match read_socks5_destination(&mut stream_reader).await {
+        Ok(dest) => dest,
+        Err(err) => {
+            if let Some(seed) = behavior_seed {
+                let mut drainer = BehaviorSeedDrainer::new(seed);
+                drainer.acknowledge(salt_len + enc_len.len() + stream_reader.bytes_read);
+                drainer.drain(&mut stream_reader.inner, drain_timeout).await;
+            }
+            return Err(err.into());
+        }
+    };
     if !salt_filter.add_if_absent(&salt) {
+        if let Some(seed) = behavior_seed {
+            let mut drainer = BehaviorSeedDrainer::new(seed);
+            drainer.acknowledge(salt_len + enc_len.len() + stream_reader.bytes_read);
+            drainer.drain(&mut stream_reader.inner, drain_timeout).await;
+        }
         return Err(Error::ReplayDetected);
     }
-    Ok((destination, stream_reader))
+    Ok((
+        AcceptedAeadTcp {
+            destination,
+            user_name,
+            master_key,
+        },
+        stream_reader,
+    ))
 }
 
 enum ReadState {
@@ -51,10 +123,12 @@ pub(crate) struct AeadStreamReader<R: AsyncRead + Unpin> {
     state: ReadState,
     plain: Vec<u8>,
     plain_pos: usize,
+    bytes_read: usize,
     eof: bool,
 }
 
 impl<R: AsyncRead + Unpin> AeadStreamReader<R> {
+    #[cfg(test)]
     pub(crate) fn new(inner: R, cipher: AeadCipher) -> Self {
         Self {
             inner,
@@ -66,6 +140,28 @@ impl<R: AsyncRead + Unpin> AeadStreamReader<R> {
             },
             plain: Vec::new(),
             plain_pos: 0,
+            bytes_read: 0,
+            eof: false,
+        }
+    }
+
+    pub(crate) fn from_first_length(
+        inner: R,
+        cipher: AeadCipher,
+        nonce: [u8; NONCE_LEN],
+        first_payload_len: usize,
+    ) -> Self {
+        Self {
+            inner,
+            cipher,
+            nonce,
+            state: ReadState::Payload {
+                buf: vec![0u8; first_payload_len + AEAD_TAG_LEN],
+                pos: 0,
+            },
+            plain: Vec::new(),
+            plain_pos: 0,
+            bytes_read: 0,
             eof: false,
         }
     }
@@ -116,6 +212,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for AeadStreamReader<R> {
                                     )));
                                 }
                                 *pos += n;
+                                this.bytes_read = this.bytes_read.saturating_add(n);
                             }
                         }
                     }
@@ -152,6 +249,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for AeadStreamReader<R> {
                                     )));
                                 }
                                 *pos += n;
+                                this.bytes_read = this.bytes_read.saturating_add(n);
                             }
                         }
                     }
@@ -282,6 +380,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
 }
 
 /// Decodes one classic Shadowsocks AEAD UDP packet (`salt + AEAD(SOCKS5_Addr + payload)`).
+#[cfg(test)]
 pub(crate) fn decode_udp_packet(
     method: Method,
     master_key: &[u8],
@@ -298,6 +397,59 @@ pub(crate) fn decode_udp_packet(
     cipher.decrypt_in_place(&[0u8; NONCE_LEN], &mut body)?;
     let (dest, rest) = decode_socks5_destination(&body)?;
     Ok((dest, rest.to_vec()))
+}
+
+/// Decodes one classic Shadowsocks AEAD UDP packet (`salt + AEAD(SOCKS5_Addr + payload)`)
+/// using an optional cached per-peer key hint followed by trial decryption across `candidates`.
+pub(crate) fn decode_udp_packet_multi(
+    method: Method,
+    candidates: &[ClassicAeadUser],
+    hint: Option<&ClassicAeadUser>,
+    packet: &[u8],
+) -> Result<(Destination, Vec<u8>, Option<String>, Vec<u8>)> {
+    let salt_len = method.salt_len();
+    if packet.len() <= salt_len + AEAD_TAG_LEN {
+        return Err(Error::InvalidPacket);
+    }
+    let salt = &packet[..salt_len];
+
+    // Only trust the cached hint if its master_key is still present in the live
+    // `candidates` snapshot (prevents revoked users from bypassing `update_users`),
+    // and always use the latest candidate `name`.
+    let active_hint = hint.and_then(|h| candidates.iter().find(|u| u.master_key == h.master_key));
+
+    if let Some(h) = active_hint {
+        let subkey = derive_aead_subkey(&h.master_key, salt, method.key_len());
+        if let Ok(cipher) = AeadCipher::new(method, &subkey) {
+            let mut body = packet[salt_len..].to_vec();
+            if cipher.decrypt_in_place(&[0u8; NONCE_LEN], &mut body).is_ok()
+                && let Ok((dest, rest)) = decode_socks5_destination(&body)
+            {
+                return Ok((dest, rest.to_vec(), h.name.clone(), h.master_key.clone()));
+            }
+        }
+    }
+
+    for user in candidates {
+        if let Some(h) = active_hint
+            && h.master_key == user.master_key
+        {
+            continue;
+        }
+        let subkey = derive_aead_subkey(&user.master_key, salt, method.key_len());
+        let cipher = AeadCipher::new(method, &subkey)?;
+        let mut body = packet[salt_len..].to_vec();
+        if cipher.decrypt_in_place(&[0u8; NONCE_LEN], &mut body).is_ok() {
+            let (dest, rest) = decode_socks5_destination(&body)?;
+            return Ok((
+                dest,
+                rest.to_vec(),
+                user.name.clone(),
+                user.master_key.clone(),
+            ));
+        }
+    }
+    Err(Error::Crypto)
 }
 
 /// Encodes one classic Shadowsocks AEAD UDP packet (`salt + AEAD(SOCKS5_Addr + payload)`).

@@ -7,11 +7,9 @@ use crate::{Error, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
 use rose_core::address::decode_v2ray_destination;
-use rose_core::{Destination, Uuid};
+use rose_core::{Destination, GenerationalReplayFilter, Uuid};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[cfg(test)]
@@ -110,38 +108,35 @@ impl RequestHeader {
     }
 }
 
-/// Tracks recently seen VMess AEAD `AuthID`s to prevent replay attacks within
-/// the timestamp validity window.
+/// Tracks recently seen VMess AEAD `AuthID`s in O(1) amortized time and
+/// bounded memory to prevent replay attacks within the timestamp window.
 pub(crate) struct ReplayGuard {
-    seen: Mutex<HashMap<[u8; 16], Instant>>,
-    window: Duration,
+    filter: GenerationalReplayFilter<[u8; 16]>,
 }
+
+const MAX_REPLAY_ENTRIES_PER_GEN: usize = 100_000;
 
 impl ReplayGuard {
     pub fn new(max_time_diff: Duration) -> Self {
-        let window = max_time_diff.saturating_mul(2).max(Duration::from_secs(60));
+        // VMess accepts timestamps in [now - max_time_diff, now + max_time_diff]
+        // (total span = 2 * max_time_diff). GenerationalReplayFilter retains an
+        // entry for at least 1 generation interval; add +2s slack for second-level
+        // timestamp truncation at the boundary.
+        let generation_window = max_time_diff
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(2))
+            .max(Duration::from_secs(60));
         Self {
-            seen: Mutex::new(HashMap::new()),
-            window,
+            filter: GenerationalReplayFilter::new(generation_window, MAX_REPLAY_ENTRIES_PER_GEN),
         }
     }
 
     pub fn check_and_insert(&self, auth_id: [u8; 16]) -> Result<()> {
-        let mut guard = self
-            .seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        if guard.len() >= 1024 {
-            guard.retain(|_, seen_at| now.saturating_duration_since(*seen_at) <= self.window);
+        if self.filter.check_and_insert(auth_id) {
+            Ok(())
+        } else {
+            Err(Error::ReplayDetected)
         }
-        if let Some(&seen_at) = guard.get(&auth_id) {
-            if now.saturating_duration_since(seen_at) <= self.window {
-                return Err(Error::ReplayDetected);
-            }
-        }
-        guard.insert(auth_id, now);
-        Ok(())
     }
 }
 
@@ -174,12 +169,12 @@ pub(crate) async fn read_aead_request_at<R: AsyncRead + Unpin>(
     let enc_len = &prefix[16..34];
     let nonce = &prefix[34..42];
 
-    let max_skew = max_time_diff.as_secs() as i64;
+    let max_skew = max_time_diff.as_secs();
     let matched_user = users
         .iter()
         .find(|u| {
             open_auth_id(&u.auth_id_key, &auth_id)
-                .is_some_and(|ts| (now_unix - ts).abs() <= max_skew)
+                .is_some_and(|ts| now_unix.abs_diff(ts) <= max_skew)
         })
         .ok_or(Error::AuthenticationFailed)?;
 

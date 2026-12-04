@@ -2,9 +2,12 @@ use crate::padding::PaddingScheme;
 use crate::protocol::{constant_time_eq, hash_password, read_auth_hash, read_auth_padding0};
 use crate::session::{run_session, SessionConfig};
 use crate::{Error, Result};
-use rose_core::reality::{server_handshake as reality_handshake, HandshakeOutcome, RealityConfig};
+use rose_core::reality::{
+    server_handshake_with_timeout as reality_handshake_with_timeout, HandshakeOutcome,
+    RealityConfig,
+};
 use rose_core::tls::{server_handshake as tls_handshake, TlsConfig};
-use rose_core::{with_optional_timeout, DefaultDialer, Dialer, Endpoint};
+use rose_core::{configure_tcp_stream, with_optional_timeout, DefaultDialer, Dialer, Endpoint};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -250,7 +253,7 @@ impl<D: Dialer + 'static> AnyTlsServer<D> {
 
     /// Handles a single accepted TCP connection, applying TLS or REALITY if configured.
     pub async fn serve_connection(&self, stream: TcpStream) -> Result<()> {
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
         let peer_addr = stream.peer_addr()?;
         match &self.security {
             SecurityMode::Plain => {
@@ -267,11 +270,9 @@ impl<D: Dialer + 'static> AnyTlsServer<D> {
                 self.serve_stream(peer_addr, reader, writer).await
             }
             SecurityMode::Reality(reality_cfg) => {
-                let outcome = with_optional_timeout(
-                    self.handshake_timeout,
-                    reality_handshake(stream, reality_cfg),
-                )
-                .await?;
+                let outcome =
+                    reality_handshake_with_timeout(stream, reality_cfg, self.handshake_timeout)
+                        .await?;
                 match outcome {
                     HandshakeOutcome::Authenticated(tls_stream) => {
                         let (reader, writer) = tls_stream.split();

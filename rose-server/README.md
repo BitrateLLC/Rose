@@ -88,7 +88,7 @@ rose bud pubkey <server-private-key>   # the public key again, from a private ke
 | `zero_rtt` | Accept requests sent with the first datagram (default `true`). With `false`, what a client sent in its first flight is refused; clients send it again by themselves once the handshake is done, at the cost of a round trip (`--no-zero-rtt` on the client avoids the wasted first attempt). |
 | `quic` | Advice to clients on QUIC flows to port 443 inside the tunnel: `auto` (default), `block` or `tunnel`. |
 
-A `tls`, `reality` or `transport` block is rejected. Destinations are dialled through the shared `routing` rules like for every other inbound, and get the time `routing.connect_timeout_secs` allows; when a `routing` block sets none, Bud gives a destination 10 s.
+A `tls`, `reality` or `transport` block is rejected. Destinations are dialled through the shared `routing` rules like for every other inbound, and get the time `routing.connect_timeout_secs` allows (15 s when it is not set). Unknown fields of the inbound or of a user are rejected.
 
 The same binary is the client, a local SOCKS5 server (CONNECT and UDP ASSOCIATE):
 

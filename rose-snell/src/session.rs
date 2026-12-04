@@ -8,7 +8,14 @@ use crate::{Dialer, Error, Result, SessionContext};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const UPLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(2);
+const DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) trait InboundRecords: Send {
     fn next_record(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
@@ -39,7 +46,7 @@ pub(crate) async fn serve<R, W>(
     mut writer: W,
     mut initial_record: Option<Vec<u8>>,
     users: &UserStore,
-    dialer: &dyn Dialer,
+    dialer: Arc<dyn Dialer>,
     version: ProtocolVersion,
     max_packet: usize,
 ) -> Result<()>
@@ -52,15 +59,17 @@ where
     loop {
         let record = match initial_record.take() {
             Some(record) => record,
-            None => match reader.next_record().await? {
-                Some(record) => record,
-                None => {
+            None => match tokio::time::timeout(IDLE_TIMEOUT, reader.next_record()).await {
+                Ok(Ok(Some(record))) => record,
+                Ok(Ok(None)) => {
                     return if !first {
                         Ok(())
                     } else {
                         Err(Error::InvalidRequest)
                     };
                 }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Ok(()),
             },
         };
         first = false;
@@ -124,17 +133,32 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
     version: ProtocolVersion,
 ) -> Result<bool> {
     let (mut target_read, mut target_write) = target.into_split();
+    let epoch = Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    let touch = || {
+        last_activity_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    };
+
     let aborted = {
-        let upload_fut = copy_upload(reader, early, &mut target_write, reusable);
-        let download_fut = copy_download(&mut target_read, writer, reusable, version);
+        let upload_fut = copy_upload(reader, early, &mut target_write, reusable, &touch);
+        let download_fut = copy_download(&mut target_read, writer, reusable, version, &touch);
         tokio::pin!(upload_fut);
         tokio::pin!(download_fut);
 
         let mut upload_done = false;
         let mut download_outcome: Option<DownloadOutcome> = None;
         let mut server_aborted = false;
+        let mut half_close_deadline: Option<tokio::time::Instant> = None;
 
         loop {
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            let idle_rem = IDLE_TIMEOUT.saturating_sub(Duration::from_millis(now_ms.saturating_sub(last_ms)));
+            let sleep_until = match half_close_deadline {
+                Some(dl) => dl.min(tokio::time::Instant::now() + idle_rem),
+                None => tokio::time::Instant::now() + idle_rem,
+            };
+
             tokio::select! {
                 res = &mut upload_fut, if !upload_done => {
                     res?;
@@ -142,6 +166,7 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
                     if download_outcome.is_some() {
                         break;
                     }
+                    half_close_deadline = Some(tokio::time::Instant::now() + DOWNLINK_ONLY_TIMEOUT);
                 }
                 res = &mut download_fut, if download_outcome.is_none() => {
                     let outcome = res?;
@@ -151,6 +176,20 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
                     }
                     download_outcome = Some(outcome);
                     if upload_done {
+                        break;
+                    }
+                    half_close_deadline = Some(tokio::time::Instant::now() + UPLINK_ONLY_TIMEOUT);
+                }
+                _ = tokio::time::sleep_until(sleep_until) => {
+                    let cur_ms = epoch.elapsed().as_millis() as u64;
+                    let cur_last = last_activity_ms.load(Ordering::Relaxed);
+                    let timed_out_idle =
+                        Duration::from_millis(cur_ms.saturating_sub(cur_last)) >= IDLE_TIMEOUT;
+                    let timed_out_half = half_close_deadline
+                        .is_some_and(|dl| tokio::time::Instant::now() >= dl);
+                    if timed_out_idle || timed_out_half {
+                        // Timed out waiting on a silent/half-closed peer: do not reuse this tunnel.
+                        server_aborted = true;
                         break;
                     }
                 }
@@ -165,16 +204,18 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
     Ok(reusable && reader.logical_eof() && !reader.transport_ended())
 }
 
-async fn copy_upload<R: InboundRecords>(
+async fn copy_upload<R: InboundRecords, F: Fn()>(
     reader: &mut R,
     early: &[u8],
     target_write: &mut rose_core::MeteredWriteHalf,
     reusable: bool,
+    touch: &F,
 ) -> Result<()> {
     let mut draining = false;
     let mut discarded = 0usize;
 
     if !early.is_empty() {
+        touch();
         if let Err(error) = target_write.write_all(early).await {
             if reusable {
                 draining = true;
@@ -189,6 +230,7 @@ async fn copy_upload<R: InboundRecords>(
     }
 
     while let Some(chunk) = reader.next_record().await? {
+        touch();
         if draining {
             discarded += chunk.len();
             if discarded >= WAITING_DISCARD_LIMIT {
@@ -220,11 +262,12 @@ async fn copy_upload<R: InboundRecords>(
     Ok(())
 }
 
-async fn copy_download<W: OutboundRecords>(
+async fn copy_download<W: OutboundRecords, F: Fn()>(
     target_read: &mut rose_core::MeteredReadHalf,
     writer: &mut W,
     reusable: bool,
     version: ProtocolVersion,
+    touch: &F,
 ) -> Result<DownloadOutcome> {
     let mut buffer = [0u8; 16 * 1024];
     let mut reply_written = false;
@@ -233,6 +276,7 @@ async fn copy_download<W: OutboundRecords>(
         if count == 0 {
             break;
         }
+        touch();
         if !reply_written {
             let mut first = Vec::with_capacity(1 + count);
             first.push(REPLY_TUNNEL);

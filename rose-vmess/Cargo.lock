@@ -613,6 +613,7 @@ dependencies = [
  "rand_core",
  "rsa",
  "sha2",
+ "socket2",
  "thiserror",
  "tokio",
  "x25519-dalek",

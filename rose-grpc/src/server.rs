@@ -7,10 +7,16 @@ use hyper::server::conn::http2::Builder as Http2Builder;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 #[cfg(feature = "tls")]
-use rose_core::reality::{server_handshake as reality_handshake, HandshakeOutcome, RealityConfig};
+use rose_core::reality::{
+    server_handshake_with_timeout as reality_handshake_with_timeout, HandshakeOutcome,
+    RealityConfig,
+};
 #[cfg(feature = "tls")]
 use rose_core::tls::{server_handshake as tls_handshake, TlsConfig};
-use rose_core::{with_optional_timeout, Endpoint};
+use rose_core::{
+    configure_tcp_stream, extract_trusted_xff_multi, with_optional_timeout, Endpoint,
+    TrustedProxyNet,
+};
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -19,6 +25,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -50,6 +57,12 @@ pub struct ServerConfig {
     pub handshake_timeout: Option<Duration>,
     pub max_message_size: usize,
     pub max_concurrent_streams: u32,
+    /// Optional concurrent TCP connection cap for `serve_with` / `serve_listener_with`.
+    pub max_connections: Option<usize>,
+    /// Header names whose presence authorizes trusting `X-Forwarded-For` for peer IP.
+    pub trusted_x_forwarded_for: Vec<String>,
+    /// Optional trusted reverse-proxy CIDRs allowed to supply forwarding headers.
+    pub trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl ServerConfig {
@@ -64,7 +77,25 @@ impl ServerConfig {
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            max_connections: None,
+            trusted_x_forwarded_for: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
+    }
+
+    pub fn with_max_connections(mut self, limit: Option<usize>) -> Self {
+        self.max_connections = limit.map(|n| n.max(1));
+        self
+    }
+
+    pub fn with_trusted_x_forwarded_for(mut self, headers: Vec<String>) -> Self {
+        self.trusted_x_forwarded_for = headers;
+        self
+    }
+
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = proxies;
+        self
     }
 
     pub fn with_service_name(mut self, service_name: impl Into<String>) -> Self {
@@ -138,6 +169,9 @@ pub struct GrpcServer {
     handshake_timeout: Option<Duration>,
     max_message_size: usize,
     max_concurrent_streams: u32,
+    limiter: Option<Arc<Semaphore>>,
+    trusted_x_forwarded_for: Vec<String>,
+    trusted_proxies: Vec<TrustedProxyNet>,
 }
 
 impl GrpcServer {
@@ -153,6 +187,11 @@ impl GrpcServer {
             handshake_timeout: config.handshake_timeout,
             max_message_size: config.max_message_size.max(1024),
             max_concurrent_streams: config.max_concurrent_streams.max(1),
+            limiter: config
+                .max_connections
+                .map(|limit| Arc::new(Semaphore::new(limit.max(1)))),
+            trusted_x_forwarded_for: config.trusted_x_forwarded_for,
+            trusted_proxies: config.trusted_proxies,
         }
     }
 
@@ -182,9 +221,19 @@ impl GrpcServer {
     {
         let handler = Arc::new(handler);
         loop {
+            let permit = match &self.limiter {
+                Some(sem) => Some(
+                    sem.clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| std::io::Error::other("connection limiter closed"))?,
+                ),
+                None => None,
+            };
             let (stream, _) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(_) => {
+                    drop(permit);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -192,6 +241,7 @@ impl GrpcServer {
             let server = self.clone();
             let h = Arc::clone(&handler);
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = server.serve_connection_arc(stream, h).await;
             });
         }
@@ -211,7 +261,7 @@ impl GrpcServer {
         F: Fn(SocketAddr, GrpcStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
         let peer_addr = stream.peer_addr()?;
         match &self.security {
             SecurityMode::Plain => self.serve_io_arc(peer_addr, stream, handler).await,
@@ -224,11 +274,9 @@ impl GrpcServer {
             }
             #[cfg(feature = "tls")]
             SecurityMode::Reality(reality_cfg) => {
-                let outcome = with_optional_timeout(
-                    self.handshake_timeout,
-                    reality_handshake(stream, reality_cfg),
-                )
-                .await?;
+                let outcome =
+                    reality_handshake_with_timeout(stream, reality_cfg, self.handshake_timeout)
+                        .await?;
                 match outcome {
                     HandshakeOutcome::Authenticated(tls) => {
                         self.serve_io_arc(peer_addr, tls, handler).await
@@ -349,9 +397,24 @@ impl GrpcServer {
             return error_response(StatusCode::NOT_FOUND);
         };
 
+        let effective_peer = extract_trusted_xff_multi(
+            peer_addr.ip(),
+            &self.trusted_x_forwarded_for,
+            &self.trusted_proxies,
+            |name| {
+                req.headers()
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect()
+            },
+        )
+        .map(|ip| SocketAddr::new(ip, peer_addr.port()))
+        .unwrap_or(peer_addr);
+
         let (grpc_stream, body) = spawn_grpc_stream(req.into_body(), mode, self.max_message_size);
         tokio::spawn(async move {
-            handler(peer_addr, grpc_stream).await;
+            handler(effective_peer, grpc_stream).await;
         });
 
         Response::builder()

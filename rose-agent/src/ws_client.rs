@@ -23,6 +23,7 @@ const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_LEN: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Configuration for [`WsPanelProvider`].
@@ -91,6 +92,16 @@ impl WsPanelProvider {
                     let _ = build_tls_client_config(None, false)?;
                 }
             }
+        } else if !parsed.use_tls && !is_loopback_host(&parsed.host) {
+            eprintln!(
+                "rose-agent: WARNING: panel_url '{}' uses plaintext ws:// over a non-loopback host; Bearer token, user credentials, and node configs will be transmitted unencrypted. Use wss:// in production.",
+                config.url
+            );
+        } else if parsed.use_tls && config.insecure_skip_verify && !is_loopback_host(&parsed.host) {
+            eprintln!(
+                "rose-agent: WARNING: insecure_skip_verify is enabled for non-loopback panel '{}'; TLS certificate verification is disabled.",
+                config.url
+            );
         }
         Ok(Self { config })
     }
@@ -310,6 +321,16 @@ async fn handle_ws_message(
             LoopAction::Continue
         }
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 struct ParsedWsUrl {
@@ -579,7 +600,7 @@ impl WsConnection {
                 ]);
                 offset += 8;
             }
-            if len as usize > MAX_FRAME_LEN
+            if len > MAX_FRAME_LEN as u64
                 || self.frag_buf.len().saturating_add(len as usize) > MAX_FRAME_LEN
             {
                 return Err(Error::WebSocket("frame exceeds 16 MiB limit".into()));
@@ -683,7 +704,9 @@ impl WsConnection {
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
         }
-        self.io.write_all_flush(&frame).await
+        tokio::time::timeout(WS_WRITE_TIMEOUT, self.io.write_all_flush(&frame))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket write timed out"))?
     }
 }
 
@@ -693,7 +716,7 @@ async fn connect_ws(
     tls_cfg: Option<Arc<ClientConfig>>,
 ) -> Result<WsConnection> {
     let tcp = TcpStream::connect((url.host.as_str(), url.port)).await?;
-    let _ = tcp.set_nodelay(true);
+    rose_core::configure_tcp_stream(&tcp);
 
     let mut io = match tls_cfg {
         Some(client_cfg) => {

@@ -751,3 +751,99 @@ async fn security_regressions_unauth_udp_dos_user_lock_salt_pollution_and_length
         udp_task.abort();
     }
 }
+
+
+#[tokio::test]
+async fn classic_aead_multi_user_tcp_and_udp_and_update_users() {
+    let method = Method::Aes256Gcm;
+    let server = ShadowsocksServer::new(
+        ServerConfig::new(Endpoint::new("127.0.0.1", 0), method, "").with_users(vec![
+            ShadowsocksUser::new("alice-secret").with_name("alice"),
+            ShadowsocksUser::new("bob-secret").with_name("bob"),
+        ]),
+    )
+    .unwrap();
+
+    // 1. Bob connects via TCP
+    let (echo_addr, echo_task) = spawn_tcp_echo(b"ss-multi:").await;
+    let (mut client, peer) = spawn_tcp_pair().await;
+    let srv = server.clone();
+    let h = tokio::spawn(async move { srv.serve_tcp_connection(peer).await });
+
+    let bob_key = evp_bytes_to_key(b"bob-secret", method.key_len());
+    let salt = [0x44u8; 32];
+    let subkey = derive_aead_subkey(&bob_key, &salt, method.key_len());
+    let cipher = AeadCipher::new(method, &subkey).unwrap();
+    let mut nonce = [0u8; NONCE_LEN];
+    let mut payload = Vec::new();
+    encode_socks5_destination(&Destination::from(echo_addr), &mut payload).unwrap();
+    payload.extend_from_slice(b"hello-bob");
+    let mut len_block = (payload.len() as u16).to_be_bytes().to_vec();
+    cipher.encrypt_in_place(&nonce, &mut len_block).unwrap();
+    increment_nonce_le(&mut nonce);
+    cipher.encrypt_in_place(&nonce, &mut payload).unwrap();
+
+    client.write_all(&salt).await.unwrap();
+    client.write_all(&len_block).await.unwrap();
+    client.write_all(&payload).await.unwrap();
+    client.shutdown().await.unwrap();
+
+    // Read server response
+    let mut srv_salt = [0u8; 32];
+    client.read_exact(&mut srv_salt).await.unwrap();
+    let rsub = derive_aead_subkey(&bob_key, &srv_salt, method.key_len());
+    let rcipher = AeadCipher::new(method, &rsub).unwrap();
+    let mut rnonce = [0u8; NONCE_LEN];
+    let mut rlen = vec![0u8; 2 + AEAD_TAG_LEN];
+    client.read_exact(&mut rlen).await.unwrap();
+    rcipher.decrypt_in_place(&rnonce, &mut rlen).unwrap();
+    increment_nonce_le(&mut rnonce);
+    let n = u16::from_be_bytes([rlen[0], rlen[1]]) as usize;
+    let mut rbody = vec![0u8; n + AEAD_TAG_LEN];
+    client.read_exact(&mut rbody).await.unwrap();
+    rcipher.decrypt_in_place(&rnonce, &mut rbody).unwrap();
+    assert_eq!(rbody, b"ss-multi:hello-bob");
+    echo_task.await.unwrap();
+    h.await.unwrap().unwrap();
+
+    // 2. Hot-reload users and verify Charlie via UDP
+    server
+        .update_users(vec![
+            ShadowsocksUser::new("charlie-secret").with_name("charlie"),
+        ])
+        .unwrap();
+    let charlie_key = evp_bytes_to_key(b"charlie-secret", method.key_len());
+    let (udp_echo_addr, udp_echo) = spawn_udp_echo(b"u:").await;
+    let ss_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ss_udp_addr = ss_udp.local_addr().unwrap();
+    let srv_udp = server.clone();
+    let udp_task = tokio::spawn(async move {
+        let _ = srv_udp.serve_udp_socket(ss_udp).await;
+    });
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let req = aead::encode_udp_packet(
+        method,
+        &charlie_key,
+        &Destination::from(udp_echo_addr),
+        b"ping-charlie",
+    )
+    .unwrap();
+    client_udp.send_to(&req, ss_udp_addr).await.unwrap();
+    let mut rbuf = [0u8; 2048];
+    let (rn, _) = client_udp.recv_from(&mut rbuf).await.unwrap();
+    let (_, reply, _, _) = aead::decode_udp_packet_multi(
+        method,
+        &[crate::aead::ClassicAeadUser {
+            name: Some("charlie".into()),
+            master_key: charlie_key,
+        }],
+        None,
+        &rbuf[..rn],
+    )
+    .unwrap();
+    assert_eq!(reply, b"u:ping-charlie");
+
+    udp_echo.await.unwrap();
+    udp_task.abort();
+}
