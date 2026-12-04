@@ -1084,7 +1084,9 @@ limit below that is not enforced.
 The target rate:
 
 * Server: the receive rate in the client's hello, lowered to the server-wide limit
-  and to the user's limit where those are set and smaller. The limits are caps, not
+  and to the user's limit where those are set and smaller, and never more than
+  1 250 000 000 bytes per second (10 Gbit/s) whatever the client declares: a window
+  computed from more would switch off the library's pacing. The limits are caps, not
   rates: a connection whose client declared no receive rate (0) is not sent to at a
   limit, since a limit says what a connection may get and not what the path to that
   client carries. Such a connection uses BBR instead and is not rate limited at all.
