@@ -98,6 +98,14 @@ cmd_up() {
             sysctl -q -w "$key=$UDP_BUF" >/dev/null
         fi
     done
+    # Also global: a non-initial namespace may only select a congestion
+    # control that is on the allowed list (EPERM otherwise), and by default
+    # that list is shorter than the available one.
+    local avail
+    avail="$(sysctl -n net.ipv4.tcp_available_congestion_control)"
+    if [ "$(sysctl -n net.ipv4.tcp_allowed_congestion_control)" != "$avail" ]; then
+        sysctl -q -w net.ipv4.tcp_allowed_congestion_control="$avail" >/dev/null
+    fi
     local side file
     for side in "${SIDES[@]}"; do
         file="$(ns_file "$side")"

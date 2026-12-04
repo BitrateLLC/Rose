@@ -38,6 +38,11 @@ pub struct DirStats {
     late_sum_ns: AtomicU64,
     late_max_ns: AtomicU64,
     late_buckets: [AtomicU64; LATE_BOUNDS_US.len() + 1],
+    stall_count: AtomicU64,
+    stall_long_count: AtomicU64,
+    stall_sum_ns: AtomicU64,
+    stall_max_ns: AtomicU64,
+    stall_idle_ns: AtomicU64,
 }
 
 impl DirStats {
@@ -93,6 +98,24 @@ impl DirStats {
             .position(|&b| us <= b)
             .unwrap_or(LATE_BOUNDS_US.len());
         self.late_buckets[idx].fetch_add(1, Relaxed);
+    }
+
+    /// Records that the forwarding thread did not run for `over_ns` although
+    /// it had work to do or a deadline to meet. Stalls longer than `long_ns`
+    /// are also counted separately.
+    pub fn on_stall(&self, over_ns: u64, long_ns: u64) {
+        self.stall_count.fetch_add(1, Relaxed);
+        if over_ns > long_ns {
+            self.stall_long_count.fetch_add(1, Relaxed);
+        }
+        self.stall_sum_ns.fetch_add(over_ns, Relaxed);
+        self.stall_max_ns.fetch_max(over_ns, Relaxed);
+    }
+
+    /// Records time during which the modelled bottleneck was treated as
+    /// idle although packets may have been waiting behind a stalled thread.
+    pub fn on_stall_idle(&self, idle_ns: u64) {
+        self.stall_idle_ns.fetch_add(idle_ns, Relaxed);
     }
 
     /// Records a failed write to the output interface.
@@ -168,6 +191,23 @@ pub fn render_dir(
         ),
         None => kv(&mut o, "ge", "null"),
     }
+    match cfg.fade {
+        Some(fade) => kv(
+            &mut o,
+            "fade",
+            format!(
+                "{{\"good_ns\":{},\"bad_ns\":{},\"loss_bad\":{},\"loss_good\":{},\
+                 \"periodic\":{},\"stationary_loss\":{}}}",
+                fade.good_ns,
+                fade.bad_ns,
+                fade.loss_bad,
+                fade.loss_good,
+                fade.periodic,
+                fade.stationary_loss()
+            ),
+        ),
+        None => kv(&mut o, "fade", "null"),
+    }
     let order = match cfg.order {
         Order::LossFirst => "loss-first",
         Order::QueueFirst => "queue-first",
@@ -238,6 +278,16 @@ pub fn render_dir(
     );
     kv(&mut o, "late_us", late);
 
+    // Stalls of the forwarding thread: gaps of more than a millisecond in
+    // which it should have been running. `stall_idle_ns` is the part of them
+    // during which the bottleneck was modelled as idle (an upper bound on
+    // the link time a stall took away from the sender).
+    kv(&mut o, "stall_count", g(&stats.stall_count));
+    kv(&mut o, "stall_long_count", g(&stats.stall_long_count));
+    kv(&mut o, "stall_sum_ns", g(&stats.stall_sum_ns));
+    kv(&mut o, "stall_max_ns", g(&stats.stall_max_ns));
+    kv(&mut o, "stall_idle_ns", g(&stats.stall_idle_ns));
+
     // Kernel-side view: packets the source namespace queued towards us and
     // how many it dropped because we did not read fast enough.
     kv(
@@ -275,8 +325,18 @@ mod tests {
         stats.on_drop(100, DropReason::Loss);
         stats.on_queued(1, 1500);
         stats.on_forward(1500, 70_000, 0);
+        stats.on_stall(3_000_000, 20_000_000);
+        stats.on_stall(25_000_000, 20_000_000);
+        stats.on_stall_idle(4_000_000);
         let cfg = DirConfig {
             rate_bps: 1_000_000,
+            fade: Some(crate::shaper::Fade {
+                good_ns: 4_800_000_000,
+                bad_ns: 200_000_000,
+                loss_bad: 1.0,
+                loss_good: 0.0,
+                periodic: true,
+            }),
             ..DirConfig::default()
         };
         let s = render_dir("rate=1mbit,x=\"y\"", &cfg, &stats, None, None);
@@ -291,6 +351,15 @@ mod tests {
         assert!(s.contains("\"queue_limit_bytes\":12500"));
         assert!(s.contains("\\\"y\\\""));
         assert!(s.contains("\"tun_out_rx_dropped\":null"));
+        assert!(s.contains("\"stall_count\":2"));
+        assert!(s.contains("\"stall_long_count\":1"));
+        assert!(s.contains("\"stall_sum_ns\":28000000"));
+        assert!(s.contains("\"stall_max_ns\":25000000"));
+        assert!(s.contains("\"stall_idle_ns\":4000000"));
+        assert!(s.contains(
+            "\"fade\":{\"good_ns\":4800000000,\"bad_ns\":200000000,\"loss_bad\":1,\
+             \"loss_good\":0,\"periodic\":true,\"stationary_loss\":0.04}"
+        ));
         // Balanced braces and quotes.
         assert_eq!(s.matches('{').count(), s.matches('}').count());
     }

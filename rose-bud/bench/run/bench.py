@@ -2,8 +2,10 @@
 """Scenario runner and summariser for the proxy benchmark.
 
     bench.py list                       show the adapter table
+    bench.py check --adapters A,B       verify that adapters can run (binaries present)
     bench.py run [matrix options]       run a scenario matrix, append JSON lines
     bench.py summarize FILE...          Markdown tables from result files
+    bench.py selftest                   unit tests of the runner and summariser (no root)
     bench.py clean                      kill everything in the namespaces and remove them
 
 One run = one (scenario, test, adapter, repetition). For every run the link
@@ -17,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import resource
@@ -41,7 +45,42 @@ SERVER_IP = "10.77.0.2"
 SINK_TCP_PORT = 9000
 SINK_UDP_PORT = 9001
 CLK_TCK = os.sysconf("SC_CLK_TCK")
-TESTS = ("tcp_down", "tcp_up", "cold", "udp", "udp_load", "overhead")
+TESTS = ("tcp_down", "tcp_up", "tcp_compete", "cold", "udp", "udp_load", "overhead")
+# Tests that push bulk data: on an unlimited link they make the emulator
+# threads CPU-bound.
+BULK_TESTS = ("tcp_down", "tcp_up", "tcp_compete", "udp_load", "overhead")
+
+# Thresholds behind the flags in result rows and summary cells. They are
+# deliberately few and fixed, and are printed in every summary.
+#
+# A sender whose packets are tail-dropped at the bottleneck above this
+# fraction is offering far more than the link carries (healthy senders in
+# the recorded runs stay at or below 3 %).
+OVERSEND_QUEUE_DROP_RATIO = 0.10
+# Best payload share of the link rate any adapter can reach (1448/1500 for
+# TCP with timestamps is 0.9653). Steady goodput above it means the window
+# borrowed bytes that crossed the link earlier.
+LINK_PAYLOAD_CEILING = 0.966
+# CPU cost per GB is only comparable between rows that were limited by the
+# link, i.e. reached at least this share of its rate.
+CPU_COMPARABLE_UTILISATION = 0.90
+# The emulator did not model the link faithfully for this run: stalls of its
+# forwarding thread idled the modelled bottleneck for more than this share
+# of the run, or a single stall exceeded LONG_STALL_MS.
+# On the development machine an idle 4-core guest stalls a thread for 10 to
+# 18 ms about once in 40 s and for more than 20 ms rarely; 20 ms of a
+# 100 Mbit/s link is 0.2 % of a 10 s window.
+STALL_IDLE_FRACTION = 0.002
+LONG_STALL_MS = 20
+# Other work on the machine: busy fraction of all cores while the harness
+# itself was idle just before the run, and the part of the busy time during
+# the run that is not the CPU time of the run's own processes.
+BUSY_BEFORE_FRACTION = 0.10
+BUSY_OTHER_FRACTION = 0.15
+# Precision of a throughput cell: fewer repetitions or a shorter steady
+# window than this gets a note in the summary.
+PRECISE_MIN_REPS = 3
+PRECISE_MIN_WINDOW_S = 30
 
 
 class BenchError(RuntimeError):
@@ -294,8 +333,23 @@ def expand(value, variables: dict[str, str]):
     return value
 
 
+def binary_fingerprint(path: Path) -> str:
+    """First 8 hex digits of the SHA-256 of a file."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return "missing"
+    return digest.hexdigest()[:8]
+
+
 def adapter_version(ctx: Context, name: str, cache: dict[str, str | None]) -> str | None:
-    """Runs the adapter's version command once and extracts the version."""
+    """The adapter's version: what its version command reports, plus a
+    fingerprint of every binary it runs. A development build reports the
+    same version number before and after a change; the fingerprint tells
+    the two apart, so the summariser can refuse to mix them."""
     if name in cache:
         return cache[name]
     spec = ctx.adapter(name).get("version")
@@ -311,6 +365,9 @@ def adapter_version(ctx: Context, name: str, cache: dict[str, str | None]) -> st
             version = m.group(1) if m else text.strip()[:80]
         except (OSError, subprocess.SubprocessError) as e:
             version = f"unknown ({e})"
+    prints = [f"{b} {binary_fingerprint(ctx.bin / b)}" for b in ctx.adapter(name).get("requires", [])]
+    if prints:
+        version = f"{version or 'unversioned'} ({', '.join(prints)})"
     cache[name] = version
     return version
 
@@ -335,6 +392,10 @@ def direction_spec(sc: dict, direction: str) -> str:
         parts.append(f"loss={fmt_num(loss)}%")
     if sc["ge"]:
         parts.append(f"ge={sc['ge']}")
+    if sc.get("fade"):
+        parts.append(f"fade={sc['fade']}")
+    if sc.get("outage"):
+        parts.append(f"outage={sc['outage']}")
     parts.append(f"order={sc['order']}")
     if sc["path_mtu"] != sc["mtu"]:
         parts.append(f"mtu={sc['path_mtu']}")
@@ -345,6 +406,26 @@ def direction_spec(sc: dict, direction: str) -> str:
     return ",".join(parts)
 
 
+def link_scheduling(sc: dict, test: str) -> tuple[int, int]:
+    """(SCHED_FIFO priority, TUN queue length) of the emulator for a run.
+
+    Explicit --rt-prio / --txqueuelen win. Otherwise the forwarding threads
+    run as SCHED_FIFO 10, so busy proxies cannot delay the link, with the
+    kernel's default 1000-packet TUN queue. The exception is bulk data over
+    an unlimited link: there the threads are CPU-bound, and a CPU-bound
+    real-time thread is descheduled by the kernel once per second for tens
+    of milliseconds, far longer than a 1000-packet ring can absorb. Such a
+    run uses normal scheduling and a 10000-packet ring. That reduces drops
+    at the ring; it does not remove them, so rows are still marked.
+    """
+    unthrottled = sc["rate_up_mbit"] == 0 and sc["rate_down_mbit"] == 0
+    rt_prio = sc.get("rt_prio")
+    if rt_prio is None:
+        rt_prio = 0 if unthrottled and test in BULK_TESTS else 10
+    txqueuelen = sc.get("txqueuelen") or (10000 if unthrottled else 1000)
+    return rt_prio, txqueuelen
+
+
 def linkemu_args(ctx: Context, sc: dict, stats: Path, ready: Path) -> list[str]:
     return [
         ctx.linkemu,
@@ -353,17 +434,20 @@ def linkemu_args(ctx: Context, sc: dict, stats: Path, ready: Path) -> list[str]:
         "--addr-a", CLIENT_IP,
         "--addr-b", SERVER_IP,
         "--mtu", str(sc["mtu"]),
+        "--txqueuelen", str(sc["txqueuelen"]),
         "--up", direction_spec(sc, "up"),
         "--down", direction_spec(sc, "down"),
         "--seed", str(sc["seed"]),
         "--spin-us", str(sc["spin_us"]),
         "--rt-prio", str(sc["rt_prio"]),
+        "--long-stall-ms", str(LONG_STALL_MS),
         "--stats-file", str(stats),
         "--ready-file", str(ready),
     ]  # fmt: skip
 
 
-COUNTER_RE = re.compile(r"(_packets|_bytes|_errors|_dropped)$")
+COUNTER_RE = re.compile(r"(_packets|_bytes|_errors|_dropped|^stall_count|^stall_long_count"
+                        r"|^stall_sum_ns|^stall_idle_ns)$")  # fmt: skip
 NOT_COUNTERS = {"queue_limit_bytes", "queue_limit_packets", "backlog_peak_bytes",
                 "pending_packets", "pending_peak_packets"}  # fmt: skip
 
@@ -496,8 +580,34 @@ def udp_args(sc: dict, socks: str | None, size: int, duration: float) -> list[st
     ]  # fmt: skip
 
 
-def measure_tcp(ctx: Context, sc: dict, socks: str | None, mode: str) -> dict:
-    return {"load": run_tool(ctx, load_args(mode, sc, socks), sc["duration_s"] + 60)}
+def measure_tcp(ctx: Context, sc: dict, socks: str | None, mode: str, link: "Link",
+                compete: bool = False) -> tuple[dict, dict | None]:  # fmt: skip
+    """Runs a timed transfer and brackets its steady window at the link.
+
+    Returns the tool output and the link counter differences over the steady
+    window `[warmup, duration - 1)`: what the bottleneck actually delivered
+    while the tool counted goodput. With `compete` a second, direct
+    kernel-TCP transfer in the same direction runs alongside over the same
+    bottleneck.
+    """
+    t0 = time.monotonic()
+    tool = start_tool(ctx, load_args(mode, sc, socks))
+    rival = start_tool(ctx, load_args(mode, sc, None)) if compete else None
+    snaps = []
+    for at in (sc["warmup_s"], sc["duration_s"] - 1):
+        time.sleep(max(0.0, t0 + at - time.monotonic()))
+        try:
+            snaps.append(link.snapshot())
+        except BenchError:
+            snaps.append(None)
+    result = {"load": finish_tool(tool, "load", 90)}
+    if rival is not None:
+        result["compete"] = finish_tool(rival, "load", 90)
+    window = None
+    if snaps[0] and snaps[1]:
+        window = link_delta(snaps[0], snaps[1])
+        window["seconds"] = round((snaps[1]["uptime_ns"] - snaps[0]["uptime_ns"]) / 1e9, 4)
+    return result, window
 
 
 def measure_udp(ctx: Context, sc: dict, socks: str | None, with_load: bool) -> dict:
@@ -524,7 +634,7 @@ def measure_udp(ctx: Context, sc: dict, socks: str | None, with_load: bool) -> d
 
 def collect_error(result: dict) -> str | None:
     errors = []
-    for key in ("load", "cold", "overhead"):
+    for key in ("load", "compete", "cold", "overhead"):
         if isinstance(result.get(key), dict) and result[key].get("error"):
             errors.append(f"{key}: {result[key]['error']}")
     for item in result.get("udp", []):
@@ -576,7 +686,7 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
 
     procs: list[Proc] = []
     link = None
-    row: dict = {"tcp_cc": tcp_cc, "stale_pids_before": len(stale)}
+    row: dict = {"scenario": sc, "tcp_cc": tcp_cc, "stale_pids_before": len(stale)}
     server = client = None
 
     def start(role: str, side: str) -> Proc:
@@ -621,10 +731,15 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
         busy0, total0 = host_cpu_ticks()
         t0 = time.monotonic()
 
+        window = None
         if test == "tcp_down":
-            result = measure_tcp(ctx, sc, socks, "download")
+            result, window = measure_tcp(ctx, sc, socks, "download", link)
         elif test == "tcp_up":
-            result = measure_tcp(ctx, sc, socks, "upload")
+            result, window = measure_tcp(ctx, sc, socks, "upload", link)
+        elif test == "tcp_compete":
+            # The proxied download and a direct kernel-TCP download start
+            # together and share the bottleneck.
+            result, window = measure_tcp(ctx, sc, socks, "download", link, compete=True)
         elif test in ("udp", "udp_load"):
             result = measure_udp(ctx, sc, socks, test == "udp_load")
         elif test == "overhead":
@@ -683,11 +798,20 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
             )
         cpu["tools_s"] = round(children_rusage() - tools_before, 3)
         cpu["host_busy_frac"] = round((busy1 - busy0) / max(1, total1 - total0), 3)
+        cpu["host_busy_s"] = round((busy1 - busy0) / CLK_TCK, 3)
+        # Busy time of the machine that is not CPU time of this run's own
+        # processes: other work on the machine (plus kernel work that is not
+        # charged to any of them, which is small).
+        own = sum(cpu.get(k) or 0.0 for k in ("server_s", "client_s", "linkemu_s", "sink_s", "tools_s"))
+        cpu["other_busy_frac"] = round(
+            max(0.0, (busy1 - busy0) / CLK_TCK - own) / max(1e-9, (total1 - total0) / CLK_TCK), 3)  # fmt: skip
         cpu["ncpu"] = os.cpu_count()
         row["result"] = result
         row["elapsed_s"] = round(elapsed, 3)
         row["cpu"] = cpu
         row["link"] = link_delta(link_before, link_after)
+        if window is not None:
+            row["link_window"] = window
         row["udp_socket_drops"] = {}
         for side, before in drops_before.items():
             after = udp_socket_drops(side)
@@ -705,9 +829,14 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
                     "rate_bps", "queue_limit_bytes", "queue_limit_packets", "delay_ns",
                     "loss", "order", "path_mtu", "max_packet_len", "backlog_peak_bytes",
                     "pending_peak_packets", "late_us", "tun_in_tx_dropped",
-                    "tun_out_rx_dropped", "write_errors")}
+                    "tun_out_rx_dropped", "write_errors", "stall_count",
+                    "stall_long_count", "stall_sum_ns", "stall_max_ns", "stall_idle_ns")
+                    if k in final[d]}
                 for d in ("up", "down")
             }  # fmt: skip
+            row["link_final"]["rt_prio"] = final.get("rt_prio")
+            row["link_final"]["long_stall_ns"] = final.get("long_stall_ns")
+            row["link_final"]["txqueuelen"] = final.get("txqueuelen")
         leaked = ns_pids()
         if leaked:
             ns_sh("killall")
@@ -758,17 +887,193 @@ def stats_of(values: list[float]) -> dict:
     }
 
 
+# --------------------------------------------------------------------------
+# row health: what a result row says about its own validity
+#
+# These helpers work on a finished row and only need its raw fields, so the
+# summariser can apply them to rows recorded before a flag existed.
+
+
+def data_direction(row: dict) -> str | None:
+    load = dig(row, "result", "load")
+    if not load:
+        return None
+    return "up" if load.get("mode") == "upload" else "down"
+
+
+def queue_drop_ratio(row: dict) -> float | None:
+    """Share of the packets the sender put on the link in the data direction
+    that the bottleneck queue tail-dropped."""
+    wire = dig(row, "link", data_direction(row) or "")
+    if not wire or not wire.get("rx_packets"):
+        return None
+    return wire.get("drop_queue_packets", 0) / wire["rx_packets"]
+
+
+def ramp_bin(series: list[float], warmup_s: int, end_s: int) -> int | None:
+    """Same rule as `ramp_s` in benchtool: the first second at or above 90 %
+    of the median of the second half of the steady window."""
+    if end_s <= warmup_s:
+        return None
+    at = lambda i: series[i] if i < len(series) else 0.0  # noqa: E731
+    half = warmup_s + (end_s - warmup_s) // 2
+    threshold = 0.9 * statistics.median([at(i) for i in range(half, end_s)])
+    return next((i for i in range(end_s) if at(i) >= threshold), None)
+
+
+def ramp_seconds(row: dict) -> int | None:
+    load = dig(row, "result", "load") or {}
+    if load.get("ramp_s") is not None:
+        return load["ramp_s"]
+    window = load.get("steady_window_s")
+    if not window or load.get("series_mbps") is None:
+        return None
+    return ramp_bin(load["series_mbps"], window[0], window[1])
+
+
+def steady_converged(row: dict) -> bool | None:
+    """False when the steady window still contains ramp-up."""
+    load = dig(row, "result", "load") or {}
+    ramp = ramp_seconds(row)
+    if ramp is None or not load.get("steady_window_s"):
+        return None
+    return ramp <= load["steady_window_s"][0]
+
+
+def steady_total_mbps(row: dict) -> float | None:
+    """Steady goodput of everything the run sent over the bottleneck."""
+    own = dig(row, "result", "load", "goodput_steady_mbps")
+    if own is None:
+        return None
+    return own + (dig(row, "result", "compete", "goodput_steady_mbps") or 0.0)
+
+
+def link_utilisation(row: dict) -> float | None:
+    direction, steady = data_direction(row), steady_total_mbps(row)
+    rate = dig(row, "scenario", f"rate_{direction}_mbit")
+    if steady is None or not rate:
+        return None
+    return steady / rate
+
+
+def tun_drops(row: dict) -> int | None:
+    """Packets the kernel dropped at the emulator's TUN queues during the
+    measurement because the emulator did not read fast enough."""
+    values = [dig(row, "link", d, "tun_in_tx_dropped") for d in ("up", "down")]
+    values = [v for v in values if v is not None]
+    return sum(values) if values else None
+
+
+def stall_state(row: dict) -> tuple[float, int] | None:
+    """(share of the run for which stalls idled the modelled bottleneck in
+    the data direction, number of stalls longer than LONG_STALL_MS in either
+    direction), or None for rows recorded before the emulator counted stalls.
+
+    Idle link time only costs something where a transfer is trying to fill
+    the link, so it is taken from the data direction of a bulk transfer and
+    is zero for tests without one (their link is idle by design; a stall
+    shows there as late packets, which the long-stall count covers).
+    """
+    link = row.get("link") or {}
+    if "stall_idle_ns" not in (link.get("down") or {}):
+        return None
+    direction = data_direction(row)
+    idle = link[direction].get("stall_idle_ns", 0) if direction else 0
+    long_stalls = sum(link[d].get("stall_long_count", 0) for d in ("up", "down"))
+    return idle / max(1e-9, row.get("elapsed_s") or 0.0) / 1e9, long_stalls
+
+
+def longest_stall_ms(row: dict) -> float | None:
+    values = [dig(row, "link_final", d, "stall_max_ns") for d in ("up", "down")]
+    values = [v for v in values if v is not None]
+    return max(values) / 1e6 if values else None
+
+
+def link_clean(row: dict) -> bool | None:
+    state = stall_state(row)
+    if state is None:
+        return None
+    return state[0] <= STALL_IDLE_FRACTION and state[1] == 0
+
+
+def host_busy(row: dict) -> bool | None:
+    """True when other work on the machine competed with the run."""
+    before = row.get("host_busy_before")
+    other = dig(row, "cpu", "other_busy_frac")
+    if before is None and other is None:
+        return None
+    return (before or 0.0) > BUSY_BEFORE_FRACTION or (other or 0.0) > BUSY_OTHER_FRACTION
+
+
+def cpu_comparable(row: dict) -> bool | None:
+    """CPU per GB means something only for a link-limited run without drops
+    at the emulator's own queues."""
+    if not dig(row, "result", "load"):
+        return None
+    util = link_utilisation(row)
+    return util is not None and util >= CPU_COMPARABLE_UTILISATION and not tun_drops(row)
+
+
+def row_flags(row: dict) -> list[str]:
+    """Names of everything that limits how far a row can be trusted."""
+    flags = []
+    if host_busy(row):
+        flags.append("busy")
+    if link_clean(row) is False:
+        flags.append("stall")
+    if tun_drops(row):
+        flags.append("tun")
+    if steady_converged(row) is False:
+        flags.append("ramp")
+    util = link_utilisation(row)
+    if util is not None and util > LINK_PAYLOAD_CEILING:
+        flags.append("ceil")
+    ratio = queue_drop_ratio(row)
+    if ratio is not None and ratio > OVERSEND_QUEUE_DROP_RATIO:
+        flags.append("oversend")
+    return flags
+
+
+FLAG_LEGEND = (
+    ("busy", f"other work on the machine: more than {BUSY_BEFORE_FRACTION:.0%} of all cores busy "
+             f"just before the run, or more than {BUSY_OTHER_FRACTION:.0%} busy during it beyond "
+             "the run's own processes"),
+    ("stall", "the emulator's forwarding thread stalled: the modelled bottleneck sat idle for more "
+              f"than {STALL_IDLE_FRACTION:.1%} of the run although packets may have been waiting, "
+              f"or a single stall exceeded {LONG_STALL_MS} ms"),
+    ("tun", "the kernel dropped packets at the emulator's TUN queue (the emulator could not keep "
+            "up): drops the scenario did not ask for"),
+    ("ramp", "the steady window still contains ramp-up: the transfer first reached 90 % of its "
+             "final rate after the warm-up ended (see the time-to-90 % table)"),
+    ("ceil", f"steady goodput above {LINK_PAYLOAD_CEILING:.1%} of the link rate, which no adapter "
+             "can sustain: the window counted bytes that crossed the link before it began"),
+    ("oversend", f"more than {OVERSEND_QUEUE_DROP_RATIO:.0%} of the sender's packets were "
+                 "tail-dropped at the bottleneck: it offers far more than the link carries, which "
+                 "single-flow goodput does not penalise"),
+)  # fmt: skip
+
+
 def derive(row: dict, test: str, sc: dict) -> None:
     """Adds metrics computed from the tool output, CPU and link counters."""
     derived: dict = {}
     load = row["result"].get("load")
+    rival = row["result"].get("compete")
     has_proxy = row["cpu"].get("server_s") is not None
+    state = stall_state(row)
+    if state is not None:
+        derived["stall_idle_frac"] = round(state[0], 5)
+        derived["stall_long_count"] = state[1]
+        derived["link_clean"] = link_clean(row)
+    if tun_drops(row) is not None:
+        derived["tun_drops"] = tun_drops(row)
     if load and load.get("bytes"):
         direction = "up" if load.get("mode") == "upload" else "down"
         wire = row["link"][direction]
         # Counters cover the whole tool run, so they are compared with
         # everything the receiver got until the tool finished.
-        total = load.get("bytes_total") or load["bytes"]
+        own_total = load.get("bytes_total") or load["bytes"]
+        # With a competing flow the link counters cover both transfers.
+        total = own_total + ((rival.get("bytes_total") or rival.get("bytes") or 0) if rival else 0)
         derived["data_direction"] = direction
         derived["payload_bytes"] = total
         derived["wire_bytes_delivered"] = wire["fwd_bytes"]
@@ -782,13 +1087,40 @@ def derive(row: dict, test: str, sc: dict) -> None:
         # Same for everything the sender emitted, lost packets included.
         derived["sent_bytes_per_payload_byte"] = round(wire["rx_bytes"] / total, 5)
         derived["avg_wire_packet_len"] = round(wire["rx_bytes"] / max(1, wire["rx_packets"]), 1)
+        # Share of the sender's packets that the bottleneck queue dropped.
+        # Single-flow goodput on an otherwise empty link does not show a
+        # sender that overfills the queue; this does.
+        derived["queue_drop_ratio"] = round(queue_drop_ratio(row) or 0.0, 4)
+        derived["oversending"] = derived["queue_drop_ratio"] > OVERSEND_QUEUE_DROP_RATIO
         if has_proxy:
+            # User-space CPU of the proxy processes only. Kernel transport
+            # work done in other contexts (for kernel-TCP adapters much of
+            # it runs in the emulator's write path) is not in here; the
+            # machine figure below is.
             proxy_cpu = (row["cpu"].get("server_s") or 0) + (row["cpu"].get("client_s") or 0)
-            derived["proxy_cpu_s_per_gb"] = round(proxy_cpu / (total / 1e9), 3)
-        rate = sc[f"rate_{direction}_mbit"]
-        steady = load.get("goodput_steady_mbps")
-        if rate > 0 and steady is not None:
-            derived["link_utilisation"] = round(steady / rate, 4)
+            derived["proxy_cpu_s_per_gb"] = round(proxy_cpu / (own_total / 1e9), 3)
+        # Everything the machine spent while the run lasted: proxy, kernel,
+        # emulator, sink and tools (and whatever else was running).
+        if row["cpu"].get("host_busy_s") is not None:
+            derived["machine_cpu_s_per_gb"] = round(row["cpu"]["host_busy_s"] / (total / 1e9), 3)
+        util = link_utilisation(row)
+        if util is not None:
+            derived["link_utilisation"] = round(util, 4)
+            derived["above_link_ceiling"] = util > LINK_PAYLOAD_CEILING
+        derived["cpu_comparable"] = bool(cpu_comparable(row))
+        # What the bottleneck delivered in the data direction during the
+        # steady window, in wire bytes. It can never exceed the link rate,
+        # so it bounds the goodput figure; it is not itself goodput
+        # (headers, retransmissions and duplicates are in it).
+        window = row.get("link_window")
+        if window and window.get("seconds"):
+            derived["link_steady_wire_mbps"] = round(
+                window[direction]["fwd_bytes"] * 8 / window["seconds"] / 1e6, 3)  # fmt: skip
+        if rival:
+            own, other = load.get("goodput_steady_mbps"), rival.get("goodput_steady_mbps")
+            derived["compete_rival_mbps"] = other
+            if own is not None and other is not None and own + other > 0:
+                derived["compete_share"] = round(own / (own + other), 4)
     exact = row["result"].get("overhead")
     if exact and not exact.get("error"):
         n = exact["bytes"]
@@ -858,13 +1190,23 @@ def build_scenarios(args: argparse.Namespace) -> list[dict]:
     ):  # fmt: skip
         delay_up = args.delay_up if args.delay_up is not None else rtt / 2
         delay_down = rtt - delay_up
+        loss_up = args.loss_up if args.loss_up is not None else loss
+        loss_down = args.loss_down if args.loss_down is not None else loss
+        # A flow that recovers from random loss by probing (kernel BBR) needs
+        # on the order of 100 round trips to reach the link rate, so on a
+        # lossy path the warm-up has to grow with the RTT. The steady window
+        # keeps its length: the run gets longer by what the warm-up gains.
+        warmup = args.warmup
+        lossy = loss_up > 0 or loss_down > 0 or args.ge or args.fade or args.outage
+        if args.warmup_rtts > 0 and lossy:
+            warmup = max(warmup, math.ceil(args.warmup_rtts * rtt / 1000))
         scenarios.append({
             "rtt_ms": rtt,
             "delay_up_ms": delay_up,
             "delay_down_ms": delay_down,
             "loss_pct": loss,
-            "loss_up_pct": args.loss_up if args.loss_up is not None else loss,
-            "loss_down_pct": args.loss_down if args.loss_down is not None else loss,
+            "loss_up_pct": loss_up,
+            "loss_down_pct": loss_down,
             "rate_mbit": rate,
             "rate_up_mbit": args.rate_up if args.rate_up is not None else rate,
             "rate_down_mbit": rate,
@@ -874,13 +1216,16 @@ def build_scenarios(args: argparse.Namespace) -> list[dict]:
             "jitter_ms": args.jitter_ms,
             "reorder": args.reorder,
             "ge": args.ge,
+            "fade": args.fade,
+            "outage": args.outage,
             "order": args.order,
             "udp_rate_mbit": args.udp_rate,
             "udp_block": args.udp_block,
             "spin_us": args.spin_us,
             "rt_prio": args.rt_prio,
-            "duration_s": args.duration,
-            "warmup_s": args.warmup,
+            "txqueuelen": args.txqueuelen,
+            "duration_s": args.duration + (warmup - args.warmup),
+            "warmup_s": warmup,
             "streams": args.streams,
             "udp_pps": args.udp_pps,
             "udp_sizes": [int(x) for x in floats(args.udp_sizes)],
@@ -894,6 +1239,49 @@ def build_scenarios(args: argparse.Namespace) -> list[dict]:
     return scenarios
 
 
+def run_seed(base: int, scenario_index: int, rep: int) -> int:
+    """Seed of the link's random generators for one run.
+
+    Every scenario of an invocation and every repetition gets its own
+    sequence; all adapters share it within a (scenario, repetition), so
+    they face the same generator.
+    """
+    return base * 1_000_000 + scenario_index * 1000 + rep
+
+
+def check_adapters(ctx: Context, names: list[str]) -> list[str]:
+    """Reasons why the named adapters cannot run (empty when all can)."""
+    problems = []
+    for n in names:
+        adapter = ctx.adapters.get(n)
+        if adapter is None:
+            problems.append(f"{n}: unknown adapter")
+            continue
+        if adapter.get("placeholder"):
+            problems.append(f"{n}: placeholder, not implemented")
+        missing = [b for b in ["linkemu", "benchtool", *adapter.get("requires", [])]
+                   if not (ctx.bin / b).is_file()]  # fmt: skip
+        if missing:
+            problems.append(f"{n}: missing in {ctx.bin}: {', '.join(missing)} (run setup.sh)")
+    return problems
+
+
+def cmd_check(ctx: Context, args: argparse.Namespace) -> int:
+    problems = check_adapters(ctx, [n for n in args.adapters.split(",") if n])
+    for line in problems:
+        print(f"bench.py check: {line}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def idle_busy_fraction(seconds: float) -> float:
+    """Busy fraction of the whole machine over a pause in which the harness
+    itself runs nothing: what other work is competing for the cores."""
+    busy0, total0 = host_cpu_ticks()
+    time.sleep(seconds)
+    busy1, total1 = host_cpu_ticks()
+    return round((busy1 - busy0) / max(1, total1 - total0), 3)
+
+
 def cmd_run(ctx: Context, args: argparse.Namespace) -> int:
     names = [n for n in args.adapters.split(",") if n]
     tests = [t for t in args.tests.split(",") if t]
@@ -904,6 +1292,8 @@ def cmd_run(ctx: Context, args: argparse.Namespace) -> int:
         ctx.adapter(n)
     if args.warmup + 1 >= args.duration and any(t.startswith("tcp") for t in tests):
         raise BenchError("--duration must exceed --warmup + 1")
+    if args.fade and args.outage:
+        raise BenchError("--fade and --outage exclude each other")
     scenarios = build_scenarios(args)
     out = Path(args.out) if args.out else ctx.home / "results" / "results.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -920,7 +1310,9 @@ def cmd_run(ctx: Context, args: argparse.Namespace) -> int:
             for rep in range(1, args.reps + 1):
                 for name in names:
                     done += 1
-                    scn = dict(sc, seed=args.seed * 1000 + rep)
+                    rt_prio, txqueuelen = link_scheduling(sc, test)
+                    scn = dict(sc, seed=run_seed(args.seed, sc_index, rep),
+                               rt_prio=rt_prio, txqueuelen=txqueuelen)  # fmt: skip
                     run_id = f"{session}-{done:04d}"
                     workdir = ctx.logs / session / f"{done:04d}-{name}-{test}"
                     label = (
@@ -928,6 +1320,9 @@ def cmd_run(ctx: Context, args: argparse.Namespace) -> int:
                         f"loss={fmt_num(sc['loss_pct'])}% rate={fmt_num(sc['rate_mbit'])}mbit rep={rep}"
                     )
                     print(label, file=sys.stderr, flush=True)
+                    # The pause between runs doubles as the measurement of
+                    # what else the machine is doing: nothing of ours runs.
+                    busy_before = idle_busy_fraction(max(0.2, args.pause))
                     row = {
                         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                         "session": session,
@@ -939,6 +1334,7 @@ def cmd_run(ctx: Context, args: argparse.Namespace) -> int:
                         "scenario_index": sc_index,
                         "scenario": scn,
                         "loadavg_before": os.getloadavg()[0],
+                        "host_busy_before": busy_before,
                     }
                     try:
                         row["adapter_version"] = adapter_version(ctx, name, versions)
@@ -959,23 +1355,42 @@ def cmd_run(ctx: Context, args: argparse.Namespace) -> int:
                         print(f"    {one_line(row)}", file=sys.stderr)
                     with open(out, "a") as f:
                         f.write(json.dumps(row, separators=(",", ":")) + "\n")
-                    if args.pause > 0:
-                        time.sleep(args.pause)
     print(f"finished: {done - failed} ok, {failed} failed", file=sys.stderr)
     return 1 if failed else 0
+
+
+FLAG_SHOUT = {
+    "busy": "HOST BUSY",
+    "stall": "LINK STALLED",
+    "tun": "TUN DROPS",
+    "ramp": "NOT CONVERGED",
+    "ceil": "ABOVE LINK CEILING",
+    "oversend": "OVERSENDING",
+}
 
 
 def one_line(row: dict) -> str:
     """Short human-readable digest of a result row."""
     parts = []
     res = row.get("result", {})
+    d = row.get("derived", {})
     load = res.get("load")
     if load:
         parts.append(
             f"goodput {load.get('goodput_steady_mbps')} Mbit/s steady, "
-            f"{load.get('goodput_mbps')} overall"
+            f"{load.get('goodput_mbps')} overall, 90 % after {ramp_seconds(row)} s"
         )
-        d = row.get("derived", {})
+        if res.get("compete"):
+            share = d.get("compete_share")
+            parts.append(
+                f"competing direct flow {d.get('compete_rival_mbps')} Mbit/s, proxied share "
+                f"{'-' if share is None else format(share * 100, '.1f')} %"
+            )
+        ratio = queue_drop_ratio(row)
+        parts.append(
+            f"sent/payload {d.get('sent_bytes_per_payload_byte')}, queue drops "
+            f"{'-' if ratio is None else format(ratio * 100, '.1f')} %"
+        )
         if "proxy_cpu_s_per_gb" in d:
             parts.append(f"proxy cpu {d['proxy_cpu_s_per_gb']} s/GB")
     for u in res.get("udp", []):
@@ -984,7 +1399,6 @@ def one_line(row: dict) -> str:
             f"udp {u.get('size')}B loss {u.get('loss_pct')}% p50 {rtt.get('p50')} p99 {rtt.get('p99')} ms"
         )
     if res.get("overhead"):
-        d = row.get("derived", {})
         parts.append(
             f"overhead {d.get('down_overhead_bytes_per_packet')} B/packet down"
             f"{'' if d.get('overhead_clean') else ' (NOT CLEAN: drops occurred)'}, "
@@ -1001,6 +1415,14 @@ def one_line(row: dict) -> str:
     if rcvbuf:
         parts.append(f"udp socket drops {rcvbuf}")
     parts.append(f"host busy {row.get('cpu', {}).get('host_busy_frac')}")
+    for flag in row_flags(row):
+        detail = ""
+        if flag == "tun":
+            detail = f" {tun_drops(row)}"
+        elif flag == "stall":
+            idle, long_stalls = stall_state(row) or (0.0, 0)
+            detail = f" (link idle {idle * 100:.2f} % of the run, {long_stalls} long)"
+        parts.append(f"{FLAG_SHOUT[flag]}{detail}")
     if row.get("leaked_pids"):
         parts.append(f"LEAKED {row['leaked_pids']} pids")
     return "; ".join(parts)
@@ -1021,7 +1443,25 @@ def cell(values: list[float], digits: int = 1) -> str:
     return f"{med:.{digits}f} [{min(values):.{digits}f}-{max(values):.{digits}f}]"
 
 
-def scenario_label(sc: dict) -> tuple:
+def run_label(sc: dict, test: str) -> str:
+    """How long and how much one run of the test measured."""
+    if test in ("tcp_down", "tcp_up", "tcp_compete", "udp_load"):
+        text = f"{sc['duration_s']} s, steady {sc['warmup_s']}-{sc['duration_s'] - 1}"
+        if test == "udp_load":
+            text += f", {sc.get('udp_pps')} pps"
+        return text
+    if test == "udp":
+        return f"{sc['duration_s']} s, {sc.get('udp_pps')} pps"
+    if test == "cold":
+        return f"{sc.get('cold_n')} fresh clients"
+    if test == "overhead":
+        return f"{fmt_num(sc.get('overhead_mb', 0))} MB"
+    return ""
+
+
+def scenario_label(sc: dict, test: str = "") -> tuple:
+    """The row key of the summary tables: everything that makes two runs
+    different measurements. Runs of different length are different rows."""
     rate = "unlimited" if sc["rate_down_mbit"] == 0 else fmt_num(sc["rate_down_mbit"])
     if sc["rate_up_mbit"] != sc["rate_down_mbit"]:
         rate += f"/{fmt_num(sc['rate_up_mbit'])} up"
@@ -1031,8 +1471,12 @@ def scenario_label(sc: dict) -> tuple:
     extra = []
     if sc.get("ge"):
         extra.append(f"ge={sc['ge']}")
+    if sc.get("fade"):
+        extra.append(f"fade={sc['fade']}")
+    if sc.get("outage"):
+        extra.append(f"outage={sc['outage']}")
     if sc.get("jitter_ms"):
-        extra.append(f"jitter={fmt_num(sc['jitter_ms'])}ms")
+        extra.append(f"jitter={fmt_num(sc['jitter_ms'])}ms" + (" reorder" if sc.get("reorder") else ""))
     if sc.get("path_mtu") != sc.get("mtu") or sc.get("mtu") != 1500:
         extra.append(f"mtu={sc['mtu']}/{sc['path_mtu']}")
     if sc.get("order") != "loss-first":
@@ -1047,22 +1491,66 @@ def scenario_label(sc: dict) -> tuple:
         extra.append(f"tcp_cc={sc['tcp_cc']}")
     for key, value in sorted((sc.get("adapter_vars") or {}).items()):
         extra.append(f"{key}={value}")
-    return (rate, fmt_num(sc["rtt_ms"]), loss, fmt_num(sc["queue_ms"]), " ".join(extra))
+    queue = "none" if sc["rate_down_mbit"] == 0 else fmt_num(sc["queue_ms"])
+    return (rate, fmt_num(sc["rtt_ms"]), loss, queue, run_label(sc, test), " ".join(extra))
 
 
-def table(title: str, groups: dict, adapters: list[str], getter, digits: int = 1) -> list[str]:
-    """One Markdown table: scenarios as rows, adapters as columns."""
+LABEL_HEADER = "| rate Mbit/s | RTT ms | loss % | queue ms | run | extra | "
+
+
+def table(title: str, groups: dict, adapters: list[str], getter, digits: int = 1,
+          include=None, hide_zero: bool = False, note: str = "") -> list[str]:  # fmt: skip
+    """One Markdown table: scenarios as rows, adapters as columns.
+
+    `groups` maps a scenario label to {adapter: {"ok": rows, "failed": rows}}.
+    A cell reads
+
+        median [min-max] n=K (F/N failed) (X excluded) !flag(k/K) ...
+
+    n is the number of repetitions behind the figure; failed runs are
+    counted, never averaged in; `include`, when given, keeps only the rows
+    it accepts and the others are counted as excluded; every flag from
+    `row_flags` is listed with the number of repetitions it applies to.
+    `-` means the runs produced no such figure, `not run` that the adapter
+    was not run in the scenario.
+    """
     lines = [f"### {title}", ""]
-    lines.append("| rate Mbit/s | RTT ms | loss % | queue ms | extra | " + " | ".join(adapters) + " |")
-    lines.append("|---|---|---|---|---|" + "---|" * len(adapters))
+    if note:
+        lines += [note, ""]
+    lines.append(LABEL_HEADER + " | ".join(adapters) + " |")
+    lines.append("|---|---|---|---|---|---|" + "---|" * len(adapters))
     any_value = False
-    for label in sorted(groups, key=lambda k: (k[0] == "unlimited", [try_float(x) for x in k[:4]], k[4])):
+    for label in sorted(groups, key=lambda k: (k[0] == "unlimited", [try_float(x) for x in k[:4]], k[4:])):
         cells = []
         for a in adapters:
-            values = [getter(r) for r in groups[label].get(a, [])]
-            values = [v for v in values if v is not None]
-            any_value |= bool(values)
-            cells.append(cell(values, digits))
+            ok = groups[label].get(a, {}).get("ok", [])
+            bad = groups[label].get(a, {}).get("failed", [])
+            if not ok and not bad:
+                cells.append("not run")
+                continue
+            used = [r for r in ok if include is None or include(r)]
+            valued = [(r, getter(r)) for r in used]
+            valued = [(r, v) for r, v in valued if v is not None]
+            values = [v for _, v in valued]
+            if hide_zero:
+                any_value |= any(values)
+            else:
+                any_value |= bool(values)
+            text = cell(values, digits)
+            if values:
+                text += f" n={len(values)}"
+            if bad:
+                text += f" ({len(bad)}/{len(ok) + len(bad)} failed)"
+            if len(used) < len(ok):
+                text += f" ({len(ok) - len(used)} excluded)"
+            counts: dict[str, int] = {}
+            for r, _ in valued:
+                for flag in row_flags(r):
+                    counts[flag] = counts.get(flag, 0) + 1
+            for flag, _ in FLAG_LEGEND:
+                if flag in counts:
+                    text += f" !{flag}({counts[flag]}/{len(values)})"
+            cells.append(text)
         lines.append("| " + " | ".join(label) + " | " + " | ".join(cells) + " |")
     lines.append("")
     return lines if any_value else []
@@ -1089,41 +1577,149 @@ def dig(row: dict, *path):
     return cur
 
 
-def cmd_summarize(args: argparse.Namespace) -> int:
-    rows = []
-    for path in args.files:
-        with open(path) as f:
-            for line in f:
-                if line.strip():
-                    rows.append(json.loads(line))
-    if args.session:
-        rows = [r for r in rows if r.get("session") in args.session.split(",")]
-    if args.tag:
-        rows = [r for r in rows if r.get("tag") in args.tag.split(",")]
-    failed = [r for r in rows if not r.get("ok")]
-    rows = [r for r in rows if r.get("ok")]
-    adapters = list(dict.fromkeys(r["adapter"] for r in rows))
-    out = ["# Benchmark summary", ""]
-    out.append(
-        "Cells are the median over repetitions, with [min-max] when there is more than one. "
-        "Loss is per direction; RTT is the sum of both one-way delays; the queue is the "
-        "bottleneck's tail-drop queue in milliseconds of the link rate."
+def describe_scenario(row: dict) -> str:
+    sc = row.get("scenario") or {}
+    if not sc:
+        return ""
+    rate, rtt, loss, queue, run, extra = scenario_label(sc, row.get("test", ""))
+    text = f"rate {rate}, RTT {rtt} ms, loss {loss} %, queue {queue}"
+    if run:
+        text += f", {run}"
+    if extra:
+        text += f", {extra}"
+    return text
+
+
+def pct(getter):
+    """Wraps a getter of a fraction into one of a percentage."""
+
+    def get(r):
+        v = getter(r)
+        return None if v is None else v * 100
+
+    return get
+
+
+def precision_note(groups: dict) -> str:
+    """A caveat for throughput tables whose cells rest on few or short runs."""
+    weak = False
+    for per_adapter in groups.values():
+        for runs in per_adapter.values():
+            ok = runs["ok"]
+            if not ok:
+                continue
+            sc = ok[0]["scenario"]
+            window = sc["duration_s"] - 1 - sc["warmup_s"]
+            weak |= len(ok) < PRECISE_MIN_REPS or window < PRECISE_MIN_WINDOW_S
+    if not weak:
+        return ""
+    return (
+        f"Precision: at least one cell here rests on fewer than {PRECISE_MIN_REPS} repetitions or "
+        f"a steady window shorter than {PRECISE_MIN_WINDOW_S} s (see n= and the run column). "
+        "Goodput is counted where the application receives it, in one-second bins: data held "
+        "back behind a lost packet, or one BBR ProbeRTT dip more or less, moves a short window "
+        "by a per cent or two in either direction. On the development machine single runs of "
+        "the same cell differed by about 2 Mbit/s (Brutal download), 5 (Brutal upload) and up "
+        "to 10 (kernel BBR at 2 % loss) at a 100 Mbit/s link. Do not rank adapters on smaller "
+        "differences from such cells."
     )
-    out.append("")
-    versions = {}
-    for r in rows:
-        if r.get("adapter_version"):
-            versions[r["adapter"]] = r["adapter_version"]
-    if versions:
-        out.append("Versions: " + ", ".join(f"{a} = {v}" for a, v in versions.items()))
-        out.append("")
+
+
+def summarize_rows(rows: list[dict], pool: bool = False) -> str:
+    """Renders result rows as Markdown. Raises BenchError when rows that do
+    not belong together would be merged into one cell."""
+    adapters = list(dict.fromkeys(r["adapter"] for r in rows))
+    failed = [r for r in rows if not r.get("ok")]
 
     def grouped(test: str) -> dict:
         g: dict = {}
         for r in rows:
-            if r["test"] == test:
-                g.setdefault(scenario_label(r["scenario"]), {}).setdefault(r["adapter"], []).append(r)
+            if r["test"] == test and r.get("scenario"):
+                per = g.setdefault(scenario_label(r["scenario"], test), {})
+                per.setdefault(r["adapter"], {"ok": [], "failed": []})[
+                    "ok" if r.get("ok") else "failed"
+                ].append(r)
         return g
+
+    # Rows of one cell must come from one session and one build of the
+    # adapter. A results file is append-only, so without a --session filter
+    # it may hold several campaigns.
+    mixed = []
+    for test in TESTS:
+        for label, per in grouped(test).items():
+            for adapter, runs in per.items():
+                origins = sorted({(r.get("session") or "?", str(r.get("adapter_version")))
+                                  for r in runs["ok"] + runs["failed"]})  # fmt: skip
+                if len(origins) > 1:
+                    mixed.append((test, label, adapter, origins))
+    if mixed and not pool:
+        test, label, adapter, origins = mixed[0]
+        listing = "; ".join(f"session {s} (version {v})" for s, v in origins)
+        raise BenchError(
+            f"{len(mixed)} cell(s) would mix runs of different sessions or adapter versions, "
+            f"for example {adapter} {test} [{', '.join(x for x in label if x)}]: {listing}. "
+            "Select one with --session, or pass --pool to merge them knowingly."
+        )
+
+    out = ["# Benchmark summary", ""]
+    sessions = sorted({r.get("session") or "?" for r in rows})
+    tags = sorted({r.get("tag") for r in rows if r.get("tag")})
+    stamps = sorted(r["ts"] for r in rows if r.get("ts"))
+    out.append(
+        f"{len(rows)} runs ({len(failed)} failed), session {', '.join(sessions) or '-'}"
+        + (f", tags {', '.join(tags)}" if tags else "")
+        + (f", {stamps[0]} to {stamps[-1]}" if stamps else "")
+        + "."
+    )
+    out.append("")
+    if mixed:
+        out.append(
+            f"**Pooled:** {len(mixed)} cell(s) merge runs of different sessions or adapter "
+            "versions (--pool). Their medians describe no single build or campaign."
+        )
+        out.append("")
+    versions: dict[str, list[str]] = {}
+    for r in rows:
+        v = r.get("adapter_version")
+        if v and v not in versions.setdefault(r["adapter"], []):
+            versions[r["adapter"]].append(v)
+    versions = {a: v for a, v in versions.items() if v}
+    if versions:
+        out.append("Versions: " + ", ".join(f"{a} = {' and '.join(v)}" for a, v in versions.items()))
+        out.append("")
+    out += [
+        "How to read a table: one row per scenario, one column per adapter. The row states the "
+        "bottleneck rate, the round-trip time (sum of both one-way delays), the random loss per "
+        "direction, the bottleneck's tail-drop queue in milliseconds of the link rate, how long "
+        "each run was and which seconds count as steady, and anything else that differs from the "
+        "defaults (loss placement, declared Brutal rate, burst loss, competing flow's congestion "
+        "control, ...).",
+        "",
+        "How to read a cell: `median [min-max] n=K` over the K repetitions that produced the "
+        "figure (no range when K is 1; with K = 2 the median is the mean of the two). "
+        "`(F/N failed)` counts runs that ended with an error; they are never averaged in. "
+        "`(X excluded)` counts runs left out of that table for the reason its title gives. "
+        "`-` means no run produced the figure, `not run` that the adapter was not run in that "
+        "scenario. `!flag(k/K)` marks k of the K repetitions:",
+        "",
+    ]
+    out += [f"- `!{flag}`: {text}." for flag, text in FLAG_LEGEND]
+    out += [
+        "",
+        "Rows recorded by an older runner lack the fields behind `!busy` and `!stall`; those "
+        "flags are then absent, not known to be false.",
+        "",
+    ]
+
+    def flow_tables(g: dict) -> list[str]:
+        """Tables shared by every test that carries a timed bulk transfer."""
+        t = []
+        t += table("Packets tail-dropped at the bottleneck, % of the packets the sender put on "
+                   "the link (data direction)", g, adapters, pct(queue_drop_ratio), 1)  # fmt: skip
+        t += table("Bytes the sender put on the link per payload byte (headers, "
+                   "retransmissions and lost packets; approximate)", g, adapters,
+                   lambda r: dig(r, "derived", "sent_bytes_per_payload_byte"), 3)  # fmt: skip
+        return t
 
     for test, title in (("tcp_down", "TCP download"), ("tcp_up", "TCP upload")):
         g = grouped(test)
@@ -1131,22 +1727,79 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             continue
         out.append(f"## {title}")
         out.append("")
-        out += table("Steady-state goodput, Mbit/s (after warm-up, measured at the receiver)",
-                     g, adapters, lambda r: dig(r, "result", "load", "goodput_steady_mbps"))  # fmt: skip
-        out += table("Overall goodput, Mbit/s (whole transfer including start-up)",
-                     g, adapters, lambda r: dig(r, "result", "load", "goodput_mbps"))  # fmt: skip
-        out += table("Proxy CPU, seconds per GB of payload (server + client processes)",
-                     g, adapters, lambda r: dig(r, "derived", "proxy_cpu_s_per_gb"), 2)  # fmt: skip
-        out += table("Bytes the sender put on the link per payload byte (headers, "
-                     "retransmissions and lost packets; approximate)", g, adapters,
-                     lambda r: dig(r, "derived", "sent_bytes_per_payload_byte"), 3)  # fmt: skip
+        out.append(
+            "One flow on an otherwise empty link. Goodput alone does not show a sender that "
+            "overfills the bottleneck queue: read it together with the drop table that follows it."
+        )
+        out.append("")
+        out += table("Steady-state goodput, Mbit/s (seconds [warm-up, duration - 1), counted "
+                     "where the application receives the data)", g, adapters,
+                     lambda r: dig(r, "result", "load", "goodput_steady_mbps"),
+                     note=precision_note(g))  # fmt: skip
+        out += flow_tables(g)
+        out += table("Time to 90 % of the final rate, s (first second at or above 90 % of the "
+                     "median of the second half of the steady window; start-up is its own metric)",
+                     g, adapters, ramp_seconds, 0)  # fmt: skip
+        out += table("Goodput over the last third of the steady window, Mbit/s (the figure "
+                     "least affected by ramp-up)", g, adapters,
+                     lambda r: dig(r, "result", "load", "goodput_tail_mbps"))  # fmt: skip
+        out += table("Overall goodput, Mbit/s (whole transfer from the start of the connect, "
+                     "start-up included)", g, adapters,
+                     lambda r: dig(r, "result", "load", "goodput_mbps"))  # fmt: skip
+        out += table("Wire rate the bottleneck delivered in the data direction during the steady "
+                     "window, Mbit/s (all IP bytes: headers, retransmissions and duplicates "
+                     "included; bounded by the link rate, so it shows link use, not goodput)",
+                     g, adapters, lambda r: dig(r, "derived", "link_steady_wire_mbps"))  # fmt: skip
+        cpu_note = (
+            "Only link-limited runs count here (steady goodput at least "
+            f"{CPU_COMPARABLE_UTILISATION:.0%} of the link rate, no drops at the emulator's own "
+            "queue); the others are listed as excluded, because CPU per GB changes several-fold "
+            "with the rate a run reached. Compare cells of one row only: one row is one rate."
+        )
+        out += table("Proxy CPU, seconds per GB of payload: user-space proxy processes only "
+                     "(server + client)", g, adapters,
+                     lambda r: dig(r, "derived", "proxy_cpu_s_per_gb"), 2, include=cpu_comparable,
+                     note=cpu_note + " Kernel transport work is not in this figure: for the "
+                     "kernel-TCP adapters (`direct-*`, `rose-snell-*`) much of it runs in the "
+                     "emulator's context, for the QUIC adapters the whole transport is proxy "
+                     "user time. The Snell figure is mostly the third-party opensnell client.")  # fmt: skip
+        out += table("Machine CPU, seconds per GB of payload: everything that ran (proxy, "
+                     "kernel, emulator, sink, load tool, other work)", g, adapters,
+                     lambda r: dig(r, "derived", "machine_cpu_s_per_gb"), 2, include=cpu_comparable,
+                     note=cpu_note + " The `direct-*` columns are the cost of the harness and the "
+                     "kernel alone at that rate; the difference to them is what a proxy adds.")  # fmt: skip
+        out += table("Packets the kernel dropped at the emulator's TUN queue (drops the "
+                     "scenario did not ask for; 0 everywhere when this table is absent)",
+                     g, adapters, tun_drops, 0, hide_zero=True)  # fmt: skip
         out += table("Machine CPU busy fraction during the run (all cores)",
                      g, adapters, lambda r: dig(r, "cpu", "host_busy_frac"), 2)  # fmt: skip
+        out += table("Longest stall of an emulator forwarding thread, ms (either direction, "
+                     "over the life of the run's emulator)", g, adapters, longest_stall_ms)  # fmt: skip
+    g = grouped("tcp_compete")
+    if g:
+        out.append("## TCP download against a competing direct kernel-TCP download")
+        out.append("")
+        out.append(
+            "Two downloads start together over the same bottleneck: one through the adapter, "
+            "one as a plain kernel-TCP connection (congestion control: the namespaces' setting, "
+            "`cubic` unless the row's extra column says `tcp_cc=`). A fair pair ends near 50 %. "
+            "For the `direct-*` columns both flows are kernel TCP."
+        )
+        out.append("")
+        out += table("Proxied flow: steady goodput, Mbit/s", g, adapters,
+                     lambda r: dig(r, "result", "load", "goodput_steady_mbps"),
+                     note=precision_note(g))  # fmt: skip
+        out += table("Competing direct flow: steady goodput, Mbit/s", g, adapters,
+                     lambda r: dig(r, "result", "compete", "goodput_steady_mbps"))  # fmt: skip
+        out += table("Proxied flow's share of the two, %", g, adapters,
+                     pct(lambda r: dig(r, "derived", "compete_share")))  # fmt: skip
+        out += flow_tables(g)
     g = grouped("cold")
     if g:
         out.append("## Cold start")
         out.append("")
-        out += table("First exchange on a fresh proxy session: time to first response byte, ms",
+        out += table("First exchange on a fresh proxy session: time to first response byte, ms "
+                     "(median over the fresh clients of a run)",
                      g, adapters, lambda r: dig(r, "result", "cold", "first_exchange_ms", "median"))  # fmt: skip
         out += table("Same, in round trips", g, adapters,
                      lambda r: dig(r, "derived", "first_exchange_rtts"), 2)  # fmt: skip
@@ -1158,10 +1811,10 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     if g:
         out.append("## Wire overhead (fixed-size download run to completion)")
         out.append("")
-        out += table("Data direction: wire bytes beyond the payload per packet "
-                     "(IP and transport headers included; runs with drops excluded)", g, adapters,
-                     lambda r: dig(r, "derived", "down_overhead_bytes_per_packet")
-                     if dig(r, "derived", "overhead_clean") else None, 2)  # fmt: skip
+        out += table("Data direction: wire bytes beyond the payload per packet (IP and "
+                     "transport headers included; runs in which anything was dropped are excluded)",
+                     g, adapters, lambda r: dig(r, "derived", "down_overhead_bytes_per_packet"), 2,
+                     include=lambda r: bool(dig(r, "derived", "overhead_clean")))  # fmt: skip
         out += table("Packets dropped during the run (link + receive sockets; 0 = clean)",
                      g, adapters, lambda r: (dig(r, "derived", "overhead_link_drops") or 0)
                      + (dig(r, "derived", "overhead_socket_drops") or 0), 0)  # fmt: skip
@@ -1169,7 +1822,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                      lambda r: dig(r, "derived", "down_wire_bytes_per_payload_byte"), 4)  # fmt: skip
         out += table("Reverse direction (acknowledgements): wire bytes per payload byte",
                      g, adapters, lambda r: dig(r, "derived", "up_wire_bytes_per_payload_byte"), 4)  # fmt: skip
-        out += table("Proxy CPU, seconds per GB of payload", g, adapters,
+        out += table("Proxy CPU, seconds per GB of payload (user-space proxy processes only, "
+                     "at this row's rate)", g, adapters,
                      lambda r: dig(r, "derived", "proxy_cpu_s_per_gb"), 2)  # fmt: skip
     for test, title in (("udp", "UDP round trip, idle link"),
                         ("udp_load", "UDP round trip during a TCP download through the same path")):  # fmt: skip
@@ -1178,8 +1832,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             continue
         out.append(f"## {title}")
         out.append("")
-        sizes = sorted({u.get("size") for per in g.values() for rs in per.values()
-                        for r in rs for u in dig(r, "result", "udp") or [] if u.get("size")})  # fmt: skip
+        sizes = sorted({u.get("size") for per in g.values() for runs in per.values()
+                        for r in runs["ok"] for u in dig(r, "result", "udp") or [] if u.get("size")})  # fmt: skip
 
         def probe(size: int, *path):
             def get(r):
@@ -1200,13 +1854,31 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         else:
             out += table("Concurrent download: steady goodput, Mbit/s", g, adapters,
                          lambda r: dig(r, "result", "load", "goodput_steady_mbps"))  # fmt: skip
+            out += flow_tables(g)
     if failed:
         out.append("## Failed runs")
         out.append("")
         for r in failed:
-            out.append(f"- {r.get('run_id')} {r.get('adapter')} {r.get('test')}: {str(r.get('error'))[:300]}")
+            out.append(
+                f"- {r.get('run_id')} {r.get('adapter')} {r.get('test')} rep {r.get('rep')} "
+                f"[{describe_scenario(r)}]: {str(r.get('error'))[:300]}"
+            )
         out.append("")
-    text = "\n".join(out)
+    return "\n".join(out)
+
+
+def cmd_summarize(args: argparse.Namespace) -> int:
+    rows = []
+    for path in args.files:
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    rows.append(json.loads(line))
+    if args.session:
+        rows = [r for r in rows if r.get("session") in args.session.split(",")]
+    if args.tag:
+        rows = [r for r in rows if r.get("tag") in args.tag.split(",")]
+    text = summarize_rows(rows, pool=args.pool)
     if args.out:
         Path(args.out).write_text(text + "\n")
     else:
@@ -1237,7 +1909,16 @@ def cmd_list(ctx: Context) -> int:
     return 0
 
 
-def main() -> int:
+def cmd_selftest() -> int:
+    import unittest
+
+    sys.path.insert(0, str(HERE))
+    suite = unittest.defaultTestLoader.loadTestsFromName("test_bench")
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--home", default=str(DEFAULT_HOME),
                     help="directory with bin/, certs/, logs/, results/ (env BENCH_HOME)")  # fmt: skip
@@ -1246,6 +1927,9 @@ def main() -> int:
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="show the adapter table")
     sub.add_parser("clean", help="remove the namespaces and everything inside")
+    sub.add_parser("selftest", help="unit tests of the runner and the summariser (no root)")
+    check = sub.add_parser("check", help="exit non-zero unless every named adapter can run")
+    check.add_argument("--adapters", required=True, help="comma-separated adapter names")
 
     run = sub.add_parser("run", help="run a scenario matrix")
     run.add_argument("--adapters", required=True, help="comma-separated adapter names")
@@ -1264,16 +1948,33 @@ def main() -> int:
                      help="silently drop larger packets (default: same as --mtu)")  # fmt: skip
     run.add_argument("--jitter-ms", type=float, default=0.0)
     run.add_argument("--reorder", action="store_true", help="let jitter reorder packets")
-    run.add_argument("--ge", default="", help="Gilbert-Elliott loss p:r[:lossBad[:lossGood]]")
+    run.add_argument("--ge", default="",
+                     help="Gilbert-Elliott loss p:r[:lossBad[:lossGood]], clocked per packet: "
+                          "a burst is 1/r packets, however long that takes the sender")  # fmt: skip
+    run.add_argument("--fade", default="",
+                     help="time-correlated loss good:bad[:lossBad[:lossGood]], mean period "
+                          "lengths as durations (e.g. 1980ms:20ms), same instants in both "
+                          "directions")  # fmt: skip
+    run.add_argument("--outage", default="",
+                     help="drop everything for DURATION once per PERIOD, as PERIOD:DURATION "
+                          "(e.g. 5s:200ms), in both directions at once")  # fmt: skip
     run.add_argument("--order", default="loss-first", choices=("loss-first", "queue-first"))
     run.add_argument("--udp-rate", type=float, default=0.0, help="police UDP only, Mbit/s")
     run.add_argument("--udp-block", action="store_true", help="drop all UDP")
     run.add_argument("--spin-us", type=int, default=30, help="linkemu busy-wait window")
-    run.add_argument("--rt-prio", type=int, default=10,
+    run.add_argument("--rt-prio", type=int, default=None,
                      help="SCHED_FIFO priority of the linkemu threads, so busy proxies cannot "
-                          "delay the link (0 = normal scheduling)")  # fmt: skip
+                          "delay the link (0 = normal scheduling). Default: 10, but 0 for bulk "
+                          "data over an unlimited link, where the threads are CPU-bound")  # fmt: skip
+    run.add_argument("--txqueuelen", type=int, default=0,
+                     help="TUN queue length in packets (default: 1000, or 10000 on an "
+                          "unlimited link)")  # fmt: skip
     run.add_argument("--duration", type=int, default=15, help="seconds per transfer or probe")
     run.add_argument("--warmup", type=int, default=3, help="seconds cut from the start")
+    run.add_argument("--warmup-rtts", type=float, default=0.0,
+                     help="on lossy scenarios make the warm-up at least this many round trips "
+                          "and lengthen the run by the same amount, so the steady window keeps "
+                          "its length (100 covers kernel BBR under random loss)")  # fmt: skip
     run.add_argument("--streams", type=int, default=1, help="parallel TCP streams")
     run.add_argument("--udp-pps", type=int, default=50)
     run.add_argument("--udp-sizes", default="100,1200")
@@ -1281,14 +1982,21 @@ def main() -> int:
     run.add_argument("--cold-bytes", type=int, default=64, help="response size of the cold probe")
     run.add_argument("--overhead-mb", type=float, default=20.0,
                      help="size of the fixed download of the overhead test, in MB")  # fmt: skip
-    run.add_argument("--tcp-cc", default="", help="override the adapter's kernel TCP congestion control")
+    run.add_argument("--tcp-cc", default="",
+                     help="override the adapter's kernel TCP congestion control (also that of "
+                          "the competing flow of tcp_compete)")  # fmt: skip
     run.add_argument("--brutal-default-mbit", type=float, default=1000.0,
                      help="bandwidth declared by Brutal adapters when the link is unlimited")  # fmt: skip
     run.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
-                     help="override an adapter template variable")  # fmt: skip
+                     help="override an adapter template variable, e.g. rate_down_mbit=50 to "
+                          "make Brutal adapters declare a rate other than the bottleneck")  # fmt: skip
     run.add_argument("--reps", type=int, default=1)
-    run.add_argument("--seed", type=int, default=1, help="base seed (run seed = seed*1000 + rep)")
-    run.add_argument("--pause", type=float, default=0.5, help="seconds between runs")
+    run.add_argument("--seed", type=int, default=1,
+                     help="base seed (run seed = seed*1000000 + scenario index*1000 + rep: "
+                          "the same for every adapter within a scenario and repetition)")  # fmt: skip
+    run.add_argument("--pause", type=float, default=0.5,
+                     help="idle seconds before each run (at least 0.2: the pause also measures "
+                          "what else the machine is doing)")  # fmt: skip
     run.add_argument("--tag", default="", help="free-form label stored in every row")
     run.add_argument("--session", default="", help="session name (default: timestamp)")
     run.add_argument("--out", default="", help="results file (default <home>/results/results.jsonl)")
@@ -1297,18 +2005,28 @@ def main() -> int:
     summ.add_argument("files", nargs="+")
     summ.add_argument("--session", default="", help="only these sessions (comma list)")
     summ.add_argument("--tag", default="", help="only these tags (comma list)")
+    summ.add_argument("--pool", action="store_true",
+                      help="merge runs of different sessions or adapter versions into one "
+                           "cell instead of refusing")  # fmt: skip
     summ.add_argument("--out", default="", help="write to a file instead of standard output")
+    return ap
 
-    args = ap.parse_args()
+
+def main() -> int:
+    args = build_parser().parse_args()
     try:
         if args.command == "summarize":
             return cmd_summarize(args)
+        if args.command == "selftest":
+            return cmd_selftest()
         if args.command == "clean":
             ns_sh("down")
             return 0
         ctx = Context(args)
         if args.command == "list":
             return cmd_list(ctx)
+        if args.command == "check":
+            return cmd_check(ctx, args)
         if os.geteuid() != 0:
             raise BenchError("root is required")
         if not shutil.which("nsenter") or not shutil.which("unshare"):

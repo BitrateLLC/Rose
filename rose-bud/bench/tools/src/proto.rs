@@ -20,6 +20,12 @@ pub enum Request {
     Receive {
         /// Transfer identifier chosen by the client.
         id: u64,
+        /// How long the client had already been working on the transfer
+        /// (connection set-up) when it sent this request. The sink starts
+        /// its per-second record at this offset, so that the record is on
+        /// the client's clock and includes the set-up time, as a download
+        /// measured by the client does.
+        offset_ms: u64,
     },
     /// Return the JSON report of transfer `id`, waiting up to `wait_ms` for
     /// it to finish.
@@ -37,7 +43,7 @@ impl Request {
         let (mode, arg, id) = match self {
             Self::SendBytes(n) => (1u8, n, 0),
             Self::SendMillis(ms) => (2, ms, 0),
-            Self::Receive { id } => (3, 0, id),
+            Self::Receive { id, offset_ms } => (3, offset_ms, id),
             Self::Query { id, wait_ms } => (4, wait_ms, id),
         };
         let mut h = [0u8; HEADER_LEN];
@@ -58,7 +64,7 @@ impl Request {
         match h[4] {
             1 => Ok(Self::SendBytes(arg)),
             2 => Ok(Self::SendMillis(arg)),
-            3 => Ok(Self::Receive { id }),
+            3 => Ok(Self::Receive { id, offset_ms: arg }),
             4 => Ok(Self::Query { id, wait_ms: arg }),
             m => Err(format!("unknown mode {m}")),
         }
@@ -207,7 +213,14 @@ mod tests {
         for req in [
             Request::SendBytes(64),
             Request::SendMillis(15_000),
-            Request::Receive { id: 0xDEAD_BEEF },
+            Request::Receive {
+                id: 0xDEAD_BEEF,
+                offset_ms: 0,
+            },
+            Request::Receive {
+                id: 7,
+                offset_ms: 1234,
+            },
             Request::Query {
                 id: 7,
                 wait_ms: 5000,

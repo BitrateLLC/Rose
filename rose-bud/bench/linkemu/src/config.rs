@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-use crate::shaper::{DirConfig, GilbertElliott, Order, QueueLimit, UdpPolicy};
+use crate::shaper::{DirConfig, Fade, GilbertElliott, Order, QueueLimit, UdpPolicy};
 
 /// Usage text printed by `--help` and on argument errors.
 pub const USAGE: &str = "\
@@ -32,6 +32,8 @@ OPTIONS:
     --spin-us <N>         busy-wait this long before each deadline [default: 30]
     --rt-prio <N>         run the forwarding threads as SCHED_FIFO with this
                           priority (1-99); 0 keeps the normal scheduler [default: 0]
+    --long-stall-ms <N>   count stalls of a forwarding thread longer than this
+                          separately (stall_long_count)     [default: 20]
     --stats-file <FILE>   write JSON counters here on SIGUSR1 and on exit
                           (default: standard output)
     --ready-file <FILE>   create this file (containing the PID) once both
@@ -48,7 +50,19 @@ SPEC is a comma-separated list of key=value items:
     loss=<N>[%]                    independent loss probability (0.01 or 1%)
     ge=<p>:<r>[:<lossBad>[:<lossGood>]]
                                    Gilbert-Elliott burst loss, per-packet
-                                   transition probabilities (each may use %)
+                                   transition probabilities (each may use %).
+                                   A burst is 1/r packets, so its length in
+                                   time shrinks as the sender speeds up
+    fade=<good>:<bad>[:<lossBad>[:<lossGood>]]
+                                   time-correlated loss: good and bad periods
+                                   with exponentially distributed lengths of
+                                   the given means (durations, e.g. 1980ms:20ms);
+                                   lossBad defaults to 100%, lossGood to 0
+    outage=<period>:<duration>     drop everything for <duration> once per
+                                   <period> (e.g. 5s:200ms), at the end of
+                                   each period. fade and outage exclude each
+                                   other. With the same spec in both
+                                   directions the periods coincide
     order=loss-first|queue-first   where loss sits relative to the bottleneck
                                                               [default: loss-first]
     mtu=<N>                        path MTU: larger packets are dropped silently
@@ -95,6 +109,8 @@ pub struct Config {
     pub spin_ns: u64,
     /// `SCHED_FIFO` priority of the forwarding threads (0 = normal scheduling).
     pub rt_prio: i32,
+    /// Stalls of a forwarding thread longer than this count as long ones.
+    pub long_stall_ns: u64,
     /// Where statistics go (`None` = standard output).
     pub stats_file: Option<PathBuf>,
     /// File created when the link is ready.
@@ -220,6 +236,49 @@ fn parse_ge(s: &str) -> Result<GilbertElliott, String> {
     })
 }
 
+fn parse_fade(s: &str) -> Result<Fade, String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if !(2..=4).contains(&parts.len()) {
+        return Err(format!(
+            "fade expects good:bad[:lossBad[:lossGood]], got '{s}'"
+        ));
+    }
+    let good_ns = parse_duration_ns(parts[0])?;
+    let bad_ns = parse_duration_ns(parts[1])?;
+    if good_ns == 0 || bad_ns == 0 {
+        return Err(format!("fade periods must be positive, got '{s}'"));
+    }
+    let loss_bad = parts.get(2).map_or(Ok(1.0), |v| parse_probability(v))?;
+    let loss_good = parts.get(3).map_or(Ok(0.0), |v| parse_probability(v))?;
+    Ok(Fade {
+        good_ns,
+        bad_ns,
+        loss_bad,
+        loss_good,
+        periodic: false,
+    })
+}
+
+fn parse_outage(s: &str) -> Result<Fade, String> {
+    let (period, duration) = s
+        .split_once(':')
+        .ok_or_else(|| format!("outage expects period:duration, got '{s}'"))?;
+    let period_ns = parse_duration_ns(period)?;
+    let bad_ns = parse_duration_ns(duration)?;
+    if bad_ns == 0 || bad_ns >= period_ns {
+        return Err(format!(
+            "outage duration must be positive and shorter than the period, got '{s}'"
+        ));
+    }
+    Ok(Fade {
+        good_ns: period_ns - bad_ns,
+        bad_ns,
+        loss_bad: 1.0,
+        loss_good: 0.0,
+        periodic: true,
+    })
+}
+
 /// Intermediate state of the UDP policer options, which may arrive in any order.
 #[derive(Debug, Clone, Copy, Default)]
 struct UdpOpts {
@@ -246,6 +305,18 @@ fn apply_spec(cfg: &mut DirConfig, udp: &mut UdpOpts, spec: &str) -> Result<(), 
                 cfg.ge = match value.trim() {
                     "" | "none" | "off" => None,
                     v => Some(parse_ge(v)?),
+                }
+            }
+            "fade" => {
+                cfg.fade = match value.trim() {
+                    "" | "none" | "off" => None,
+                    v => Some(parse_fade(v)?),
+                }
+            }
+            "outage" => {
+                cfg.fade = match value.trim() {
+                    "" | "none" | "off" => None,
+                    v => Some(parse_outage(v)?),
                 }
             }
             "order" => {
@@ -327,6 +398,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Str
     let mut seed = 1u64;
     let mut spin_us = 30u64;
     let mut rt_prio = 0i32;
+    let mut long_stall_ms = 20u64;
     let mut stats_file = None;
     let mut ready_file = None;
 
@@ -364,6 +436,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Str
             "--seed" => seed = num(value()?, "--seed")?,
             "--spin-us" => spin_us = num(value()?, "--spin-us")?,
             "--rt-prio" => rt_prio = num(value()?, "--rt-prio")? as i32,
+            "--long-stall-ms" => long_stall_ms = num(value()?, "--long-stall-ms")?,
             "--stats-file" => stats_file = Some(PathBuf::from(value()?)),
             "--ready-file" => ready_file = Some(PathBuf::from(value()?)),
             other => return Err(format!("unknown argument '{other}'")),
@@ -408,6 +481,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Str
         seed,
         spin_ns: spin_us * 1000,
         rt_prio,
+        long_stall_ns: long_stall_ms * 1_000_000,
         stats_file,
         ready_file,
     })))
@@ -485,6 +559,58 @@ mod tests {
             }
         );
         assert_eq!(cfg.up.udp, UdpPolicy::Block);
+    }
+
+    #[test]
+    fn fade_and_outage_specs() {
+        let cli = "--ns-a /a --ns-b /b --both fade=1980ms:20ms --down outage=5s:200ms";
+        let Parsed::Run(cfg) = parse_args(args(cli)).unwrap() else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            cfg.up.fade,
+            Some(Fade {
+                good_ns: 1_980_000_000,
+                bad_ns: 20_000_000,
+                loss_bad: 1.0,
+                loss_good: 0.0,
+                periodic: false,
+            })
+        );
+        // The later key replaces the earlier one: one fade stage per direction.
+        assert_eq!(
+            cfg.down.fade,
+            Some(Fade {
+                good_ns: 4_800_000_000,
+                bad_ns: 200_000_000,
+                loss_bad: 1.0,
+                loss_good: 0.0,
+                periodic: true,
+            })
+        );
+        assert_eq!(cfg.txqueuelen, 1000);
+        assert_eq!(cfg.long_stall_ns, 20_000_000);
+        let cli = "--ns-a /a --ns-b /b --txqueuelen 10000 --long-stall-ms 35 \
+                   --both fade=1s:50ms:50%:1%,fade=off";
+        let Parsed::Run(cfg) = parse_args(args(cli)).unwrap() else {
+            panic!("expected run");
+        };
+        assert_eq!(cfg.up.fade, None);
+        assert_eq!(cfg.txqueuelen, 10000);
+        assert_eq!(cfg.long_stall_ns, 35_000_000);
+        let partial = parse_fade("1s:50ms:50%:1%").unwrap();
+        assert_eq!((partial.loss_bad, partial.loss_good), (0.5, 0.01));
+        for bad in [
+            "fade=1s",
+            "fade=0:20ms",
+            "fade=1s:0",
+            "outage=5s",
+            "outage=200ms:5s",
+            "outage=5s:0",
+        ] {
+            let cli = format!("--ns-a /a --ns-b /b --both {bad}");
+            assert!(parse_args(args(&cli)).is_err(), "{bad}");
+        }
     }
 
     #[test]
