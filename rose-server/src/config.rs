@@ -294,6 +294,12 @@ fn build_inbounds(
         }
         "bud" => {
             reject_transport_field(obj, path, "bud")?;
+            // A limit that would be accepted and then not enforced.
+            if max_connections.is_some() {
+                return Err(format!(
+                    "{path}.max_connections: inbound type 'bud' has no connection limit"
+                ));
+            }
             let cfg = bud_config(obj, path, listen.clone(), handshake_timeout)?;
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
@@ -1384,7 +1390,7 @@ fn bud_config(
         // Not an error: configurations written for `brutal` keep loading when the
         // controller is changed. But nobody should take the limits for enforced.
         eprintln!(
-            "[WARN] {path}: max_send_mbps and send_mbps only limit the rate of \"congestion\": \"brutal\"; with \"{}\" they have no effect",
+            "[rose] WARNING: inbound at {path}: max_send_mbps and send_mbps only limit the rate of \"congestion\": \"brutal\"; with \"{}\" they have no effect",
             cfg.congestion
         );
     }
@@ -2128,6 +2134,7 @@ mod tests {
             (format!(r#"{users}, "congestion_control": "bbr""#), ".congestion_control: unknown"),
             (format!(r#"{users}, "max_send_mpbs": 100"#), ".max_send_mpbs: unknown"),
             (format!(r#"{users}, "salamander": "x""#), ".salamander: unknown"),
+            (format!(r#"{users}, "max_connections": 100"#), ".max_connections: inbound type 'bud'"),
             (
                 format!(r#""users": [{{ "name": "alice", "key": "{user_key}", "send_mpbs": 5 }}]"#),
                 ".users[0].send_mpbs: unknown",
