@@ -48,7 +48,6 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
         Some(v) => parse_routing(v, "routing")?,
         None => Arc::new(DefaultDialer::new(Some(Duration::from_secs(15)))),
     };
-    let dialer_times_out = dialer_times_out(obj);
 
     let inbounds_arr: &[JsonValue] = match obj.get("inbounds") {
         Some(v) => expect_array(v, "inbounds")?,
@@ -61,7 +60,7 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
     for (idx, item) in inbounds_arr.iter().enumerate() {
         let path = format!("inbounds[{idx}]");
         let item_obj = expect_object(item, &path)?;
-        let built = build_inbounds(item_obj, &path, Arc::clone(&dialer), dialer_times_out)?;
+        let built = build_inbounds(item_obj, &path, Arc::clone(&dialer))?;
         for (inbound, summary) in built {
             runtime
                 .add_arc_inbound(inbound)
@@ -74,19 +73,6 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
         runtime,
         inbound_summaries: summaries,
     })
-}
-
-/// Whether the shared dialer gives up on a destination by itself. Without a `routing`
-/// block it does, after 15 s; a `routing` block without `connect_timeout_secs` makes a
-/// dialer that waits as long as the system does.
-fn dialer_times_out(root: &BTreeMap<String, JsonValue>) -> bool {
-    match root.get("routing") {
-        Some(JsonValue::Object(routing)) => !matches!(
-            routing.get("connect_timeout_secs"),
-            None | Some(JsonValue::Null)
-        ),
-        _ => true,
-    }
 }
 
 fn parse_routing(val: &JsonValue, path: &str) -> ConfigResult<Arc<dyn Dialer>> {
@@ -209,7 +195,6 @@ fn build_inbounds(
     obj: &BTreeMap<String, JsonValue>,
     path: &str,
     dialer: Arc<dyn Dialer>,
-    dialer_times_out: bool,
 ) -> ConfigResult<Vec<(Arc<dyn Inbound>, String)>> {
     let tag = req_str(obj, "tag", path)?.to_owned();
     let proto_type = req_str(obj, "type", path)?.to_ascii_lowercase();
@@ -314,7 +299,7 @@ fn build_inbounds(
         }
         "bud" => {
             reject_transport_field(obj, path, "bud")?;
-            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout, dialer_times_out)?;
+            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout)?;
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = format!("{tag} (bud @ {listen})");
@@ -1379,20 +1364,16 @@ fn bud_config(
     path: &str,
     listen: Endpoint,
     handshake_timeout: Option<Duration>,
-    dialer_times_out: bool,
 ) -> ConfigResult<rose_bud::BudServerConfig> {
     let keys = rose_bud::ServerKeys::from_base64(req_str(obj, "private_key", path)?)
         .map_err(|e| format!("{path}.private_key: {e}"))?;
     let users = parse_bud_users(obj, path)?;
     let user_limits = users.iter().any(|user| user.send_rate_limit.is_some());
     let mut cfg = rose_bud::BudServerConfig::new(listen, keys, users);
-    // Destinations are dialled through the shared dialer. Its connect timeout
-    // (`routing.connect_timeout_secs`) applies as for every other inbound; when it has
-    // none, Bud's own (10 s) stays, so that a destination that does not answer is
-    // reported to the client instead of holding its stream for minutes.
-    if dialer_times_out {
-        cfg = cfg.with_dial_timeout(None);
-    }
+    // Destinations are dialled through the shared dialer, which always gives up by
+    // itself (`routing.connect_timeout_secs`, 15 s when not set), as for every other
+    // inbound. Bud's own dial timeout would only cut that short.
+    cfg = cfg.with_dial_timeout(None);
     if let Some(cc) = opt_str(obj, "congestion", path)? {
         cfg = cfg.with_congestion(
             cc.to_ascii_lowercase()
@@ -1461,6 +1442,7 @@ fn parse_bud_users(
     for (i, item) in arr.iter().enumerate() {
         let upath = format!("{path}.users[{i}]");
         let uobj = expect_object(item, &upath)?;
+        reject_unknown_keys(uobj, &["name", "key", "secret", "send_mbps"], &upath)?;
         let name = req_str(uobj, "name", &upath)?;
         if name.is_empty() {
             return Err(format!("{upath}.name must not be empty"));
@@ -1710,6 +1692,17 @@ fn validate_inbound_keys(
             "udp",
         ],
         "tuic" => &["users", "congestion_control"],
+        "bud" => &[
+            "private_key",
+            "users",
+            "congestion",
+            "max_send_mbps",
+            "recv_mbps",
+            "idle_timeout_secs",
+            "udp",
+            "zero_rtt",
+            "quic",
+        ],
         "masque" => &["users", "allow_anonymous"],
         "vless" | "vmess" | "anytls" | "naive" => &["users"],
         "trojan" => &["users", "fallbacks"],
@@ -2128,64 +2121,56 @@ mod tests {
     }
 
     /// The options of a Bud inbound as the server would run with them.
-    fn bud_options(body: &str, root: &str) -> rose_bud::BudServerConfig {
+    fn bud_options(body: &str) -> rose_bud::BudServerConfig {
         let private_key = rose_bud::ServerKeys::generate().secret_base64();
         let user_key = rose_bud::UserKey::generate().to_base64();
         let raw = format!(
-            r#"{{ {root} "inbound": {{ "private_key": "{private_key}", "users": [{{ "name": "alice", "key": "{user_key}" }}] {body} }} }}"#
+            r#"{{ "private_key": "{private_key}", "users": [{{ "name": "alice", "key": "{user_key}" }}] {body} }}"#
         );
         let parsed = json::parse(&raw).unwrap();
-        let root = expect_object(&parsed, "root").unwrap();
-        let inbound = expect_object(&root["inbound"], "inbound").unwrap();
-        bud_config(
-            inbound,
-            "inbound",
-            Endpoint::new("127.0.0.1", 4433),
-            None,
-            dialer_times_out(root),
-        )
-        .unwrap()
+        let inbound = expect_object(&parsed, "inbound").unwrap();
+        bud_config(inbound, "inbound", Endpoint::new("127.0.0.1", 4433), None).unwrap()
     }
 
     #[test]
     fn bud_inbound_defaults() {
-        let cfg = bud_options("", "");
+        let cfg = bud_options("");
         assert_eq!(cfg.congestion, rose_bud::CongestionControl::Bbr);
         assert_eq!(cfg.max_send_rate, None);
         assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(180));
         assert_eq!(cfg.handshake_timeout, Duration::from_secs(10));
         assert!(cfg.udp_enabled && cfg.accept_zero_rtt);
+        // The shared dialer always gives up by itself (`routing.connect_timeout_secs`,
+        // 15 s when not set), so Bud does not put a shorter limit of its own in front.
+        assert_eq!(cfg.dial_timeout, None);
 
         let cfg = bud_options(
             r#", "congestion": "Brutal", "max_send_mbps": 0.5, "idle_timeout_secs": 30"#,
-            "",
         );
         assert_eq!(cfg.congestion, rose_bud::CongestionControl::Brutal);
         assert_eq!(cfg.max_send_rate, Some(62_500));
         assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(30));
     }
 
-    /// Bud leaves the time a destination gets to the shared dialer, but only when
-    /// that dialer has a limit: a destination that never answers must not hold a
-    /// client's stream for as long as the system keeps trying.
+    /// Typing mistakes must not silently turn an option off.
     #[test]
-    fn bud_inbound_keeps_its_dial_timeout_when_the_dialer_has_none() {
-        // No `routing` block: the default dialer gives up after 15 s.
-        assert_eq!(bud_options("", "").dial_timeout, None);
-        assert_eq!(
-            bud_options("", r#""routing": { "connect_timeout_secs": 30 },"#).dial_timeout,
-            None
-        );
-        for routing in [
-            r#""routing": {},"#,
-            r#""routing": { "rules": [] },"#,
-            r#""routing": { "connect_timeout_secs": null },"#,
+    fn bud_inbound_rejects_unknown_fields() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+        for (body, expect) in [
+            (format!(r#"{users}, "congestion_control": "bbr""#), ".congestion_control: unknown"),
+            (format!(r#"{users}, "max_send_mpbs": 100"#), ".max_send_mpbs: unknown"),
+            (format!(r#"{users}, "salamander": "x""#), ".salamander: unknown"),
+            (
+                format!(r#""users": [{{ "name": "alice", "key": "{user_key}", "send_mpbs": 5 }}]"#),
+                ".users[0].send_mpbs: unknown",
+            ),
         ] {
-            assert_eq!(
-                bud_options("", routing).dial_timeout,
-                Some(Duration::from_secs(10)),
-                "{routing}"
-            );
+            let message = load_str(&bud_inbound(&private_key, &body))
+                .err()
+                .expect("config must be rejected");
+            assert!(message.contains(expect), "{body}: {message}");
         }
     }
 }
