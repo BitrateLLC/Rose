@@ -55,7 +55,10 @@ async fn small_echo() {
             .iter()
             .all(|(user, dest)| user == "alice" && *dest == target.addr.to_string())
     );
-    let traffic = server.dialer.traffic("alice");
+    let traffic = server
+        .dialer
+        .traffic_when("alice", |t| (t.tcp_up, t.tcp_down) == (10, 10))
+        .await;
     assert_eq!((traffic.tcp_up, traffic.tcp_down), (10, 10));
     assert_eq!(traffic.tcp_sessions, 3);
 }
@@ -71,7 +74,10 @@ async fn multi_megabyte_echo_keeps_every_byte() {
     assert_eq!(back.len(), data.len());
     assert_eq!(hash(&back), hash(&data));
 
-    let traffic = server.dialer.traffic("alice");
+    let traffic = server
+        .dialer
+        .traffic_when("alice", |t| (t.tcp_up, t.tcp_down) == (6 << 20, 6 << 20))
+        .await;
     assert_eq!((traffic.tcp_up, traffic.tcp_down), (6 << 20, 6 << 20));
 }
 
@@ -479,7 +485,14 @@ async fn users_are_separated_and_strangers_rejected() {
     assert!(requests.contains(&("alice".to_string(), echo.addr.to_string())));
     assert!(requests.contains(&("bob".to_string(), sink.addr.to_string())));
     assert_eq!(requests.len(), 2);
-    let (a, b) = (server.dialer.traffic("alice"), server.dialer.traffic("bob"));
+    let a = server
+        .dialer
+        .traffic_when("alice", |t| (t.tcp_up, t.tcp_down) == (3000, 3000))
+        .await;
+    let b = server
+        .dialer
+        .traffic_when("bob", |t| t.tcp_up == 500 && t.tcp_down > 0)
+        .await;
     assert_eq!((a.tcp_up, a.tcp_down), (3000, 3000));
     assert_eq!(
         (b.tcp_up, b.tcp_down),
@@ -648,9 +661,11 @@ fn scaled_down(transport: &mut rose_bud::BudTransport) {
 /// Streams the windows are documented to carry while their reader stopped.
 const STALLED: usize = 7;
 
-/// Waits until `counter` has not moved for half a second and returns it.
+/// Waits until `counter` has not moved for half a second and returns it. The streams
+/// move tens of megabytes before they stall, which an unoptimised build on a busy
+/// machine does slowly, so the bound is that of a bulk transfer, not of a single step.
 async fn settled(counter: impl Fn() -> u64) -> u64 {
-    within("stall", async {
+    let wait = async {
         let mut last = counter();
         let mut quiet = 0;
         while quiet < 5 {
@@ -660,8 +675,11 @@ async fn settled(counter: impl Fn() -> u64) -> u64 {
             last = now;
         }
         last
-    })
-    .await
+    };
+    match tokio::time::timeout(Duration::from_secs(60), wait).await {
+        Ok(value) => value,
+        Err(_) => panic!("timed out: stall"),
+    }
 }
 
 /// The server's stream and connection windows leave room for uploads whose destination

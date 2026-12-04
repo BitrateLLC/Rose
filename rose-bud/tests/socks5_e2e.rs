@@ -370,7 +370,11 @@ async fn udp_associate_relays_datagrams() {
             .iter()
             .all(|source| source.port() == sources[0].port())
     );
-    assert_eq!(server.dialer.traffic("alice").udp_up, 4 + 7 + 9000);
+    let traffic = server
+        .dialer
+        .traffic_when("alice", |t| t.udp_up == 4 + 7 + 9000)
+        .await;
+    assert_eq!(traffic.udp_up, 4 + 7 + 9000);
 
     // The association ends with its control connection: the relay port is released.
     drop(control);

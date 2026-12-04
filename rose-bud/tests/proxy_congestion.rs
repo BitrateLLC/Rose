@@ -275,7 +275,8 @@ async fn brutal_download_holds_the_declared_rate() {
     let unlimited = ProxyServer::start().await;
     let relay = DelayRelay::start(unlimited.addr, ONE_WAY).await;
     let client = connected(unlimited.client_config_via(relay.addr)).await;
-    let rate = download_rate(&client, 6_000_000).await;
+    // Long enough for the start of the connection not to weigh on the average.
+    let rate = download_rate(&client, 16_000_000).await;
     println!("download on the same path without a rate: {rate:.0} B/s");
     assert!(
         rate > 1.3 * measured[1],
