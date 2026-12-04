@@ -1,16 +1,17 @@
 //! The Bud proxy client: one outer connection, opened on first use and re-opened after
 //! it dies, carrying relayed TCP connections and UDP sessions.
 
+use crate::budget::DatagramBudget;
 use crate::congestion::{
     BrutalFactory, BrutalHandle, CongestionControl, bbr_factory, cubic_factory,
 };
 use crate::connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
 use crate::protocol::{
-    DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, Settings, encode_tcp_request,
-    random_padding,
+    DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, MAX_PADDING, Settings,
+    encode_tcp_request, random_padding,
 };
 use crate::quic::{LossGate, QuicPolicy};
-use crate::stream::BudStream;
+use crate::stream::{BudStream, KeepAlive};
 use crate::udp::{Direction, FlowKey, Mux, UdpCounters, UdpStats};
 use crate::{BudCipher, BudTransport, Error, Result, ServerPublicKey, UserKey};
 use bytes::Bytes;
@@ -28,12 +29,22 @@ use tokio::sync::{mpsc, watch};
 const FIRST_FLIGHT_DATA: usize = 1024;
 /// Sender-side flows idle for this long are forgotten.
 const FLOW_IDLE: Duration = Duration::from_secs(60);
+/// UDP payloads of a first flight that are kept so that they can be sent again when
+/// the server refuses the flight.
+const EARLY_DATAGRAMS: usize = 32;
 
 /// Configuration of a [`BudClient`].
 #[derive(Clone, Debug)]
 pub struct BudClientConfig {
     /// The server's UDP address; a host name is resolved again for every connection.
+    ///
+    /// A name may resolve to several addresses. A connection goes to the address the
+    /// last established connection used, or to the first one; every attempt that ends
+    /// without a completed handshake moves on to the next address.
     pub server: Endpoint,
+    /// Addresses to use instead of resolving [`BudClientConfig::server`]. Empty by
+    /// default.
+    pub server_addresses: Vec<SocketAddr>,
     /// The server's static public key.
     pub server_public_key: ServerPublicKey,
     /// This user's key.
@@ -56,15 +67,30 @@ pub struct BudClientConfig {
     pub quic: Option<QuicPolicy>,
     /// Whether requests may ride in the first flight (0-RTT). When `false`, nothing is
     /// sent before the handshake completed, which costs one round trip on a cold start
-    /// and gives every request forward secrecy. Must be `false` towards servers that
-    /// do not accept 0-RTT.
+    /// and gives every request forward secrecy.
+    ///
+    /// A server may refuse the data of a first flight. Requests that were sent in it
+    /// are then sent again after the handshake, without the application noticing, so
+    /// this may stay `true` towards such a server; it only costs the bytes sent twice.
     pub zero_rtt: bool,
     /// How long a handshake may take.
     pub handshake_timeout: Duration,
     /// Each connection keeps itself alive with an interval drawn from this range
     /// (section 7 of the design: 15 to 25 seconds, not a constant).
     pub keep_alive: Option<(Duration, Duration)>,
-    /// Requests are padded with a random number of bytes up to this.
+    /// The outer connection is given up, and replaced by the next request, when the
+    /// client has been sending for this long without receiving anything at all.
+    ///
+    /// Keep-alives do not notice a server that is gone: QUIC's idle timer is restarted
+    /// by what the client itself sends, so a connection to a server that lost its state
+    /// (a restart, a changed address mapping on the path) would otherwise look alive
+    /// until [`BudTransport::max_idle_timeout`] after the last packet from the server
+    /// (180 s by default), and every request in that time would hang. With this
+    /// watchdog an idle client notices within one keep-alive interval plus this time,
+    /// a client that is sending within this time. `None` turns it off.
+    pub dead_peer_timeout: Option<Duration>,
+    /// Requests are padded with a random number of bytes up to this (at most
+    /// [`MAX_PADDING`]).
     pub request_padding: u16,
     /// Local address to bind; defaults to the wildcard address of the server's family.
     pub bind_addr: Option<SocketAddr>,
@@ -78,6 +104,7 @@ impl BudClientConfig {
     pub fn new(server: Endpoint, server_public_key: ServerPublicKey, user_key: UserKey) -> Self {
         Self {
             server,
+            server_addresses: Vec::new(),
             server_public_key,
             user_key,
             cipher: BudCipher::preferred(),
@@ -89,6 +116,7 @@ impl BudClientConfig {
             zero_rtt: true,
             handshake_timeout: Duration::from_secs(10),
             keep_alive: Some((Duration::from_secs(15), Duration::from_secs(25))),
+            dead_peer_timeout: Some(Duration::from_secs(15)),
             request_padding: 0,
             bind_addr: None,
             flow_table_size: DEFAULT_FLOW_TABLE_SIZE,
@@ -118,7 +146,7 @@ impl BudClientConfig {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.congestion == CongestionControl::Brutal
             && self.up_rate == 0
             && self.transport.congestion.is_none()
@@ -136,8 +164,34 @@ impl BudClientConfig {
         {
             return Err(Error::Config("invalid keep_alive range"));
         }
+        if self
+            .dead_peer_timeout
+            .is_some_and(|timeout| timeout.is_zero())
+        {
+            return Err(Error::Config("dead_peer_timeout must be non-zero"));
+        }
+        if u64::from(self.request_padding) > MAX_PADDING {
+            return Err(Error::Config("request_padding exceeds MAX_PADDING"));
+        }
+        if self.handshake_timeout.is_zero() {
+            return Err(Error::Config("handshake_timeout must be non-zero"));
+        }
         Ok(())
     }
+}
+
+/// Why an outer connection could not be established; see [`BudClient::failures`].
+#[derive(Clone, Debug)]
+pub struct TunnelFailure {
+    /// The address that was tried, when the server's name could be resolved.
+    pub server: Option<SocketAddr>,
+    /// The server did not answer the handshake in time. A Bud server stays silent
+    /// towards anything it cannot verify, so this is also what a wrong server key, an
+    /// unknown user key or a clock that is off by more than the timestamp window
+    /// look like.
+    pub timed_out: bool,
+    /// The error, as text.
+    pub reason: String,
 }
 
 /// Progress of a tunnel's handshake.
@@ -151,13 +205,72 @@ enum Phase {
     Failed(Option<quinn::ConnectionError>),
 }
 
+/// Which of the server's addresses connections go to.
+#[derive(Debug, Default)]
+struct Route {
+    /// The address of the last connection whose handshake completed.
+    pinned: Option<SocketAddr>,
+    /// Attempts in a row that ended before their handshake completed.
+    failures: usize,
+}
+
+/// The address for the next connection attempt: the pinned one first, then the others
+/// in the order they were resolved, one step further for every failed attempt.
+fn pick_address(
+    candidates: &[SocketAddr],
+    pinned: Option<SocketAddr>,
+    failures: usize,
+) -> Option<SocketAddr> {
+    let mut order: Vec<SocketAddr> = Vec::with_capacity(candidates.len());
+    order.extend(pinned.filter(|pinned| candidates.contains(pinned)));
+    for candidate in candidates {
+        if !order.contains(candidate) {
+            order.push(*candidate);
+        }
+    }
+    order.get(failures % order.len().max(1)).copied()
+}
+
+type UdpDelivery = (Bytes, SocketAddr);
+
+/// What the tasks of a tunnel share with the client. They must not hold the client
+/// itself: the client closes its tunnel when its last handle is dropped.
+struct Shared {
+    sessions: Mutex<HashMap<u64, mpsc::Sender<UdpDelivery>>>,
+    route: Mutex<Route>,
+    failures: watch::Sender<Option<TunnelFailure>>,
+}
+
+impl Shared {
+    /// Records an attempt that ended before its handshake completed.
+    fn failed(&self, server: Option<SocketAddr>, error: &Error) {
+        self.route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failures += 1;
+        self.failures.send_replace(Some(TunnelFailure {
+            server,
+            timed_out: matches!(error, Error::HandshakeTimeout),
+            reason: error.to_string(),
+        }));
+    }
+
+    fn established(&self, server: SocketAddr) {
+        let mut route = self.route.lock().unwrap_or_else(|e| e.into_inner());
+        route.pinned = Some(server);
+        route.failures = 0;
+    }
+}
+
 /// One outer connection and the proxy state that lives and dies with it.
 struct Tunnel {
     connection: quinn::Connection,
+    server_addr: SocketAddr,
     /// The connection attempt until its first flight is released.
     connecting: Mutex<Option<BudConnecting>>,
-    /// Keeps the endpoint (and its socket) alive after the handshake.
-    established: OnceLock<BudConnection>,
+    /// The established connection, until it ends. Dropping it lets go of the endpoint,
+    /// which closes the UDP socket once the connection is drained.
+    established: Mutex<Option<BudConnection>>,
     phase: watch::Sender<Phase>,
     settings: OnceLock<Settings>,
     mux: Mutex<Mux>,
@@ -165,11 +278,24 @@ struct Tunnel {
     /// Whether a QUIC flow to port 443 that starts now is blocked.
     block_quic: AtomicBool,
     brutal: Option<BrutalHandle>,
+    budget: DatagramBudget,
+    /// UDP datagrams sent before the handshake completed, while that is undecided.
+    early_datagrams: Mutex<Option<Vec<Bytes>>>,
 }
 
 impl Tunnel {
     fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
+    }
+
+    fn is_handshaking(&self) -> bool {
+        matches!(*self.phase.borrow(), Phase::Handshaking)
+    }
+
+    /// Marks the tunnel as unusable and closes its connection.
+    fn kill(&self) {
+        self.dead.store(true, Ordering::Release);
+        self.connection.close(0u32.into(), b"");
     }
 
     /// Waits until the handshake completed or failed.
@@ -185,12 +311,231 @@ impl Tunnel {
             _ => Err(Error::HandshakeTimeout),
         }
     }
+
+    /// Releases the first flight and starts the tasks that serve the tunnel. Does
+    /// nothing when called again.
+    fn start(self: &Arc<Self>, shared: &Arc<Shared>, config: &BudClientConfig) {
+        let Some(connecting) = self
+            .connecting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+
+        // Handshake.
+        let (this, shared_) = (self.clone(), shared.clone());
+        let (up_rate, quic, dead_peer_timeout) =
+            (config.up_rate, config.quic, config.dead_peer_timeout);
+        tokio::spawn(async move {
+            match connecting.established().await {
+                Ok(connection) => {
+                    let settings =
+                        Settings::decode(&connection.server_settings).unwrap_or_default();
+                    this.mux
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_peer_table(settings.flow_table_size);
+                    if let Some(brutal) = &this.brutal
+                        && settings.rx_rate > 0
+                    {
+                        brutal.set_rate(up_rate.min(settings.rx_rate));
+                    }
+                    let policy = quic.unwrap_or(settings.quic);
+                    this.block_quic
+                        .store(policy == QuicPolicy::Block, Ordering::Release);
+                    let _ = this.settings.set(settings);
+                    shared_.established(this.server_addr);
+                    let zero_rtt_accepted = connection.zero_rtt_accepted;
+                    // Datagrams of a refused first flight were discarded by the server:
+                    // they go out again. Streams look after themselves.
+                    let early = this
+                        .early_datagrams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if !zero_rtt_accepted {
+                        for datagram in early.into_iter().flatten() {
+                            let _ = this.connection.send_datagram(datagram);
+                        }
+                    }
+                    *this.established.lock().unwrap_or_else(|e| e.into_inner()) = Some(connection);
+                    if this.connection.close_reason().is_some() {
+                        // The death notice may have come first.
+                        this.release_endpoint();
+                    }
+                    this.phase
+                        .send_replace(Phase::Established { zero_rtt_accepted });
+                    // The watchdog, loss measurement for the `auto` policy, housekeeping.
+                    tokio::spawn(this.maintain(policy, dead_peer_timeout));
+                }
+                Err(error) => {
+                    this.dead.store(true, Ordering::Release);
+                    this.early_datagrams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    shared_.failed(Some(this.server_addr), &error);
+                    this.phase.send_replace(Phase::Failed(match error {
+                        Error::Connection(reason) => Some(reason),
+                        _ => None,
+                    }));
+                }
+            }
+        });
+
+        // Downlink datagrams.
+        let (this, shared_) = (self.clone(), shared.clone());
+        tokio::spawn(async move {
+            while let Ok(datagram) = this.connection.read_datagram().await {
+                this.on_datagram(&shared_, datagram);
+            }
+        });
+
+        // Death notice, so that the next request opens a new tunnel.
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.connection.closed().await;
+            this.dead.store(true, Ordering::Release);
+            this.release_endpoint();
+        });
+    }
+
+    fn release_endpoint(&self) {
+        self.established
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Runs once per second while the tunnel lives: watches for a server that fell
+    /// silent, feeds the loss gate behind the `auto` policy and forgets idle flows.
+    async fn maintain(self: Arc<Self>, policy: QuicPolicy, dead_peer_timeout: Option<Duration>) {
+        let mut gate = LossGate::new();
+        let stats = self.connection.stats();
+        let mut previous = stats.path;
+        let mut watchdog = Watchdog::new(stats.udp_tx.datagrams, stats.udp_rx.datagrams);
+        let second = Duration::from_secs(1);
+        let period = dead_peer_timeout.map_or(second, |timeout| {
+            (timeout / 4).clamp(Duration::from_millis(50), second)
+        });
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_second = Instant::now();
+        let mut seconds = 0u64;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.connection.closed() => return,
+            }
+            let now = Instant::now();
+            let stats = self.connection.stats();
+            if let Some(timeout) = dead_peer_timeout
+                && watchdog.silent_for(stats.udp_tx.datagrams, stats.udp_rx.datagrams, now)
+                    >= timeout
+            {
+                // The death notice task does the rest.
+                self.kill();
+                return;
+            }
+            if now.saturating_duration_since(last_second) < second {
+                continue;
+            }
+            last_second = now;
+            if policy == QuicPolicy::Auto {
+                let path = stats.path;
+                let sent = path.sent_packets.saturating_sub(previous.sent_packets);
+                let lost = path.lost_packets.saturating_sub(previous.lost_packets);
+                previous = path;
+                self.block_quic
+                    .store(gate.update(sent, lost, now), Ordering::Release);
+            }
+            seconds += 1;
+            if seconds.is_multiple_of(10) {
+                self.mux
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sweep(now, FLOW_IDLE);
+            }
+        }
+    }
+
+    fn on_datagram(&self, shared: &Shared, datagram: Bytes) {
+        let mut replies = Vec::new();
+        let received = self.mux.lock().unwrap_or_else(|e| e.into_inner()).receive(
+            datagram,
+            Instant::now(),
+            &mut replies,
+        );
+        for reply in replies {
+            let _ = self.connection.send_datagram(reply);
+        }
+        let Some(received) = received else {
+            return;
+        };
+        // Downlink packets carry the address they came from, always an IP address.
+        let ip = match received.dest.address {
+            Address::Ipv4(ip) => IpAddr::V4(ip),
+            Address::Ipv6(ip) => IpAddr::V6(ip),
+            Address::Domain(_) => return,
+        };
+        let source = SocketAddr::new(ip, received.dest.port);
+        let sender = shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&received.session)
+            .cloned();
+        if let Some(sender) = sender {
+            // A session whose owner does not read loses packets, as a socket would.
+            let _ = sender.try_send((received.payload, source));
+        }
+    }
+}
+
+/// Notices a peer that stopped answering.
+///
+/// A live peer acknowledges whatever the client sends within a fraction of a second,
+/// keep-alives included, and QUIC never sends anything unprompted for long without
+/// expecting an acknowledgement. So when datagrams keep going out and none came in
+/// since the first of them, the time since that first one is time the peer was silent.
+struct Watchdog {
+    sent: u64,
+    received: u64,
+    /// When something was first sent that nothing was received after.
+    unanswered_since: Option<Instant>,
+}
+
+impl Watchdog {
+    fn new(sent: u64, received: u64) -> Self {
+        Self {
+            sent,
+            received,
+            unanswered_since: None,
+        }
+    }
+
+    /// Takes the connection's datagram counters and returns for how long the peer has
+    /// left what was sent unanswered.
+    fn silent_for(&mut self, sent: u64, received: u64, now: Instant) -> Duration {
+        if received != self.received {
+            self.received = received;
+            self.sent = sent;
+            self.unanswered_since = None;
+        } else if sent != self.sent {
+            self.sent = sent;
+            self.unanswered_since.get_or_insert(now);
+        }
+        self.unanswered_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
 }
 
 /// Releases a new tunnel's first flight when dropped, whether or not the request that
 /// was meant to ride in it could be written.
 struct Release<'a> {
-    inner: &'a Arc<Inner>,
+    inner: &'a Inner,
     tunnel: &'a Arc<Tunnel>,
     fresh: bool,
 }
@@ -198,40 +543,66 @@ struct Release<'a> {
 impl Drop for Release<'_> {
     fn drop(&mut self) {
         if self.fresh {
-            self.inner.start(self.tunnel);
+            self.tunnel.start(&self.inner.shared, &self.inner.config);
         }
     }
 }
 
-type UdpDelivery = (Bytes, SocketAddr);
-
 struct Inner {
     config: BudClientConfig,
-    tunnel: tokio::sync::Mutex<Option<Arc<Tunnel>>>,
-    sessions: Mutex<HashMap<u64, mpsc::Sender<UdpDelivery>>>,
+    /// The tunnel requests go to. Replaced under `opening`.
+    current: Mutex<Option<Arc<Tunnel>>>,
+    /// Held while a new tunnel is prepared, so that only one is.
+    opening: tokio::sync::Mutex<()>,
+    shared: Arc<Shared>,
     next_session: AtomicU64,
     counters: Arc<UdpCounters>,
     connections_opened: AtomicU64,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The last handle is gone: the client, its clones, its streams and sessions.
+        let tunnel = self.current.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(tunnel) = tunnel.take() {
+            tunnel.kill();
+        }
+    }
+}
+
 impl Inner {
+    fn current(&self) -> Option<Arc<Tunnel>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn live(&self) -> Option<Arc<Tunnel>> {
+        self.current().filter(|tunnel| !tunnel.is_dead())
+    }
+
     /// The current tunnel, or a new one. The flag is `true` for the caller that created
     /// it and therefore has to release its first flight.
-    async fn tunnel(self: &Arc<Self>) -> Result<(Arc<Tunnel>, bool)> {
-        let (tunnel, fresh) = {
-            let mut slot = self.tunnel.lock().await;
-            match &*slot {
-                Some(tunnel) if !tunnel.is_dead() => (tunnel.clone(), false),
-                _ => {
-                    let tunnel = self.open().await?;
-                    *slot = Some(tunnel.clone());
-                    (tunnel, true)
+    async fn tunnel(&self) -> Result<(Arc<Tunnel>, bool)> {
+        let (tunnel, fresh) = match self.live() {
+            Some(tunnel) => (tunnel, false),
+            None => {
+                let _opening = self.opening.lock().await;
+                match self.live() {
+                    Some(tunnel) => (tunnel, false),
+                    None => {
+                        let tunnel = self.open().await?;
+                        *self.current.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(tunnel.clone());
+                        (tunnel, true)
+                    }
                 }
             }
         };
         if !self.config.zero_rtt {
             if fresh {
-                self.start(&tunnel);
+                tunnel.start(&self.shared, &self.config);
             }
             tunnel.ready().await?;
             return Ok((tunnel, false));
@@ -239,10 +610,36 @@ impl Inner {
         Ok((tunnel, fresh))
     }
 
-    /// Prepares a connection attempt. Nothing is sent yet.
-    async fn open(self: &Arc<Self>) -> Result<Arc<Tunnel>> {
+    /// The address the next connection attempt goes to.
+    async fn next_address(&self) -> Result<SocketAddr> {
         let config = &self.config;
-        let server_addr = config.server.resolve().await.map_err(Error::Core)?;
+        let candidates: Vec<SocketAddr> = if config.server_addresses.is_empty() {
+            tokio::net::lookup_host((config.server.host.as_str(), config.server.port))
+                .await
+                .map_err(|error| Error::Core(error.into()))?
+                .collect()
+        } else {
+            config.server_addresses.clone()
+        };
+        let (pinned, failures) = {
+            let route = self.shared.route.lock().unwrap_or_else(|e| e.into_inner());
+            (route.pinned, route.failures)
+        };
+        pick_address(&candidates, pinned, failures).ok_or_else(|| {
+            Error::Core(rose_core::Error::InvalidEndpoint(config.server.to_string()))
+        })
+    }
+
+    /// Prepares a connection attempt. Nothing is sent yet.
+    async fn open(&self) -> Result<Arc<Tunnel>> {
+        let config = &self.config;
+        let server_addr = match self.next_address().await {
+            Ok(address) => address,
+            Err(error) => {
+                self.shared.failed(None, &error);
+                return Err(error);
+            }
+        };
         let mut transport = config.transport.clone();
         let mut brutal = None;
         if transport.congestion.is_none() {
@@ -274,12 +671,20 @@ impl Inner {
         connector.transport = transport;
         connector.handshake_timeout = config.handshake_timeout;
         connector.bind_addr = config.bind_addr;
-        let connecting = BudConnector::connect(connector).await?;
+        let connecting = match BudConnector::connect(connector).await {
+            Ok(connecting) => connecting,
+            Err(error) => {
+                self.shared.failed(Some(server_addr), &error);
+                return Err(error);
+            }
+        };
         self.connections_opened.fetch_add(1, Ordering::Relaxed);
+        let budget = DatagramBudget::new(connecting.connection());
         Ok(Arc::new(Tunnel {
             connection: connecting.connection().clone(),
+            server_addr,
             connecting: Mutex::new(Some(connecting)),
-            established: OnceLock::new(),
+            established: Mutex::new(None),
             phase: watch::Sender::new(Phase::Handshaking),
             settings: OnceLock::new(),
             // Until the server's settings arrive its table is assumed to have the
@@ -292,138 +697,9 @@ impl Inner {
             dead: AtomicBool::new(false),
             block_quic: AtomicBool::new(config.quic == Some(QuicPolicy::Block)),
             brutal,
+            budget,
+            early_datagrams: Mutex::new(Some(Vec::new())),
         }))
-    }
-
-    /// Releases the first flight of `tunnel` and starts the tasks that serve it.
-    /// Does nothing when called again.
-    fn start(self: &Arc<Self>, tunnel: &Arc<Tunnel>) {
-        let Some(connecting) = tunnel
-            .connecting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        else {
-            return;
-        };
-
-        // Handshake.
-        let (inner, this) = (self.clone(), tunnel.clone());
-        tokio::spawn(async move {
-            match connecting.established().await {
-                Ok(connection) => {
-                    let settings =
-                        Settings::decode(&connection.server_settings).unwrap_or_default();
-                    this.mux
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set_peer_table(settings.flow_table_size);
-                    if let Some(brutal) = &this.brutal
-                        && settings.rx_rate > 0
-                    {
-                        brutal.set_rate(inner.config.up_rate.min(settings.rx_rate));
-                    }
-                    let policy = inner.config.quic.unwrap_or(settings.quic);
-                    this.block_quic
-                        .store(policy == QuicPolicy::Block, Ordering::Release);
-                    let _ = this.settings.set(settings);
-                    let zero_rtt_accepted = connection.zero_rtt_accepted;
-                    let _ = this.established.set(connection);
-                    this.phase
-                        .send_replace(Phase::Established { zero_rtt_accepted });
-                    // Loss measurement for the `auto` policy, and housekeeping.
-                    tokio::spawn(inner.maintain(this, policy));
-                }
-                Err(error) => {
-                    this.dead.store(true, Ordering::Release);
-                    this.phase.send_replace(Phase::Failed(match error {
-                        Error::Connection(reason) => Some(reason),
-                        _ => None,
-                    }));
-                }
-            }
-        });
-
-        // Downlink datagrams.
-        let (inner, this) = (self.clone(), tunnel.clone());
-        tokio::spawn(async move {
-            while let Ok(datagram) = this.connection.read_datagram().await {
-                inner.on_datagram(&this, datagram);
-            }
-        });
-
-        // Death notice, so that the next request opens a new tunnel.
-        let this = tunnel.clone();
-        tokio::spawn(async move {
-            this.connection.closed().await;
-            this.dead.store(true, Ordering::Release);
-        });
-    }
-
-    /// Runs once per second while the tunnel lives: feeds the loss gate behind the
-    /// `auto` policy and forgets idle flows.
-    async fn maintain(self: Arc<Self>, tunnel: Arc<Tunnel>, policy: QuicPolicy) {
-        let mut gate = LossGate::new();
-        let mut previous = tunnel.connection.stats().path;
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ticks = 0u64;
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = tunnel.connection.closed() => return,
-            }
-            let now = Instant::now();
-            if policy == QuicPolicy::Auto {
-                let path = tunnel.connection.stats().path;
-                let sent = path.sent_packets.saturating_sub(previous.sent_packets);
-                let lost = path.lost_packets.saturating_sub(previous.lost_packets);
-                previous = path;
-                tunnel
-                    .block_quic
-                    .store(gate.update(sent, lost, now), Ordering::Release);
-            }
-            ticks += 1;
-            if ticks.is_multiple_of(10) {
-                tunnel
-                    .mux
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sweep(now, FLOW_IDLE);
-            }
-        }
-    }
-
-    fn on_datagram(&self, tunnel: &Tunnel, datagram: Bytes) {
-        let mut replies = Vec::new();
-        let received = tunnel
-            .mux
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .receive(datagram, Instant::now(), &mut replies);
-        for reply in replies {
-            let _ = tunnel.connection.send_datagram(reply);
-        }
-        let Some(received) = received else {
-            return;
-        };
-        // Downlink packets carry the address they came from, always an IP address.
-        let ip = match received.dest.address {
-            Address::Ipv4(ip) => IpAddr::V4(ip),
-            Address::Ipv6(ip) => IpAddr::V6(ip),
-            Address::Domain(_) => return,
-        };
-        let source = SocketAddr::new(ip, received.dest.port);
-        let sender = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&received.session)
-            .cloned();
-        if let Some(sender) = sender {
-            // A session whose owner does not read loses packets, as a socket would.
-            let _ = sender.try_send((received.payload, source));
-        }
     }
 }
 
@@ -442,6 +718,9 @@ fn random_between(low: Duration, high: Duration) -> Duration {
 /// bytes travel in the very first datagram next to the handshake (unless
 /// [`BudClientConfig::zero_rtt`] is off), and a new one is opened by the first request
 /// after the old one died. Cloning is cheap and clones share the connection.
+///
+/// The outer connection is closed when the last handle is dropped: the client, its
+/// clones, and every [`BudStream`] and UDP session that was opened from it.
 #[derive(Clone)]
 pub struct BudClient {
     inner: Arc<Inner>,
@@ -462,8 +741,13 @@ impl BudClient {
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
-                tunnel: tokio::sync::Mutex::new(None),
-                sessions: Mutex::new(HashMap::new()),
+                current: Mutex::new(None),
+                opening: tokio::sync::Mutex::new(()),
+                shared: Arc::new(Shared {
+                    sessions: Mutex::new(HashMap::new()),
+                    route: Mutex::new(Route::default()),
+                    failures: watch::Sender::new(None),
+                }),
                 next_session: AtomicU64::new(1),
                 counters: Arc::new(UdpCounters::default()),
                 connections_opened: AtomicU64::new(0),
@@ -508,17 +792,27 @@ impl BudClient {
                     tunnel: &tunnel,
                     fresh,
                 };
-                let (mut send, recv) = tunnel.connection.open_bi().await?;
-                send.write_all(&request)
-                    .await
-                    .map_err(|error| Error::Io(error.into()))?;
+                // Asked before the stream is opened: a stream that is opened while the
+                // handshake runs is lost when the server refuses the first flight.
+                let early = tunnel.is_handshaking();
+                let (send, recv) = tunnel.connection.open_bi().await?;
+                let client: KeepAlive = self.inner.clone();
+                let mut stream = if early {
+                    let (stream, replay) = BudStream::early(send, recv, Some(client));
+                    let (connection, tunnel) = (tunnel.connection.clone(), tunnel.clone());
+                    tokio::spawn(replay.run(connection, async move {
+                        matches!(tunnel.ready().await, Ok(false))
+                    }));
+                    stream
+                } else {
+                    BudStream::new(send, recv, Some(client))
+                };
+                stream.write_all(&request).await?;
                 drop(release);
                 if first < early_data.len() {
-                    send.write_all(&early_data[first..])
-                        .await
-                        .map_err(|error| Error::Io(error.into()))?;
+                    stream.write_all(&early_data[first..]).await?;
                 }
-                Ok::<_, Error>(BudStream::new(send, recv))
+                Ok::<_, Error>(stream)
             }
             .await;
             match opened {
@@ -542,6 +836,7 @@ impl BudClient {
         let id = self.inner.next_session.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(self.inner.config.udp_queue);
         self.inner
+            .shared
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -563,58 +858,70 @@ impl BudClient {
     pub async fn connect(&self) -> Result<bool> {
         let (tunnel, fresh) = self.inner.tunnel().await?;
         if fresh {
-            self.inner.start(&tunnel);
+            tunnel.start(&self.inner.shared, &self.inner.config);
         }
         tunnel.ready().await
     }
 
     /// Closes the outer connection. The next request opens a new one.
     pub fn close(&self) {
-        if let Ok(slot) = self.inner.tunnel.try_lock()
-            && let Some(tunnel) = &*slot
-        {
-            tunnel.dead.store(true, Ordering::Release);
-            tunnel.connection.close(0u32.into(), b"");
+        let tunnel = self
+            .inner
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tunnel) = tunnel {
+            tunnel.kill();
         }
     }
 
     /// The current outer connection, if one is open.
     pub fn connection(&self) -> Option<quinn::Connection> {
-        let slot = self.inner.tunnel.try_lock().ok()?;
-        slot.as_ref()
-            .filter(|tunnel| !tunnel.is_dead())
-            .map(|tunnel| tunnel.connection.clone())
+        self.inner.live().map(|tunnel| tunnel.connection.clone())
     }
 
     /// The settings the server sent on the current outer connection, once its
     /// handshake completed.
     pub fn server_settings(&self) -> Option<Settings> {
-        let slot = self.inner.tunnel.try_lock().ok()?;
-        slot.as_ref()
+        self.inner
+            .current()
             .and_then(|tunnel| tunnel.settings.get().copied())
     }
 
     /// The Brutal controller's handle of the current outer connection, when Brutal is
     /// in use.
     pub fn brutal(&self) -> Option<BrutalHandle> {
-        let slot = self.inner.tunnel.try_lock().ok()?;
-        slot.as_ref().and_then(|tunnel| tunnel.brutal.clone())
+        self.inner
+            .current()
+            .and_then(|tunnel| tunnel.brutal.clone())
     }
 
     /// Whether a QUIC flow to port 443 that starts now would be blocked.
     pub fn blocking_quic(&self) -> bool {
-        match self.inner.tunnel.try_lock() {
-            Ok(slot) => slot.as_ref().map_or(
-                self.inner.config.quic == Some(QuicPolicy::Block),
-                |tunnel| tunnel.block_quic.load(Ordering::Acquire),
-            ),
-            Err(_) => self.inner.config.quic == Some(QuicPolicy::Block),
-        }
+        self.inner.current().map_or(
+            self.inner.config.quic == Some(QuicPolicy::Block),
+            |tunnel| tunnel.block_quic.load(Ordering::Acquire),
+        )
     }
 
     /// Outer connections opened so far.
     pub fn connections_opened(&self) -> u64 {
         self.inner.connections_opened.load(Ordering::Relaxed)
+    }
+
+    /// The address of the server the current outer connection goes to.
+    pub fn server_address(&self) -> Option<SocketAddr> {
+        self.inner.live().map(|tunnel| tunnel.server_addr)
+    }
+
+    /// Reports every outer connection that could not be established: the value changes
+    /// with each failure and holds the latest one.
+    ///
+    /// Requests fail with the same error; this is for telling the operator, who
+    /// otherwise only sees requests fail one by one.
+    pub fn failures(&self) -> watch::Receiver<Option<TunnelFailure>> {
+        self.inner.shared.failures.subscribe()
     }
 
     /// Counters of the UDP relay, summed over all outer connections.
@@ -633,6 +940,7 @@ struct SessionShared {
 impl Drop for SessionShared {
     fn drop(&mut self) {
         self.inner
+            .shared
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -663,8 +971,9 @@ impl BudUdpSender {
     /// Sends one UDP payload to `destination`.
     ///
     /// Like a UDP socket this gives no delivery guarantee: a packet that is blocked by
-    /// the QUIC policy, exceeds what the tunnel can carry, or finds the tunnel's
-    /// datagram queue full is dropped without an error.
+    /// the QUIC policy, exceeds what the tunnel can carry, or finds more waiting for
+    /// the tunnel than it sends in about 75 ms is dropped without an error (the last
+    /// case is counted in [`UdpStats::dropped_congested`]).
     pub async fn send_to(&self, payload: &[u8], destination: &Destination) -> Result<()> {
         let shared = &self.shared;
         let cached = shared
@@ -698,10 +1007,16 @@ impl BudUdpSender {
         };
         let now = Instant::now();
         let mut datagrams = Vec::new();
+        // The whole payload or nothing: a part of a fragmented one is of no use.
+        let admitted = tunnel.budget.admits(&tunnel.connection, payload.len());
         {
             let mut mux = tunnel.mux.lock().unwrap_or_else(|e| e.into_inner());
             let block = tunnel.block_quic.load(Ordering::Acquire);
             if !mux.observe_uplink(&key, payload, block, now) {
+                return Ok(());
+            }
+            if !admitted {
+                shared.inner.counters.count_congested();
                 return Ok(());
             }
             mux.encode(
@@ -714,6 +1029,7 @@ impl BudUdpSender {
             );
         }
         for datagram in datagrams {
+            let copy = tunnel.is_handshaking().then(|| datagram.clone());
             match tunnel.connection.send_datagram(datagram) {
                 Ok(()) => {}
                 Err(quinn::SendDatagramError::ConnectionLost(_)) => {
@@ -722,6 +1038,15 @@ impl BudUdpSender {
                 }
                 // The path MTU shrank under us, or the peer cannot take datagrams.
                 Err(_) => break,
+            }
+            if let Some(copy) = copy
+                && let Some(early) = &mut *tunnel
+                    .early_datagrams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                && early.len() < EARLY_DATAGRAMS
+            {
+                early.push(copy);
             }
         }
         Ok(())
@@ -771,3 +1096,7 @@ impl BudUdpSession {
         (self.sender, self.receiver)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/client.rs"]
+mod tests;

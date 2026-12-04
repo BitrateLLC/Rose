@@ -1,0 +1,562 @@
+//! A BBR congestion controller written for quinn's controller interface.
+//!
+//! # Why not quinn's own
+//!
+//! quinn-proto 0.11 ships a BBR that follows the structure of the original: it computes
+//! a pacing rate and keeps a window of twice the estimated bandwidth-delay product so
+//! that the window stays out of the way. quinn's pacer, however, cannot be given a
+//! rate: it refills at `1.25 * window / smoothed_rtt`, whatever the controller wants.
+//! With a window of two bandwidth-delay products the connection therefore puts about
+//! twice the bottleneck rate on the wire, and half of it is dropped there for as long
+//! as data is queued. Its bandwidth estimate is also a running maximum of quotients
+//! that are not delivery rates, so it never comes down after the path got slower.
+//!
+//! # What this controller does
+//!
+//! The window is the only output of a quinn controller, so here the window is the rate
+//! control, as in [`crate::congestion::Brutal`]:
+//!
+//! ```text
+//! window = bandwidth * (gain * min_rtt + allowance) + 3 packets
+//! allowance = max(5 ms, min_rtt / 8)
+//! ```
+//!
+//! quinn keeps about one window in flight, which makes it send at about
+//! `window / round-trip time`. The allowance is for everything that keeps bytes "in
+//! flight" longer than the path's round trip: the peer's delayed acknowledgements, the
+//! bursts of quinn's pacer and scheduling delays on both ends. Without it the rate
+//! would settle below the estimate, the next estimate would be lower still, and on
+//! short paths the window would shrink to its minimum. The price is a standing queue
+//! of at most that time at the bottleneck. Where the bottleneck cannot queue that much
+//! the allowance shows as loss; a round trip that loses more than a fifth of its bytes
+//! halves it (down to a tenth), and round trips with little loss bring it back.
+//!
+//! * **Bandwidth** is the maximum, over the last ten round trips, of delivery rate
+//!   samples taken as in BBR: bytes acknowledged between the sending of a packet and
+//!   its acknowledgement, over the longer of the time that took and the time in which
+//!   the preceding flight was sent. Samples taken while the application had nothing to
+//!   send only count when they raise the estimate.
+//! * **`min_rtt`** is the smallest round-trip sample of the last ten seconds. When it
+//!   was not refreshed for that long the window drops to four packets for 200 ms
+//!   (ProbeRTT) so that a standing queue drains and the true value shows.
+//! * **Startup** runs with a gain of 2, which doubles the rate every round trip, until
+//!   the bandwidth grew by less than 25 % over three round trips. **Drain** then waits
+//!   until no more than one bandwidth-delay product is in flight.
+//! * **ProbeBW** cycles the gain through `1.25, 0.75, 1, 1, 1, 1, 1, 1`, one phase per
+//!   `min_rtt`: one phase probes for more bandwidth, the next gives the queue it built
+//!   back.
+//! * **Loss** does not lower the window: a lossy line keeps its rate. The one exception
+//!   is a round trip in which more than a fifth of the bytes was lost. That is not line
+//!   noise but a bottleneck that became slower than the estimate (or a first estimate
+//!   that overshot), and waiting ten round trips for the estimate to age out would keep
+//!   the overload up. The estimate is then replaced by what was actually delivered.
+//!
+//! Differences from the BBR of the Internet drafts, all owed to the interface: there is
+//! no pacing rate (quinn's pacer follows the window), the Startup gain is the window
+//! gain 2 rather than the pacing gain 2.89, there is no separate recovery state, and
+//! acknowledgement aggregation is covered by the fixed allowance instead of a measured
+//! one.
+
+use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
+use quinn_proto::RttEstimator;
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Window gain while the bandwidth is still being discovered.
+const STARTUP_GAIN: f64 = 2.0;
+/// Window gains of the ProbeBW cycle.
+const PROBE_GAINS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+/// Round trips a bandwidth sample stays in the maximum filter.
+const BANDWIDTH_WINDOW: u64 = 10;
+/// How long a round-trip sample stays the minimum.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+/// How long ProbeRTT holds the window at its minimum.
+const PROBE_RTT_TIME: Duration = Duration::from_millis(200);
+/// Startup ends when the bandwidth grew by less than this factor ...
+const FULL_BANDWIDTH_GROWTH: f64 = 1.25;
+/// ... over this many round trips in a row.
+const FULL_BANDWIDTH_ROUNDS: u8 = 3;
+/// In-flight allowance on top of the bandwidth-delay product, as a time: this, or
+/// `min_rtt / SLACK_DIVISOR` when that is more.
+const SLACK: Duration = Duration::from_millis(5);
+const SLACK_DIVISOR: u32 = 8;
+/// The share of the allowance that is always granted.
+const MIN_SLACK_SHARE: f64 = 0.1;
+/// Round trips with little loss that bring a full allowance back.
+const SLACK_RECOVERY_ROUNDS: f64 = 32.0;
+/// Fraction of a round trip's bytes that may be lost while the allowance still grows.
+const QUIET_LOSS: f64 = 0.02;
+/// In-flight allowance on top of the bandwidth-delay product, in packets.
+const SLACK_PACKETS: u64 = 3;
+/// The window before the first bandwidth sample, in packets.
+const INITIAL_WINDOW_PACKETS: u64 = 32;
+/// The window never drops below this many packets.
+const MIN_WINDOW_PACKETS: u64 = 4;
+/// Fraction of a round trip's bytes that has to be lost before the loss is read as
+/// overload instead of line noise.
+const OVERLOAD_LOSS: f64 = 0.2;
+/// A loss fraction is only judged over at least this many packets worth of bytes.
+const OVERLOAD_MIN_PACKETS: u64 = 20;
+
+/// The factory for [`Bbr`] controllers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BbrFactory;
+
+impl ControllerFactory for BbrFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Bbr::new(now, current_mtu))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Startup,
+    Drain,
+    ProbeBw,
+    ProbeRtt,
+}
+
+/// What was known when a flight was sent, for the delivery rate sample its
+/// acknowledgement yields.
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    sent: Instant,
+    /// Bytes delivered so far.
+    delivered: u64,
+    /// When the latest of them was acknowledged.
+    delivered_time: Instant,
+    /// When the flight was sent whose acknowledgement was the latest one.
+    first_sent: Instant,
+    app_limited: bool,
+}
+
+/// Maximum of the samples of the last [`BANDWIDTH_WINDOW`] round trips.
+#[derive(Clone, Debug, Default)]
+struct MaxFilter {
+    /// `(round, bytes per second)`, values decreasing from front to back.
+    samples: VecDeque<(u64, f64)>,
+}
+
+impl MaxFilter {
+    fn update(&mut self, round: u64, value: f64) {
+        while self.samples.back().is_some_and(|(_, old)| *old <= value) {
+            self.samples.pop_back();
+        }
+        self.samples.push_back((round, value));
+        self.expire(round);
+    }
+
+    fn expire(&mut self, round: u64) {
+        while self.samples.len() > 1
+            && self
+                .samples
+                .front()
+                .is_some_and(|(at, _)| at + BANDWIDTH_WINDOW <= round)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    fn reset(&mut self, round: u64, value: f64) {
+        self.samples.clear();
+        self.samples.push_back((round, value));
+    }
+
+    fn get(&self) -> f64 {
+        self.samples.front().map_or(0.0, |(_, value)| *value)
+    }
+}
+
+/// The BBR congestion controller. See the module documentation.
+#[derive(Clone, Debug)]
+pub struct Bbr {
+    mtu: u64,
+    mode: Mode,
+
+    // Delivery accounting.
+    delivered: u64,
+    delivered_time: Instant,
+    first_sent: Instant,
+    flights: VecDeque<Flight>,
+    /// Nothing was in flight after the last batch of acknowledgements.
+    idle: bool,
+    app_limited: bool,
+    /// The newest flight acknowledged in the current batch of acknowledgements.
+    sample: Option<Flight>,
+    /// Smallest round-trip sample of the current batch.
+    batch_rtt: Option<Duration>,
+
+    // Round trips.
+    round: u64,
+    next_round_delivered: u64,
+    round_acked: u64,
+    round_lost: u64,
+    /// Highest delivery rate sampled in the current round trip.
+    round_rate: f64,
+
+    bandwidth: MaxFilter,
+    /// The share of the in-flight allowance in use, between [`MIN_SLACK_SHARE`] and 1.
+    slack_share: f64,
+    min_rtt: Option<Duration>,
+    min_rtt_stamp: Instant,
+
+    // Startup.
+    full_bandwidth: f64,
+    full_bandwidth_rounds: u8,
+    filled: bool,
+
+    // ProbeBW.
+    cycle_index: usize,
+    cycle_stamp: Instant,
+
+    // ProbeRTT.
+    probe_rtt_done: Option<Instant>,
+    /// The mode ProbeRTT returns to.
+    resume: Mode,
+}
+
+impl Bbr {
+    pub(crate) fn new(now: Instant, mtu: u16) -> Self {
+        Self {
+            mtu: u64::from(mtu),
+            mode: Mode::Startup,
+            delivered: 0,
+            delivered_time: now,
+            first_sent: now,
+            flights: VecDeque::new(),
+            idle: true,
+            app_limited: false,
+            sample: None,
+            batch_rtt: None,
+            round: 0,
+            next_round_delivered: 0,
+            round_acked: 0,
+            round_lost: 0,
+            round_rate: 0.0,
+            bandwidth: MaxFilter::default(),
+            slack_share: 1.0,
+            min_rtt: None,
+            min_rtt_stamp: now,
+            full_bandwidth: 0.0,
+            full_bandwidth_rounds: 0,
+            filled: false,
+            cycle_index: 0,
+            cycle_stamp: now,
+            probe_rtt_done: None,
+            resume: Mode::Startup,
+        }
+    }
+
+    /// The bandwidth estimate in bytes per second; zero before the first sample.
+    pub fn bandwidth(&self) -> u64 {
+        self.bandwidth.get() as u64
+    }
+
+    /// The round-trip time the window is computed with, once one was measured.
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt
+    }
+
+    /// Whether the controller still searches for the path's bandwidth (Startup).
+    pub fn in_startup(&self) -> bool {
+        self.mode == Mode::Startup
+    }
+
+    fn min_window(&self) -> u64 {
+        MIN_WINDOW_PACKETS * self.mtu
+    }
+
+    fn gain(&self) -> f64 {
+        match self.mode {
+            Mode::Startup => STARTUP_GAIN,
+            Mode::Drain | Mode::ProbeRtt => 1.0,
+            Mode::ProbeBw => PROBE_GAINS[self.cycle_index],
+        }
+    }
+
+    /// `gain` bandwidth-delay products plus the in-flight allowance, or `None` before
+    /// the first samples.
+    fn target(&self, gain: f64) -> Option<u64> {
+        let bandwidth = self.bandwidth.get();
+        let min_rtt = self.min_rtt?;
+        if bandwidth <= 0.0 {
+            return None;
+        }
+        let slack = SLACK.max(min_rtt / SLACK_DIVISOR).as_secs_f64() * self.slack_share;
+        let bytes = bandwidth * (gain * min_rtt.as_secs_f64() + slack);
+        Some((bytes as u64).saturating_add(SLACK_PACKETS * self.mtu))
+    }
+
+    fn sent(&mut self, now: Instant) {
+        if self.idle {
+            // Restart after idle: the time nothing was in flight is not part of any
+            // delivery interval.
+            self.idle = false;
+            self.first_sent = now;
+            self.delivered_time = now;
+        }
+        if self.flights.back().is_some_and(|flight| flight.sent == now) {
+            return;
+        }
+        self.flights.push_back(Flight {
+            sent: now,
+            delivered: self.delivered,
+            delivered_time: self.delivered_time,
+            first_sent: self.first_sent,
+            app_limited: self.app_limited,
+        });
+    }
+
+    fn acked(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool) {
+        self.delivered += bytes;
+        self.delivered_time = now;
+        self.round_acked += bytes;
+        self.app_limited = app_limited;
+        let rtt = now.saturating_duration_since(sent);
+        if self.batch_rtt.is_none_or(|best| rtt < best) {
+            self.batch_rtt = Some(rtt);
+        }
+        // Flights older than this packet's can no longer be acknowledged first.
+        while self
+            .flights
+            .front()
+            .is_some_and(|flight| flight.sent < sent)
+        {
+            self.flights.pop_front();
+        }
+        let Some(flight) = self.flights.front().copied() else {
+            return;
+        };
+        if flight.sent != sent {
+            return;
+        }
+        if self.sample.is_none_or(|sample| flight.sent > sample.sent) {
+            self.sample = Some(flight);
+            self.first_sent = flight.sent;
+        }
+    }
+
+    fn lost(&mut self, bytes: u64) {
+        self.round_lost += bytes;
+    }
+
+    /// Finishes a batch of acknowledgements: one delivery rate sample, then the state
+    /// machine.
+    fn end_acks(&mut self, now: Instant, in_flight: u64) {
+        self.idle = in_flight == 0;
+        if let Some(rtt) = self.batch_rtt.take() {
+            self.update_min_rtt(now, rtt);
+        }
+        let mut round_start = false;
+        if let Some(flight) = self.sample.take() {
+            if flight.delivered >= self.next_round_delivered {
+                round_start = true;
+            }
+            let send_elapsed = flight.sent.saturating_duration_since(flight.first_sent);
+            let ack_elapsed = now.saturating_duration_since(flight.delivered_time);
+            let interval = send_elapsed.max(ack_elapsed);
+            // An interval shorter than the path's round trip cannot hold a whole
+            // flight; its quotient would be a burst rate.
+            if self.min_rtt.is_some_and(|min_rtt| interval >= min_rtt) && !interval.is_zero() {
+                let rate = (self.delivered - flight.delivered) as f64 / interval.as_secs_f64();
+                self.round_rate = self.round_rate.max(rate);
+                if !(flight.app_limited || self.app_limited) || rate > self.bandwidth.get() {
+                    self.bandwidth.update(self.round, rate);
+                }
+            }
+        }
+        if round_start {
+            self.end_round();
+        }
+        self.advance(now, in_flight, round_start);
+    }
+
+    fn update_min_rtt(&mut self, now: Instant, rtt: Duration) {
+        let expired = now.saturating_duration_since(self.min_rtt_stamp) >= MIN_RTT_WINDOW;
+        // An expired minimum is replaced by whatever is measured now, queue included;
+        // ProbeRTT then drains the queue and lower samples win.
+        if expired || self.min_rtt.is_none_or(|min_rtt| rtt <= min_rtt) {
+            self.min_rtt = Some(rtt);
+            self.min_rtt_stamp = now;
+        }
+        if expired && self.mode != Mode::ProbeRtt {
+            self.resume = if self.filled {
+                Mode::ProbeBw
+            } else {
+                Mode::Startup
+            };
+            self.mode = Mode::ProbeRtt;
+            self.probe_rtt_done = None;
+        }
+    }
+
+    fn end_round(&mut self) {
+        self.round += 1;
+        self.next_round_delivered = self.delivered;
+        self.bandwidth.expire(self.round);
+
+        // A round trip that lost this much was sent faster than the path carries.
+        let total = self.round_acked + self.round_lost;
+        let judged = total >= OVERLOAD_MIN_PACKETS * self.mtu;
+        let lost = self.round_lost as f64;
+        if judged && lost > OVERLOAD_LOSS * total as f64 {
+            // The queue in front of the bottleneck is shorter than the allowance.
+            self.slack_share = (self.slack_share / 2.0).max(MIN_SLACK_SHARE);
+            if self.round_rate > 0.0 && self.round_rate < self.bandwidth.get() {
+                self.bandwidth.reset(self.round, self.round_rate);
+            }
+            if !self.filled {
+                self.filled = true;
+                self.mode = Mode::Drain;
+            }
+        } else if judged && lost <= QUIET_LOSS * total as f64 {
+            self.slack_share = (self.slack_share + 1.0 / SLACK_RECOVERY_ROUNDS).min(1.0);
+        }
+        (self.round_acked, self.round_lost, self.round_rate) = (0, 0, 0.0);
+
+        if !self.filled && !self.app_limited {
+            let bandwidth = self.bandwidth.get();
+            if bandwidth >= self.full_bandwidth * FULL_BANDWIDTH_GROWTH {
+                self.full_bandwidth = bandwidth;
+                self.full_bandwidth_rounds = 0;
+            } else {
+                self.full_bandwidth_rounds += 1;
+                if self.full_bandwidth_rounds >= FULL_BANDWIDTH_ROUNDS {
+                    self.filled = true;
+                    if self.mode == Mode::Startup {
+                        self.mode = Mode::Drain;
+                    }
+                }
+            }
+        }
+    }
+
+    fn enter_probe_bw(&mut self, now: Instant) {
+        self.mode = Mode::ProbeBw;
+        // Start with the neutral phases: the queue Startup built was just drained.
+        self.cycle_index = 2;
+        self.cycle_stamp = now;
+    }
+
+    fn advance(&mut self, now: Instant, in_flight: u64, round_start: bool) {
+        match self.mode {
+            Mode::Startup => {}
+            Mode::Drain => {
+                if self.target(1.0).is_none_or(|target| in_flight <= target) {
+                    self.enter_probe_bw(now);
+                }
+            }
+            Mode::ProbeBw => {
+                let phase = self.min_rtt.unwrap_or(Duration::ZERO);
+                let elapsed = now.saturating_duration_since(self.cycle_stamp);
+                let gain = PROBE_GAINS[self.cycle_index];
+                // The draining phase may end early, as soon as the queue is gone.
+                let drained =
+                    gain < 1.0 && self.target(1.0).is_some_and(|target| in_flight <= target);
+                if elapsed > phase || drained {
+                    self.cycle_index = (self.cycle_index + 1) % PROBE_GAINS.len();
+                    self.cycle_stamp = now;
+                }
+            }
+            Mode::ProbeRtt => match self.probe_rtt_done {
+                None => {
+                    if in_flight <= self.min_window() + self.mtu {
+                        self.probe_rtt_done = Some(now + PROBE_RTT_TIME);
+                        self.min_rtt_stamp = now;
+                    }
+                }
+                Some(done) => {
+                    if now >= done && round_start {
+                        self.min_rtt_stamp = now;
+                        self.probe_rtt_done = None;
+                        match self.resume {
+                            Mode::Startup => self.mode = Mode::Startup,
+                            _ => self.enter_probe_bw(now),
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl Controller for Bbr {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, _last_packet_number: u64) {
+        self.sent(now);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        _rtt: &RttEstimator,
+    ) {
+        self.acked(now, sent, bytes, app_limited);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        self.app_limited = app_limited;
+        self.end_acks(now, in_flight);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.lost(lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = u64::from(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        if self.mode == Mode::ProbeRtt {
+            return self.min_window();
+        }
+        match self.target(self.gain()) {
+            // Until the path was measured: the initial window.
+            None => INITIAL_WINDOW_PACKETS * self.mtu,
+            Some(target) if self.mode == Mode::Startup => {
+                target.max(INITIAL_WINDOW_PACKETS * self.mtu)
+            }
+            Some(target) => target.max(self.min_window()),
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut metrics = ControllerMetrics::default();
+        metrics.congestion_window = self.window();
+        metrics.pacing_rate = Some((self.bandwidth.get() * self.gain() * 8.0) as u64);
+        metrics
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        INITIAL_WINDOW_PACKETS * self.mtu
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/bbr.rs"]
+mod tests;

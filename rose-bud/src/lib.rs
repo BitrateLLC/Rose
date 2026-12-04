@@ -90,6 +90,8 @@
 //! # }
 //! ```
 
+pub mod bbr;
+mod budget;
 mod cid;
 pub mod cli;
 mod client;
@@ -114,7 +116,9 @@ mod stream;
 pub mod udp;
 mod wire;
 
-pub use client::{BudClient, BudClientConfig, BudUdpReceiver, BudUdpSender, BudUdpSession};
+pub use client::{
+    BudClient, BudClientConfig, BudUdpReceiver, BudUdpSender, BudUdpSession, TunnelFailure,
+};
 pub use config::{
     BUD_VERSION, BudTransport, INITIAL_MTU, MAX_CLIENT_HELLO, MAX_SERVER_SETTINGS, TransportTuner,
     ZERO_RTT_MAX_BIDI_STREAMS, ZERO_RTT_MAX_DATA, ZERO_RTT_MAX_DATAGRAM_FRAME,

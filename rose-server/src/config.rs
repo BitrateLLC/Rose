@@ -46,6 +46,7 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
         Some(v) => parse_routing(v, "routing")?,
         None => Arc::new(DefaultDialer::new(Some(Duration::from_secs(15)))),
     };
+    let dialer_times_out = dialer_times_out(obj);
 
     let inbounds_arr: &[JsonValue] = match obj.get("inbounds") {
         Some(v) => expect_array(v, "inbounds")?,
@@ -58,7 +59,7 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
     for (idx, item) in inbounds_arr.iter().enumerate() {
         let path = format!("inbounds[{idx}]");
         let item_obj = expect_object(item, &path)?;
-        let built = build_inbounds(item_obj, &path, Arc::clone(&dialer))?;
+        let built = build_inbounds(item_obj, &path, Arc::clone(&dialer), dialer_times_out)?;
         for (inbound, summary) in built {
             runtime
                 .add_arc_inbound(inbound)
@@ -71,6 +72,19 @@ pub fn load_str(raw: &str) -> ConfigResult<LoadedServer> {
         runtime,
         inbound_summaries: summaries,
     })
+}
+
+/// Whether the shared dialer gives up on a destination by itself. Without a `routing`
+/// block it does, after 15 s; a `routing` block without `connect_timeout_secs` makes a
+/// dialer that waits as long as the system does.
+fn dialer_times_out(root: &BTreeMap<String, JsonValue>) -> bool {
+    match root.get("routing") {
+        Some(JsonValue::Object(routing)) => !matches!(
+            routing.get("connect_timeout_secs"),
+            None | Some(JsonValue::Null)
+        ),
+        _ => true,
+    }
 }
 
 fn parse_routing(val: &JsonValue, path: &str) -> ConfigResult<Arc<dyn Dialer>> {
@@ -163,6 +177,7 @@ fn build_inbounds(
     obj: &BTreeMap<String, JsonValue>,
     path: &str,
     dialer: Arc<dyn Dialer>,
+    dialer_times_out: bool,
 ) -> ConfigResult<Vec<(Arc<dyn Inbound>, String)>> {
     let tag = req_str(obj, "tag", path)?.to_owned();
     let proto_type = req_str(obj, "type", path)?.to_ascii_lowercase();
@@ -246,49 +261,7 @@ fn build_inbounds(
         }
         "bud" => {
             reject_transport_field(obj, path, "bud")?;
-            let keys = rose_bud::ServerKeys::from_base64(req_str(obj, "private_key", path)?)
-                .map_err(|e| format!("{path}.private_key: {e}"))?;
-            let users = parse_bud_users(obj, path)?;
-            // Destinations are dialled through the shared dialer, whose own connect
-            // timeout (`routing.connect_timeout_secs`) applies as for every other inbound.
-            let mut cfg =
-                rose_bud::BudServerConfig::new(listen.clone(), keys, users).with_dial_timeout(None);
-            if let Some(cc) = opt_str(obj, "congestion", path)? {
-                cfg = cfg.with_congestion(
-                    cc.to_ascii_lowercase()
-                        .parse()
-                        .map_err(|e| format!("{path}.congestion: {e}"))?,
-                );
-            }
-            if let Some(rate) = opt_mbps(obj, "max_send_mbps", path)? {
-                cfg = cfg.with_max_send_rate(Some(rate));
-            }
-            if let Some(rate) = opt_mbps(obj, "recv_mbps", path)? {
-                cfg = cfg.with_recv_rate(rate);
-            }
-            if let Some(secs) = opt_u64(obj, "idle_timeout_secs", path)? {
-                let idle = Duration::from_secs(secs);
-                if secs == 0 || rose_bud::quinn::IdleTimeout::try_from(idle).is_err() {
-                    return Err(format!("{path}.idle_timeout_secs: {secs} is out of range"));
-                }
-                cfg.transport.max_idle_timeout = idle;
-            }
-            if let Some(ht) = handshake_timeout {
-                cfg.handshake_timeout = ht;
-            }
-            if let Some(udp) = opt_bool(obj, "udp", path)? {
-                cfg = cfg.with_udp_enabled(udp);
-            }
-            if let Some(zero_rtt) = opt_bool(obj, "zero_rtt", path)? {
-                cfg = cfg.with_accept_zero_rtt(zero_rtt);
-            }
-            if let Some(quic) = opt_str(obj, "quic", path)? {
-                cfg = cfg.with_quic_advice(
-                    quic.to_ascii_lowercase()
-                        .parse()
-                        .map_err(|e| format!("{path}.quic: {e}"))?,
-                );
-            }
+            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout, dialer_times_out)?;
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = format!("{tag} (bud @ {listen})");
@@ -1207,6 +1180,86 @@ fn parse_tuic_users(
     Ok(users)
 }
 
+/// The shortest `idle_timeout_secs` a Bud inbound accepts. A client that has nothing
+/// to send keeps its connection alive with a packet every 15 to 25 s; with less than
+/// that every idle connection would end between two of them.
+const BUD_MIN_IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// Reads the options of a Bud inbound.
+fn bud_config(
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    listen: Endpoint,
+    handshake_timeout: Option<Duration>,
+    dialer_times_out: bool,
+) -> ConfigResult<rose_bud::BudServerConfig> {
+    let keys = rose_bud::ServerKeys::from_base64(req_str(obj, "private_key", path)?)
+        .map_err(|e| format!("{path}.private_key: {e}"))?;
+    let users = parse_bud_users(obj, path)?;
+    let user_limits = users.iter().any(|user| user.send_rate_limit.is_some());
+    let mut cfg = rose_bud::BudServerConfig::new(listen, keys, users);
+    // Destinations are dialled through the shared dialer. Its connect timeout
+    // (`routing.connect_timeout_secs`) applies as for every other inbound; when it has
+    // none, Bud's own (10 s) stays, so that a destination that does not answer is
+    // reported to the client instead of holding its stream for minutes.
+    if dialer_times_out {
+        cfg = cfg.with_dial_timeout(None);
+    }
+    if let Some(cc) = opt_str(obj, "congestion", path)? {
+        cfg = cfg.with_congestion(
+            cc.to_ascii_lowercase()
+                .parse()
+                .map_err(|e| format!("{path}.congestion: {e}"))?,
+        );
+    }
+    if let Some(rate) = opt_mbps(obj, "max_send_mbps", path)? {
+        cfg = cfg.with_max_send_rate(Some(rate));
+    }
+    if cfg.congestion != rose_bud::CongestionControl::Brutal
+        && (cfg.max_send_rate.is_some() || user_limits)
+    {
+        // Not an error: configurations written for `brutal` keep loading when the
+        // controller is changed. But nobody should take the limits for enforced.
+        eprintln!(
+            "[WARN] {path}: max_send_mbps and send_mbps only limit the rate of \"congestion\": \"brutal\"; with \"{}\" they have no effect",
+            cfg.congestion
+        );
+    }
+    if let Some(rate) = opt_mbps(obj, "recv_mbps", path)? {
+        cfg = cfg.with_recv_rate(rate);
+    }
+    if let Some(secs) = opt_u64(obj, "idle_timeout_secs", path)? {
+        let idle = Duration::from_secs(secs);
+        if secs < BUD_MIN_IDLE_TIMEOUT_SECS || rose_bud::quinn::IdleTimeout::try_from(idle).is_err()
+        {
+            return Err(format!(
+                "{path}.idle_timeout_secs: {secs} is out of range (at least {BUD_MIN_IDLE_TIMEOUT_SECS}: clients keep an idle connection alive every 15 to 25 s)"
+            ));
+        }
+        cfg.transport.max_idle_timeout = idle;
+    }
+    if let Some(ht) = handshake_timeout {
+        if ht.is_zero() {
+            return Err(format!("{path}.handshake_timeout_secs: must be greater than 0"));
+        }
+        cfg.handshake_timeout = ht;
+    }
+    if let Some(udp) = opt_bool(obj, "udp", path)? {
+        cfg = cfg.with_udp_enabled(udp);
+    }
+    if let Some(zero_rtt) = opt_bool(obj, "zero_rtt", path)? {
+        cfg = cfg.with_accept_zero_rtt(zero_rtt);
+    }
+    if let Some(quic) = opt_str(obj, "quic", path)? {
+        cfg = cfg.with_quic_advice(
+            quic.to_ascii_lowercase()
+                .parse()
+                .map_err(|e| format!("{path}.quic: {e}"))?,
+        );
+    }
+    Ok(cfg)
+}
+
 fn parse_bud_users(
     obj: &BTreeMap<String, JsonValue>,
     path: &str,
@@ -1221,6 +1274,9 @@ fn parse_bud_users(
         let upath = format!("{path}.users[{i}]");
         let uobj = expect_object(item, &upath)?;
         let name = req_str(uobj, "name", &upath)?;
+        if name.is_empty() {
+            return Err(format!("{upath}.name must not be empty"));
+        }
         let key = match (opt_str(uobj, "key", &upath)?, opt_str(uobj, "secret", &upath)?) {
             (Some(key), None) => {
                 rose_bud::UserKey::from_base64(key).map_err(|e| format!("{upath}.key: {e}"))?
@@ -1359,7 +1415,12 @@ fn opt_mbps(
             "{path}.{key}: expected a rate in Mbit/s between 0 (exclusive) and 1000000"
         ));
     }
-    Ok(Some((mbps * 125_000.0) as u64))
+    let rate = (mbps * 125_000.0) as u64;
+    if rate == 0 {
+        // Less than one byte per second; as a rate limit that would stop everything.
+        return Err(format!("{path}.{key}: {mbps} Mbit/s is less than one byte per second"));
+    }
+    Ok(Some(rate))
 }
 
 fn opt_usize(
@@ -1581,6 +1642,8 @@ mod tests {
             (r#"[{ "name": "alice" }]"#, "exactly one of 'key' or 'secret'"),
             (r#"[{ "name": "alice", "key": "KEY", "secret": "s" }]"#, "exactly one of"),
             (r#"[{ "name": "alice", "secret": "" }]"#, "secret must not be empty"),
+            (r#"[{ "name": "", "key": "KEY" }]"#, "name must not be empty"),
+            (r#"[{ "name": "alice", "key": "KEY", "send_mbps": 0.000001 }]"#, "send_mbps:"),
             (r#"[{ "name": "alice", "key": "short" }]"#, "users[0].key:"),
             (r#"[{ "name": "alice", "key": "KEY", "send_mbps": 0 }]"#, "send_mbps:"),
             (
@@ -1613,7 +1676,12 @@ mod tests {
             (r#""recv_mbps": "fast""#, ".recv_mbps:"),
             (r#""idle_timeout_secs": 0"#, ".idle_timeout_secs:"),
             (r#""idle_timeout_secs": 18446744073709551615"#, ".idle_timeout_secs:"),
-            (r#""handshake_timeout_secs": 0"#, "handshake_timeout"),
+            (r#""handshake_timeout_secs": 0"#, ".handshake_timeout_secs:"),
+            // Below the interval at which clients keep an idle connection alive.
+            (r#""idle_timeout_secs": 20"#, ".idle_timeout_secs:"),
+            // Less than a byte per second.
+            (r#""max_send_mbps": 0.000001"#, ".max_send_mbps:"),
+            (r#""recv_mbps": 0.000001"#, ".recv_mbps:"),
             (r#""udp": "yes""#, ".udp: expected boolean"),
             (r#""zero_rtt": 1"#, ".zero_rtt: expected boolean"),
             (r#""quic": "sometimes""#, ".quic:"),
@@ -1621,6 +1689,68 @@ mod tests {
             let raw = bud_inbound(&private_key, &format!("{users}, {option}"));
             let message = load_str(&raw).err().expect("config must be rejected");
             assert!(message.contains(expect), "{option}: {message}");
+        }
+    }
+
+    /// The options of a Bud inbound as the server would run with them.
+    fn bud_options(body: &str, root: &str) -> rose_bud::BudServerConfig {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let raw = format!(
+            r#"{{ {root} "inbound": {{ "private_key": "{private_key}", "users": [{{ "name": "alice", "key": "{user_key}" }}] {body} }} }}"#
+        );
+        let parsed = json::parse(&raw).unwrap();
+        let root = expect_object(&parsed, "root").unwrap();
+        let inbound = expect_object(&root["inbound"], "inbound").unwrap();
+        bud_config(
+            inbound,
+            "inbound",
+            Endpoint::new("127.0.0.1", 4433),
+            None,
+            dialer_times_out(root),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bud_inbound_defaults() {
+        let cfg = bud_options("", "");
+        assert_eq!(cfg.congestion, rose_bud::CongestionControl::Bbr);
+        assert_eq!(cfg.max_send_rate, None);
+        assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(180));
+        assert_eq!(cfg.handshake_timeout, Duration::from_secs(10));
+        assert!(cfg.udp_enabled && cfg.accept_zero_rtt);
+
+        let cfg = bud_options(
+            r#", "congestion": "Brutal", "max_send_mbps": 0.5, "idle_timeout_secs": 30"#,
+            "",
+        );
+        assert_eq!(cfg.congestion, rose_bud::CongestionControl::Brutal);
+        assert_eq!(cfg.max_send_rate, Some(62_500));
+        assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(30));
+    }
+
+    /// Bud leaves the time a destination gets to the shared dialer, but only when
+    /// that dialer has a limit: a destination that never answers must not hold a
+    /// client's stream for as long as the system keeps trying.
+    #[test]
+    fn bud_inbound_keeps_its_dial_timeout_when_the_dialer_has_none() {
+        // No `routing` block: the default dialer gives up after 15 s.
+        assert_eq!(bud_options("", "").dial_timeout, None);
+        assert_eq!(
+            bud_options("", r#""routing": { "connect_timeout_secs": 30 },"#).dial_timeout,
+            None
+        );
+        for routing in [
+            r#""routing": {},"#,
+            r#""routing": { "rules": [] },"#,
+            r#""routing": { "connect_timeout_secs": null },"#,
+        ] {
+            assert_eq!(
+                bud_options("", routing).dial_timeout,
+                Some(Duration::from_secs(10)),
+                "{routing}"
+            );
         }
     }
 }

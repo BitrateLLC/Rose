@@ -241,6 +241,7 @@ pub struct Relay {
     pub addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     rebind: Arc<Notify>,
+    inject: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     task: JoinHandle<()>,
 }
 
@@ -252,6 +253,7 @@ impl Relay {
         let front = UdpSocket::bind("127.0.0.1:0").await.expect("bind relay");
         let mut back = UdpSocket::bind("127.0.0.1:0").await.expect("bind relay");
         let rebind = Arc::new(Notify::new());
+        let (inject, mut injected) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let addr = front.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let started = std::time::Instant::now();
@@ -267,6 +269,11 @@ impl Relay {
                     tokio::select! {
                         _ = rebind.notified() => {
                             back = UdpSocket::bind("127.0.0.1:0").await.expect("bind relay");
+                        }
+                        Some(datagram) = injected.recv() => {
+                            if let Some(client) = client {
+                                let _ = front.send_to(&datagram, client).await;
+                            }
                         }
                         received = front.recv_from(&mut front_buf) => {
                             let Ok((len, from)) = received else { break };
@@ -312,8 +319,15 @@ impl Relay {
             addr,
             seen,
             rebind,
+            inject,
             task,
         }
+    }
+
+    /// Sends `datagram` to the client from the address the client takes for the
+    /// server's, as someone on the path could.
+    pub fn inject(&self, datagram: Vec<u8>) {
+        self.inject.send(datagram).expect("relay task");
     }
 
     /// Makes the relay talk to the server from a new source port from now on, as a NAT

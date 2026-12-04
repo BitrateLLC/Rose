@@ -4,7 +4,8 @@
 # `rose bud client`), talking over real loopback UDP sockets.
 #
 # What is checked:
-#   * `rose bud keygen` and `bud-client keygen` produce keys the other side accepts;
+#   * `rose bud keygen` and `bud-client keygen` produce keys the other side accepts,
+#     and `pubkey` gives the public key of a private key back;
 #   * `rose check` accepts the generated config, `rose run` serves it;
 #   * TCP through the client's SOCKS5 port to a local echo server, byte for byte,
 #     by IP literal and by host name;
@@ -12,11 +13,14 @@
 #     need fragmenting, and a burst;
 #   * every congestion control (cubic, bbr, brutal), both packet ciphers, 0-RTT on/off;
 #   * `"udp": false` on an inbound really turns UDP off, and an inbound with
-#     `"zero_rtt": false` serves a client started with --no-zero-rtt;
+#     `"zero_rtt": false` serves a client started with --no-zero-rtt as well as one
+#     that sends its request with the first flight (and has to send it again);
 #   * the `routing` rules of the config apply to Bud (by port and by user name);
 #   * a client with a wrong user key, and one with a wrong server key, get nothing:
-#     no relayed byte, and not a single UDP datagram back from the server;
-#   * `rose` shuts down cleanly on SIGTERM.
+#     no relayed byte, and not a single UDP datagram back from the server; and the
+#     client says on standard error what to check;
+#   * `rose` shuts down cleanly on SIGTERM, and a client is served by the `rose`
+#     started in its place with its next request, without waiting for a timeout.
 #
 # Usage:
 #   tests/e2e.sh [--release]
@@ -545,6 +549,8 @@ for value in "$MAIN_PRIVATE" "$MAIN_PUBLIC" "$ALICE_KEY" "$OTHER_PRIVATE" "$OTHE
     "$MALLORY_KEY" "$STRANGER_KEY"; do
     [ "${#value}" -eq 43 ] || die "keygen printed an unexpected key: '$value'"
 done
+[ "$("$ROSE_BIN" bud pubkey "$OTHER_PRIVATE")" = "$OTHER_PUBLIC" ] || die "rose bud pubkey is wrong"
+[ "$("$BUD_CLIENT_BIN" pubkey "$MAIN_PRIVATE")" = "$MAIN_PUBLIC" ] || die "bud-client pubkey is wrong"
 
 python3 "$HELPER" servers "$WORK/ports.json" &
 PIDS+=($!)
@@ -602,7 +608,7 @@ cat >"$WORK/server.json" <<JSON
       "listen": "127.0.0.1",
       "port": $NOUDP_PORT,
       "private_key": "$MAIN_PRIVATE",
-      "congestion": "bbr",
+      "congestion": "cubic",
       "udp": false,
       "zero_rtt": false,
       "users": [
@@ -619,12 +625,16 @@ check "rose check accepts the config" bash -c \
     '"$0" check -c "$1" | grep -c "(bud @ 127.0.0.1:" | grep -qx 3 && echo "3 bud inbounds"' \
     "$ROSE_BIN" "$WORK/server.json"
 
-"$ROSE_BIN" run -c "$WORK/server.json" >"$WORK/rose.log" 2>&1 &
-ROSE_PID=$!
-PIDS+=("$ROSE_PID")
-wait_for "$WORK/rose.log" "bud-noudp (bud @" 10 || die "rose did not start: $(cat "$WORK/rose.log")"
-sleep 0.3
-kill -0 "$ROSE_PID" 2>/dev/null || die "rose exited at start: $(cat "$WORK/rose.log")"
+# start_rose LOG: starts the server and stores its process id in ROSE_PID.
+start_rose() {
+    "$ROSE_BIN" run -c "$WORK/server.json" >"$1" 2>&1 &
+    ROSE_PID=$!
+    PIDS+=("$ROSE_PID")
+    wait_for "$1" "bud-noudp (bud @" 10 || die "rose did not start: $(cat "$1")"
+    sleep 0.3
+    kill -0 "$ROSE_PID" 2>/dev/null || die "rose exited at start: $(cat "$1")"
+}
+start_rose "$WORK/rose.log"
 
 # ---------------------------------------------------------------------------------
 # Clients
@@ -659,18 +669,22 @@ start_relay control "$MAIN_PORT"
 start_relay wronguser "$MAIN_PORT"
 start_relay wrongserver "$MAIN_PORT"
 
-# The stock binary with defaults: Cubic, 0-RTT, packet cipher by CPU support.
+# The stock binary with defaults: BBR, 0-RTT, packet cipher by CPU support.
 start_client alice "$BUD_CLIENT_BIN" --server "$MAIN" --server-key "$MAIN_PUBLIC" --user-key "$ALICE_KEY"
 # The same client code reached through the server binary; key derived from a secret.
-start_client carol "$ROSE_BIN" bud client --server "localhost:$MAIN_PORT" --server-key "$MAIN_PUBLIC" \
-    --user-secret "$CAROL_SECRET" --congestion bbr --cipher chacha --no-zero-rtt
+# (By address: `localhost` may name ::1 first, where this server does not listen, and
+# the client would spend a handshake timeout there before it moves on.)
+start_client carol "$ROSE_BIN" bud client --server "$MAIN" --server-key "$MAIN_PUBLIC" \
+    --user-secret "$CAROL_SECRET" --congestion Cubic --cipher chacha --no-zero-rtt
 # Brutal in both directions against the Brutal inbound.
 start_client brutal "$BUD_CLIENT_BIN" run --server "127.0.0.1:$BRUTAL_PORT" --server-key "$OTHER_PUBLIC" \
     --user-key "$ALICE_KEY" --congestion brutal --up-mbps 50 --down-mbps 50 --cipher aes
-# That inbound refuses 0-RTT. A request sent with the first flight of such a connection
-# is lost (the client does not repeat it), so its clients must not send one.
+# That inbound refuses 0-RTT. One client knows and sends nothing early; the other sends
+# its first request with the first flight and has to send it again after the handshake.
 start_client noudp "$BUD_CLIENT_BIN" --server "127.0.0.1:$NOUDP_PORT" --server-key "$MAIN_PUBLIC" \
     --user-key "$ALICE_KEY" --no-zero-rtt --fast-open
+start_client eager "$BUD_CLIENT_BIN" --server "127.0.0.1:$NOUDP_PORT" --server-key "$MAIN_PUBLIC" \
+    --user-key "$ALICE_KEY" --fast-open
 # A valid user whom the routing rules deny everything.
 start_client mallory "$BUD_CLIENT_BIN" --server "$MAIN" --server-key "$MAIN_PUBLIC" --user-key "$MALLORY_KEY"
 # Through the counting relays: a good client as the control, and two that must fail.
@@ -689,16 +703,18 @@ helper tcp "$SOCKS_wrongserver" 127.0.0.1 "$TCP_PORT" 0 refused >"$WORK/wrongser
 WRONGSERVER_CHECK=$!
 
 MIB=$((1024 * 1024))
-check "tcp   bud-client, cubic, 0-RTT: 4 MiB echo" helper tcp "$SOCKS_alice" 127.0.0.1 "$TCP_PORT" $((4 * MIB)) ok
+check "tcp   bud-client, bbr, 0-RTT: 4 MiB echo" helper tcp "$SOCKS_alice" 127.0.0.1 "$TCP_PORT" $((4 * MIB)) ok
 check "tcp   by host name (localhost)" helper tcp "$SOCKS_alice" localhost "$TCP_PORT" 65536 ok
 check "tcp   empty stream closes cleanly" helper tcp "$SOCKS_alice" 127.0.0.1 "$TCP_PORT" 0 ok
-check "udp   bud-client, cubic" helper udp "$SOCKS_alice" 127.0.0.1 "$UDP_PORT" echo
-check "tcp   rose bud client, bbr, chacha, no 0-RTT, user secret: 2 MiB echo" \
+check "udp   bud-client, bbr" helper udp "$SOCKS_alice" 127.0.0.1 "$UDP_PORT" echo
+check "tcp   rose bud client, cubic, chacha, no 0-RTT, user secret: 2 MiB echo" \
     helper tcp "$SOCKS_carol" 127.0.0.1 "$TCP_PORT" $((2 * MIB)) ok
-check "udp   rose bud client, bbr, chacha" helper udp "$SOCKS_carol" 127.0.0.1 "$UDP_PORT" echo
+check "udp   rose bud client, cubic, chacha" helper udp "$SOCKS_carol" 127.0.0.1 "$UDP_PORT" echo
 check "tcp   brutal both ways: 2 MiB echo" helper tcp "$SOCKS_brutal" 127.0.0.1 "$TCP_PORT" $((2 * MIB)) ok
 check "udp   brutal" helper udp "$SOCKS_brutal" 127.0.0.1 "$UDP_PORT" echo
 check "tcp   inbound with udp and 0-RTT off, fast open: 1 MiB echo" helper tcp "$SOCKS_noudp" 127.0.0.1 "$TCP_PORT" "$MIB" ok
+check "tcp   inbound with 0-RTT off, first flight refused and sent again: 1 MiB echo" \
+    helper tcp "$SOCKS_eager" 127.0.0.1 "$TCP_PORT" "$MIB" ok
 check "udp   inbound with udp off relays nothing" helper udp "$SOCKS_noudp" 127.0.0.1 "$UDP_PORT" silent
 check "route tcp to a rejected port is refused" helper tcp "$SOCKS_alice" 127.0.0.1 "$TCP_BLOCKED_PORT" 0 refused
 check "route udp to a rejected port gets no answer" helper udp "$SOCKS_alice" 127.0.0.1 "$UDP_BLOCKED_PORT" silent
@@ -739,6 +755,14 @@ silent_check() {
 }
 silent_check wronguser "$WRONGUSER_CHECK" "wrong user key"
 silent_check wrongserver "$WRONGSERVER_CHECK" "wrong server key"
+# A server that answers nothing looks like no server; the client says what to check.
+for name in wronguser wrongserver; do
+    if wait_for "$WORK/client-$name.log" "no connection to the server at 127.0.0.1:.*check --server-key" 2; then
+        pass "client $name reports the attempt and what to check"
+    else
+        fail "client $name reports the attempt and what to check" "$(tail -n 3 "$WORK/client-$name.log")"
+    fi
+done
 
 # ---------------------------------------------------------------------------------
 # Shutdown
@@ -764,6 +788,26 @@ if [ "$ROSE_STATUS" -eq 0 ] && grep -q "rose stopped cleanly" "$WORK/rose.log"; 
 else
     fail "rose stops cleanly on SIGTERM" "exit status $ROSE_STATUS; $(tail -n 3 "$WORK/rose.log")"
 fi
+
+# ---------------------------------------------------------------------------------
+# Restart
+# ---------------------------------------------------------------------------------
+
+# The server told its clients that it went away, so a client that was connected goes to
+# the new process with its next request. Without that it would send into the void until
+# it gives the old connection up, 15 s later.
+start_rose "$WORK/rose-restarted.log"
+RESTART_BEGAN=$(date +%s%N)
+RESTART_OUTPUT=$(helper tcp "$SOCKS_alice" 127.0.0.1 "$TCP_PORT" 65536 ok 2>&1)
+RESTART_STATUS=$?
+RESTART_MS=$((($(date +%s%N) - RESTART_BEGAN) / 1000000))
+if [ "$RESTART_STATUS" -eq 0 ] && [ "$RESTART_MS" -lt 3000 ]; then
+    pass "tcp   first request after a server restart ($RESTART_OUTPUT; $RESTART_MS ms)"
+else
+    fail "tcp   first request after a server restart" "$RESTART_OUTPUT; $RESTART_MS ms"
+fi
+check "udp   after a server restart" helper udp "$SOCKS_alice" 127.0.0.1 "$UDP_PORT" echo
+kill -TERM "$ROSE_PID" 2>/dev/null
 
 echo
 if [ "$FAILED" -eq 0 ]; then

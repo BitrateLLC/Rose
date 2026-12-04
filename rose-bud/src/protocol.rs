@@ -417,13 +417,11 @@ pub async fn read_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<S
     Ok(status)
 }
 
-/// A random padding length in `0..=max`.
+/// A random padding length in `0..=min(max, MAX_PADDING)`.
 pub(crate) fn random_padding(max: u16) -> usize {
-    if max == 0 {
-        return 0;
-    }
-    let [a, b] = crate::crypto::random_array::<2>();
-    usize::from(u16::from_be_bytes([a, b]) % (max + 1))
+    let max = u32::from(max).min(MAX_PADDING as u32);
+    let random = u32::from_be_bytes(crate::crypto::random_array::<4>());
+    (random % (max + 1)) as usize
 }
 
 #[cfg(test)]

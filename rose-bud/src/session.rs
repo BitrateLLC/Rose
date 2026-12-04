@@ -58,6 +58,9 @@ pub struct BudHandshakeData {
 pub(crate) struct ClientOutcome {
     pub(crate) settings: OnceLock<Vec<u8>>,
     pub(crate) zero_rtt: OnceLock<bool>,
+    /// The server's finish byte was accepted: the handshake is over and no Initial
+    /// packet is of any use to this connection from here on.
+    pub(crate) peer_finished: AtomicBool,
 }
 
 fn protocol_violation(reason: &str) -> TransportError {
@@ -350,6 +353,9 @@ impl BudSession {
             return Err(protocol_violation("unexpected handshake data"));
         }
         self.peer_finished = true;
+        if let Role::Client { config, .. } = &self.role {
+            config.outcome.peer_finished.store(true, Ordering::Release);
+        }
         Ok(())
     }
 }
