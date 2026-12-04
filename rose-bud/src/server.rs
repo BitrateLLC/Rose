@@ -160,8 +160,14 @@ impl BudServerConfig {
     }
 }
 
+/// The most Brutal ever sends at, whatever a client declares and whatever the limits
+/// say: 10 Gbit/s, in bytes per second. A window computed from more than that would
+/// switch off pacing and with it every reaction to loss.
+pub(crate) const MAX_BRUTAL_RATE: u64 = 1_250_000_000;
+
 /// The rate a connection is sent to under Brutal: the client's declared receive rate,
-/// capped by the server-wide and the per-user limit. `None` when the client declared
+/// capped by the server-wide and the per-user limit and by [`MAX_BRUTAL_RATE`]. `None`
+/// when the client declared
 /// nothing: a limit says what a connection may get at most, not what its path carries,
 /// and sending at it regardless would lose on the way whatever the path cannot carry.
 pub(crate) fn brutal_send_rate(
@@ -177,6 +183,7 @@ pub(crate) fn brutal_send_rate(
         .flatten()
         .filter(|rate| *rate > 0)
         .min()
+        .map(|rate| rate.min(MAX_BRUTAL_RATE))
 }
 
 struct Inner<D> {

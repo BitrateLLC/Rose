@@ -59,7 +59,7 @@ The fields of `BudServerConfig` and their defaults: `accept_zero_rtt` (true), `c
 
 The windows decide two things. A stream moves at most one stream window per round trip, so 16 MiB is about 670 Mbit/s at a round trip of 200 ms. And every stream whose reader stopped (a paused download on the client, a destination that does not take an upload on the server) holds up to one stream window of the connection window: with the defaults a connection carries on with seven such streams and comes to a halt for all streams with the eighth. The connection window is also the most memory one peer can make the other hold in stream data.
 
-`max_send_rate` and `BudUser::send_rate_limit` cap the rate a client declares; they apply to Brutal only, and a client that declares no rate is not limited by them (its connection runs BBR).
+`max_send_rate` and `BudUser::send_rate_limit` cap the rate a client declares; they apply to Brutal only, and a client that declares no rate is not limited by them (its connection runs BBR). Without them a declared rate still counts for at most 10 Gbit/s.
 
 A busy server needs socket buffers to match: the crate asks the system for 8 MiB send and receive buffers on its UDP socket and gets what `net.core.rmem_max` and `net.core.wmem_max` allow (about 200 kB by default on Linux), so raise those two (`sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608`) on a server that carries more than a few tens of Mbit/s. The same goes for a client on a fast line.
 

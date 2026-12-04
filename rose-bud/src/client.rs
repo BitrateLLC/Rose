@@ -415,7 +415,7 @@ impl Tunnel {
         let mut gate = LossGate::new();
         let stats = self.connection.stats();
         let mut previous = stats.path;
-        let mut watchdog = Watchdog::new(stats.udp_tx.datagrams, stats.udp_rx.datagrams);
+        let mut watchdog = Watchdog::new(asked(&stats), stats.udp_rx.datagrams);
         let second = Duration::from_secs(1);
         let period = dead_peer_timeout.map_or(second, |timeout| {
             (timeout / 4).clamp(Duration::from_millis(50), second)
@@ -432,8 +432,7 @@ impl Tunnel {
             let now = Instant::now();
             let stats = self.connection.stats();
             if let Some(timeout) = dead_peer_timeout
-                && watchdog.silent_for(stats.udp_tx.datagrams, stats.udp_rx.datagrams, now)
-                    >= timeout
+                && watchdog.silent_for(asked(&stats), stats.udp_rx.datagrams, now) >= timeout
             {
                 // The death notice task does the rest.
                 self.kill();
@@ -494,14 +493,54 @@ impl Tunnel {
     }
 }
 
+/// How many frames the connection has sent that the peer has to acknowledge: every
+/// frame but the acknowledgements themselves and the closing frame.
+///
+/// The watchdog counts these and not datagrams. The last thing an exchange puts on the
+/// wire is usually the client's acknowledgement of the server's last packet, and
+/// nothing ever answers that one: counted as "sent and unanswered", it would get an
+/// idle connection to a live server given up.
+fn asked(stats: &quinn::ConnectionStats) -> u64 {
+    let f = &stats.frame_tx;
+    [
+        f.ack_frequency,
+        f.crypto,
+        f.data_blocked,
+        f.datagram,
+        u64::from(f.handshake_done),
+        f.immediate_ack,
+        f.max_data,
+        f.max_stream_data,
+        f.max_streams_bidi,
+        f.max_streams_uni,
+        f.new_connection_id,
+        f.new_token,
+        f.path_challenge,
+        f.path_response,
+        f.ping,
+        f.reset_stream,
+        f.retire_connection_id,
+        f.stream_data_blocked,
+        f.streams_blocked_bidi,
+        f.streams_blocked_uni,
+        f.stop_sending,
+        f.stream,
+    ]
+    .into_iter()
+    .fold(0, u64::wrapping_add)
+}
+
 /// Notices a peer that stopped answering.
 ///
-/// A live peer acknowledges whatever the client sends within a fraction of a second,
-/// keep-alives included, and QUIC never sends anything unprompted for long without
-/// expecting an acknowledgement. So when datagrams keep going out and none came in
-/// since the first of them, the time since that first one is time the peer was silent.
+/// A live peer acknowledges within a fraction of a second whatever the client sends
+/// that asks for an acknowledgement, keep-alives included. So when such frames keep
+/// going out and no datagram came in since the first of them, the time since that
+/// first one is time the peer was silent. Acknowledgements of the client's own do not
+/// count as sent: nothing answers them (see [`asked`]).
 struct Watchdog {
+    /// Frames sent that ask for an acknowledgement.
     sent: u64,
+    /// Datagrams received.
     received: u64,
     /// When something was first sent that nothing was received after.
     unanswered_since: Option<Instant>,
@@ -516,8 +555,9 @@ impl Watchdog {
         }
     }
 
-    /// Takes the connection's datagram counters and returns for how long the peer has
-    /// left what was sent unanswered.
+    /// Takes the connection's counters (frames sent that ask for an acknowledgement,
+    /// datagrams received) and returns for how long the peer has left what was sent
+    /// unanswered.
     fn silent_for(&mut self, sent: u64, received: u64, now: Instant) -> Duration {
         if received != self.received {
             self.received = received;
@@ -794,8 +834,25 @@ impl BudClient {
                 };
                 // Asked before the stream is opened: a stream that is opened while the
                 // handshake runs is lost when the server refuses the first flight.
-                let early = tunnel.is_handshaking();
-                let (send, recv) = tunnel.connection.open_bi().await?;
+                let mut early = tunnel.is_handshaking();
+                let (send, recv) = if early {
+                    // Before the handshake ends a connection has the streams of the
+                    // fixed early parameters only. The server's own limit arrives
+                    // with the handshake, and the QUIC library does not wake a
+                    // request that waits for a stream when it does, so the end of
+                    // the handshake is waited for as well and the stream asked for
+                    // again. A stream opened then is an ordinary one.
+                    tokio::select! {
+                        biased;
+                        opened = tunnel.connection.open_bi() => opened?,
+                        _ = tunnel.ready() => {
+                            early = false;
+                            tunnel.connection.open_bi().await?
+                        }
+                    }
+                } else {
+                    tunnel.connection.open_bi().await?
+                };
                 let client: KeepAlive = self.inner.clone();
                 let mut stream = if early {
                     let (stream, replay) = BudStream::early(send, recv, Some(client));
