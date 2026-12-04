@@ -3,8 +3,8 @@
 use crate::json::{self, JsonValue};
 use rose_core::{Address, BoxFuture, DefaultDialer, Dialer, Endpoint, RealityConfig, TlsConfig, Uuid};
 use rose_runtime::inbounds::{
-    DokodemoUdpInbound, Hysteria2Inbound, HysteriaInbound, MasqueInbound, ShadowsocksUdpInbound,
-    TuicInbound,
+    BudInbound, DokodemoUdpInbound, Hysteria2Inbound, HysteriaInbound, MasqueInbound,
+    ShadowsocksUdpInbound, TuicInbound,
 };
 use rose_runtime::protocols::{
     AnyTlsProtocol, DokodemoProtocol, HttpProtocol, MixedProtocol, NaiveProtocol,
@@ -202,6 +202,10 @@ fn build_inbounds(
     let listen_port = req_u16(obj, "port", path)?;
     let listen = Endpoint::new(listen_host, listen_port);
 
+    // Bud has no TLS layer at all; say so before a certificate is looked for.
+    if proto_type == "bud" {
+        reject_tls_fields(obj, path, "bud")?;
+    }
     let tls = match obj.get("tls") {
         Some(v) if !matches!(v, JsonValue::Null) => Some(parse_tls(v, &format!("{path}.tls"))?),
         _ => None,
@@ -292,6 +296,56 @@ fn build_inbounds(
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = format!("{tag} (tuic @ {listen})");
             return Ok(vec![(Arc::new(TuicInbound::new(tag, server)), summary)]);
+        }
+        "bud" => {
+            reject_transport_field(obj, path, "bud")?;
+            let keys = rose_bud::ServerKeys::from_base64(req_str(obj, "private_key", path)?)
+                .map_err(|e| format!("{path}.private_key: {e}"))?;
+            let users = parse_bud_users(obj, path)?;
+            // Destinations are dialled through the shared dialer, whose own connect
+            // timeout (`routing.connect_timeout_secs`) applies as for every other inbound.
+            let mut cfg =
+                rose_bud::BudServerConfig::new(listen.clone(), keys, users).with_dial_timeout(None);
+            if let Some(cc) = opt_str(obj, "congestion", path)? {
+                cfg = cfg.with_congestion(
+                    cc.to_ascii_lowercase()
+                        .parse()
+                        .map_err(|e| format!("{path}.congestion: {e}"))?,
+                );
+            }
+            if let Some(rate) = opt_mbps(obj, "max_send_mbps", path)? {
+                cfg = cfg.with_max_send_rate(Some(rate));
+            }
+            if let Some(rate) = opt_mbps(obj, "recv_mbps", path)? {
+                cfg = cfg.with_recv_rate(rate);
+            }
+            if let Some(secs) = opt_u64(obj, "idle_timeout_secs", path)? {
+                let idle = Duration::from_secs(secs);
+                if secs == 0 || rose_bud::quinn::IdleTimeout::try_from(idle).is_err() {
+                    return Err(format!("{path}.idle_timeout_secs: {secs} is out of range"));
+                }
+                cfg.transport.max_idle_timeout = idle;
+            }
+            if let Some(ht) = handshake_timeout {
+                cfg.handshake_timeout = ht;
+            }
+            if let Some(udp) = opt_bool(obj, "udp", path)? {
+                cfg = cfg.with_udp_enabled(udp);
+            }
+            if let Some(zero_rtt) = opt_bool(obj, "zero_rtt", path)? {
+                cfg = cfg.with_accept_zero_rtt(zero_rtt);
+            }
+            if let Some(quic) = opt_str(obj, "quic", path)? {
+                cfg = cfg.with_quic_advice(
+                    quic.to_ascii_lowercase()
+                        .parse()
+                        .map_err(|e| format!("{path}.quic: {e}"))?,
+                );
+            }
+            let server = rose_bud::BudServer::with_dialer(cfg, dialer)
+                .map_err(|e| format!("{path}: {e}"))?;
+            let summary = format!("{tag} (bud @ {listen})");
+            return Ok(vec![(Arc::new(BudInbound::new(tag, server)), summary)]);
         }
         "masque" => {
             reject_transport_field(obj, path, "masque")?;
@@ -678,6 +732,21 @@ fn reject_transport_field(
         return Err(format!(
             "{path}.transport: '{proto}' uses built-in QUIC transport and does not accept a 'transport' block"
         ));
+    }
+    Ok(())
+}
+
+fn reject_tls_fields(
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    proto: &str,
+) -> ConfigResult<()> {
+    for key in ["tls", "reality"] {
+        if obj.get(key).is_some_and(|v| !matches!(v, JsonValue::Null)) {
+            return Err(format!(
+                "{path}.{key}: '{proto}' authenticates with its own key handshake and does not accept a '{key}' block"
+            ));
+        }
     }
     Ok(())
 }
@@ -1326,6 +1395,47 @@ fn parse_tuic_users(
     Ok(users)
 }
 
+fn parse_bud_users(
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+) -> ConfigResult<Vec<rose_bud::BudUser>> {
+    let arr = expect_array(
+        obj.get("users")
+            .ok_or_else(|| format!("{path}.users is required"))?,
+        &format!("{path}.users"),
+    )?;
+    let mut users = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let upath = format!("{path}.users[{i}]");
+        let uobj = expect_object(item, &upath)?;
+        let name = req_str(uobj, "name", &upath)?;
+        let key = match (opt_str(uobj, "key", &upath)?, opt_str(uobj, "secret", &upath)?) {
+            (Some(key), None) => {
+                rose_bud::UserKey::from_base64(key).map_err(|e| format!("{upath}.key: {e}"))?
+            }
+            (None, Some(secret)) if !secret.is_empty() => rose_bud::UserKey::from_secret(secret),
+            (None, Some(_)) => return Err(format!("{upath}.secret must not be empty")),
+            _ => return Err(format!("{upath}: specify exactly one of 'key' or 'secret'")),
+        };
+        // Users are told apart by their key alone; the listener would refuse this at bind.
+        if let Some(other) = users
+            .iter()
+            .find(|u: &&rose_bud::BudUser| u.key.uid() == key.uid())
+        {
+            return Err(format!(
+                "{upath}: user '{name}' has the same key as user '{}'",
+                other.name
+            ));
+        }
+        let mut user = rose_bud::BudUser::new(name, key);
+        if let Some(rate) = opt_mbps(uobj, "send_mbps", &upath)? {
+            user = user.with_send_rate_limit(rate);
+        }
+        users.push(user);
+    }
+    Ok(users)
+}
+
 fn parse_masque_users(
     obj: &BTreeMap<String, JsonValue>,
     path: &str,
@@ -1416,6 +1526,28 @@ fn opt_u64(
             .map(Some)
             .ok_or_else(|| format!("{path}.{key}: expected non-negative integer")),
     }
+}
+
+/// Reads a rate given in Mbit/s (fractions allowed) and returns it in bytes per second.
+fn opt_mbps(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    path: &str,
+) -> ConfigResult<Option<u64>> {
+    let mbps = match obj.get(key) {
+        None | Some(JsonValue::Null) => return Ok(None),
+        Some(JsonValue::UInt(n)) => *n as f64,
+        Some(JsonValue::Int(n)) => *n as f64,
+        Some(JsonValue::Float(n)) => *n,
+        Some(_) => return Err(format!("{path}.{key}: expected a rate in Mbit/s")),
+    };
+    // Anything above 1 Tbit/s is a unit mistake rather than a line rate.
+    if !(mbps > 0.0 && mbps <= 1_000_000.0) {
+        return Err(format!(
+            "{path}.{key}: expected a rate in Mbit/s between 0 (exclusive) and 1000000"
+        ));
+    }
+    Ok(Some((mbps * 125_000.0) as u64))
 }
 
 fn opt_usize(
@@ -1821,5 +1953,109 @@ mod tests {
             ]
         }"#;
         assert!(load_str(explicit_unsafe_raw).is_ok());
+    }
+
+    fn bud_inbound(private_key: &str, body: &str) -> String {
+        format!(
+            r#"{{ "inbounds": [{{ "tag": "bud-in", "type": "bud", "listen": "127.0.0.1", "port": 4433, "private_key": "{private_key}", {body} }}] }}"#
+        )
+    }
+
+    #[test]
+    fn bud_inbound_loads_with_every_option() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+
+        let minimal = bud_inbound(
+            &private_key,
+            &format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#),
+        );
+        let loaded = load_str(&minimal).unwrap();
+        assert_eq!(loaded.inbound_summaries, ["bud-in (bud @ 127.0.0.1:4433)"]);
+
+        for congestion in ["cubic", "bbr", "brutal", "BBR"] {
+            let full = bud_inbound(
+                &private_key,
+                &format!(
+                    r#""users": [
+                        {{ "name": "alice", "key": "{user_key}", "send_mbps": 50 }},
+                        {{ "name": "bob", "secret": "a long random text for bob" }}
+                    ],
+                    "congestion": "{congestion}", "max_send_mbps": 100, "recv_mbps": 0.5,
+                    "idle_timeout_secs": 300, "handshake_timeout_secs": 5,
+                    "udp": false, "zero_rtt": false, "quic": "block",
+                    "tls": null, "transport": null"#
+                ),
+            );
+            let loaded = load_str(&full).unwrap();
+            assert_eq!(loaded.inbound_summaries.len(), 1, "{congestion}");
+        }
+    }
+
+    #[test]
+    fn bud_inbound_rejects_bad_keys_and_users() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+        let err = |raw: String| load_str(&raw).err().expect("config must be rejected");
+
+        // Missing and malformed server key.
+        let missing = format!(
+            r#"{{ "inbounds": [{{ "tag": "b", "type": "bud", "port": 4433, {users} }}] }}"#
+        );
+        assert!(err(missing).contains("private_key is required"));
+        for bad in ["", "not-a-key", &private_key[1..], &format!("{private_key}A")] {
+            assert!(err(bud_inbound(bad, &users)).contains(".private_key:"), "{bad:?}");
+        }
+
+        // Missing, empty and malformed user lists.
+        assert!(err(bud_inbound(&private_key, r#""udp": true"#)).contains("users is required"));
+        assert!(err(bud_inbound(&private_key, r#""users": []"#)).contains("at least one user"));
+        for (bad_users, expect) in [
+            (r#"[{ "key": "KEY" }]"#, "name is required"),
+            (r#"[{ "name": "alice" }]"#, "exactly one of 'key' or 'secret'"),
+            (r#"[{ "name": "alice", "key": "KEY", "secret": "s" }]"#, "exactly one of"),
+            (r#"[{ "name": "alice", "secret": "" }]"#, "secret must not be empty"),
+            (r#"[{ "name": "alice", "key": "short" }]"#, "users[0].key:"),
+            (r#"[{ "name": "alice", "key": "KEY", "send_mbps": 0 }]"#, "send_mbps:"),
+            (
+                r#"[{ "name": "alice", "key": "KEY" }, { "name": "bob", "key": "KEY" }]"#,
+                "same key as user 'alice'",
+            ),
+        ] {
+            let body = format!(r#""users": {}"#, bad_users.replace("KEY", &user_key));
+            let message = err(bud_inbound(&private_key, &body));
+            assert!(message.contains(expect), "{bad_users}: {message}");
+        }
+    }
+
+    #[test]
+    fn bud_inbound_rejects_foreign_blocks_and_bad_options() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+        for (option, expect) in [
+            (r#""transport": { "type": "ws", "path": "/" }"#, "does not accept a 'transport' block"),
+            (
+                r#""tls": { "cert_path": "cert.pem", "key_path": "key.pem" }"#,
+                "does not accept a 'tls' block",
+            ),
+            (r#""reality": { "dest": "example.com:443" }"#, "does not accept a 'reality' block"),
+            (r#""congestion": "reno""#, ".congestion:"),
+            (r#""congestion": 1"#, ".congestion: expected string"),
+            (r#""max_send_mbps": 0"#, ".max_send_mbps:"),
+            (r#""max_send_mbps": -5"#, ".max_send_mbps:"),
+            (r#""recv_mbps": "fast""#, ".recv_mbps:"),
+            (r#""idle_timeout_secs": 0"#, ".idle_timeout_secs:"),
+            (r#""idle_timeout_secs": 18446744073709551615"#, ".idle_timeout_secs:"),
+            (r#""handshake_timeout_secs": 0"#, "handshake_timeout"),
+            (r#""udp": "yes""#, ".udp: expected boolean"),
+            (r#""zero_rtt": 1"#, ".zero_rtt: expected boolean"),
+            (r#""quic": "sometimes""#, ".quic:"),
+        ] {
+            let raw = bud_inbound(&private_key, &format!("{users}, {option}"));
+            let message = load_str(&raw).err().expect("config must be rejected");
+            assert!(message.contains(expect), "{option}: {message}");
+        }
     }
 }

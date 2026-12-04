@@ -1,0 +1,709 @@
+//! The Bud server: socket filter, replay cache and accept loop.
+
+use crate::cid::{BudCidGenerator, CidAuthenticator, SERVER_CID_LEN};
+use crate::config::{BUD_VERSION, BudTransport, MAX_SERVER_SETTINGS, has_empty_initial_source_cid};
+use crate::crypto;
+use crate::flight::{Flight, INITIAL_DCID_LEN, ReplayCache, Seen, Verified};
+use crate::keys::{Deployment, ServerKeys, UID_LEN, UserKey};
+use crate::mask::{Mask, Shape};
+use crate::noise::{self, Message1, ServerHandshake};
+use crate::packet::{self, BudCipher};
+use crate::session::{ResetKey, ServerCrypto, TokenKey, decode_payload, unix_now};
+use crate::socket::{Admission, BudSocket, SocketCounters};
+use crate::wire::{LongHeader, LongType, first_flight_crypto};
+use crate::{Error, Result};
+use quinn::congestion::ControllerFactory;
+use quinn::{Endpoint, EndpointConfig, VarInt};
+use quinn_proto::Side;
+use quinn_proto::transport_parameters::TransportParameters;
+use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinHandle;
+
+/// Smallest UDP datagram that may start a connection (RFC 9000 section 14.1).
+const MIN_FIRST_DATAGRAM: usize = 1200;
+
+/// A user allowed to connect.
+#[derive(Clone, Debug)]
+pub struct BudUser {
+    /// Display name, for logs and accounting. Not sent on the wire.
+    pub name: String,
+    /// The user's key.
+    pub key: UserKey,
+    /// Upper bound in bytes per second for what the server sends to this user when a
+    /// rate-based congestion controller is in use. `None` means no per-user limit. The
+    /// transport does not enforce it; it is carried here for the proxy layer.
+    pub send_rate_limit: Option<u64>,
+}
+
+impl BudUser {
+    pub fn new(name: impl Into<String>, key: UserKey) -> Self {
+        Self {
+            name: name.into(),
+            key,
+            send_rate_limit: None,
+        }
+    }
+
+    /// Sets [`BudUser::send_rate_limit`].
+    pub fn with_send_rate_limit(mut self, bytes_per_second: u64) -> Self {
+        self.send_rate_limit = Some(bytes_per_second);
+        self
+    }
+}
+
+/// Produces the server settings for one connection from the authenticated user and the
+/// client hello.
+pub type SettingsProvider = Arc<dyn Fn(&BudUser, &[u8]) -> Vec<u8> + Send + Sync>;
+
+/// Chooses the congestion controller of one connection from the authenticated user and
+/// the client hello. Returning `None` keeps the controller of [`BudTransport::congestion`].
+///
+/// The function runs on the accept path, once per connection, and must return quickly.
+pub type CongestionSelector = Arc<
+    dyn Fn(&BudUser, &[u8]) -> Option<Arc<dyn ControllerFactory + Send + Sync + 'static>>
+        + Send
+        + Sync,
+>;
+
+/// Where the application bytes of handshake message 2 come from.
+#[derive(Clone)]
+pub enum ServerSettings {
+    /// The same bytes for every connection.
+    Static(Vec<u8>),
+    /// Computed per connection.
+    ///
+    /// The function runs on the endpoint's receive path and must return quickly. A result
+    /// longer than [`MAX_SERVER_SETTINGS`] makes the server drop the connection attempt.
+    Dynamic(SettingsProvider),
+}
+
+impl fmt::Debug for ServerSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static(bytes) => write!(f, "Static({} bytes)", bytes.len()),
+            Self::Dynamic(_) => f.write_str("Dynamic(..)"),
+        }
+    }
+}
+
+/// Server configuration.
+#[derive(Clone)]
+pub struct BudListenerConfig {
+    /// The server's static key pair.
+    pub keys: ServerKeys,
+    /// The users allowed to connect.
+    pub users: Vec<BudUser>,
+    /// Transport tuning. Must not offer less than the fixed 0-RTT parameters.
+    pub transport: BudTransport,
+    /// Application bytes returned to the client in handshake message 2.
+    pub settings: ServerSettings,
+    /// Whether 0-RTT data is accepted. When `false` clients still connect, but data they
+    /// sent before the handshake completed is discarded and must be re-sent by them.
+    pub accept_zero_rtt: bool,
+    /// Maximum number of first flights remembered by the replay cache. When the cache is
+    /// full, new connection attempts are dropped until entries expire.
+    pub replay_cache_capacity: usize,
+    /// Connections queued for [`BudListener::accept`] before new ones are closed.
+    pub accept_backlog: usize,
+    /// Per-connection choice of the congestion controller; see [`CongestionSelector`].
+    pub congestion_selector: Option<CongestionSelector>,
+}
+
+impl fmt::Debug for BudListenerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BudListenerConfig")
+            .field("keys", &self.keys)
+            .field("users", &self.users)
+            .field("transport", &self.transport)
+            .field("settings", &self.settings)
+            .field("accept_zero_rtt", &self.accept_zero_rtt)
+            .field("replay_cache_capacity", &self.replay_cache_capacity)
+            .field("accept_backlog", &self.accept_backlog)
+            .field("congestion_selector", &self.congestion_selector.is_some())
+            .finish()
+    }
+}
+
+impl BudListenerConfig {
+    pub fn new(keys: ServerKeys, users: Vec<BudUser>) -> Self {
+        Self {
+            keys,
+            users,
+            transport: BudTransport::server_default(),
+            settings: ServerSettings::Static(Vec::new()),
+            accept_zero_rtt: true,
+            replay_cache_capacity: 1 << 18,
+            accept_backlog: 1024,
+            congestion_selector: None,
+        }
+    }
+}
+
+/// Counters of a listener, for metrics and for verifying that the server stays silent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudStats {
+    /// UDP datagrams the server sent.
+    pub datagrams_sent: u64,
+    /// UDP datagrams the server received.
+    pub datagrams_received: u64,
+    /// Received datagrams dropped by the socket filter, for any reason.
+    pub datagrams_dropped: u64,
+    /// Outgoing datagrams discarded because they were too short to mask. Always zero
+    /// unless the packet padding logic is broken.
+    pub datagrams_unmaskable: u64,
+    /// First flights that passed every check and were handed to QUIC.
+    pub flights_accepted: u64,
+    /// First flights rejected because the Initial packet did not decrypt or parse.
+    pub flights_malformed: u64,
+    /// First flights rejected because of their timestamp.
+    pub flights_stale: u64,
+    /// First flights rejected as replays.
+    pub flights_replayed: u64,
+    /// First flights rejected because the hint, the user id or the user key was wrong.
+    pub flights_unauthenticated: u64,
+    /// First flights dropped because the replay cache was full.
+    pub flights_overflow: u64,
+    /// Connections QUIC offered that the accept loop ignored without a reply because no
+    /// verified first flight stands behind them. This happens for Initial packets that
+    /// are addressed to a connection id of a connection that no longer exists (late
+    /// retransmissions, replays): quinn offers them before it has authenticated them.
+    pub incoming_ignored: u64,
+    /// Entries currently held by the replay cache.
+    pub replay_cache_entries: u64,
+}
+
+#[derive(Default)]
+struct FilterCounters {
+    accepted: AtomicU64,
+    malformed: AtomicU64,
+    stale: AtomicU64,
+    replayed: AtomicU64,
+    unauthenticated: AtomicU64,
+    overflow: AtomicU64,
+    ignored: AtomicU64,
+}
+
+type UserTable = HashMap<[u8; UID_LEN], Arc<BudUser>>;
+
+fn build_user_table(users: Vec<BudUser>) -> Result<UserTable> {
+    if users.is_empty() {
+        return Err(Error::MissingUsers);
+    }
+    let mut table = HashMap::with_capacity(users.len());
+    for user in users {
+        if table.insert(user.key.uid(), Arc::new(user)).is_some() {
+            return Err(Error::DuplicateUser);
+        }
+    }
+    Ok(table)
+}
+
+/// State shared by the socket filter, the handshake sessions and the accept loop.
+pub(crate) struct ServerShared {
+    pub(crate) keys: ServerKeys,
+    pub(crate) deployment: Deployment,
+    pub(crate) cache: ReplayCache,
+    pub(crate) accept_zero_rtt: bool,
+    users: RwLock<UserTable>,
+    settings: ServerSettings,
+    cid: CidAuthenticator,
+    counters: FilterCounters,
+    /// Set when the listener is closed or dropped: nothing that could start a connection
+    /// is passed to quinn any more, because a closed quinn endpoint refuses new
+    /// connections with a packet instead of ignoring them.
+    closed: AtomicBool,
+}
+
+impl ServerShared {
+    fn lookup_user(&self, uid: &[u8; UID_LEN]) -> Option<Arc<BudUser>> {
+        self.users
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uid)
+            .cloned()
+    }
+
+    /// The checks of section 4.4 for a datagram that would start a new connection, in
+    /// order of increasing cost. Only a datagram that passes all of them reaches quinn.
+    fn admit_first_flight(
+        &self,
+        datagram: &[u8],
+        header: &LongHeader<'_>,
+        remote: SocketAddr,
+    ) -> bool {
+        let counters = &self.counters;
+        let malformed = || {
+            counters.malformed.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        // QUIC requires 1200 bytes; this also bounds what a spoofed source can make us do.
+        // Retry and NEW_TOKEN are not used, so a first Initial never carries a token.
+        if datagram.len() < MIN_FIRST_DATAGRAM || header.token_len != 0 {
+            return malformed();
+        }
+        let Ok(dcid) = <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid) else {
+            return malformed();
+        };
+
+        // 1. Decrypt the Initial packet with the keys derived from the deployment key.
+        let mut scratch = datagram[..header.packet_len].to_vec();
+        let Some(frames) =
+            packet::open_client_initial(&self.deployment, &dcid, &mut scratch, header.pn_offset)
+        else {
+            return malformed();
+        };
+        let Some(crypto_stream) = first_flight_crypto(&scratch[frames]) else {
+            return malformed();
+        };
+        let Ok(message) = Message1::parse(&crypto_stream) else {
+            return malformed();
+        };
+
+        // 2. Coarse timestamp.
+        if !noise::timestamp_fresh(message.timestamp, unix_now()) {
+            counters.stale.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        // 3. Replay cache, read-only.
+        match self.cache.check(&message.ephemeral, &dcid) {
+            Seen::New => {}
+            // QUIC retransmitting its own first flight: quinn deduplicates by packet number.
+            Seen::Retransmission => return true,
+            Seen::Replay => {
+                counters.replayed.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+
+        // 4. (Retry under load would go here; not implemented.)
+
+        // 5. X25519, hint, user key.
+        let mut user = None;
+        let handshake = ServerHandshake::read(&self.keys, &message, |uid| {
+            user = self.lookup_user(uid);
+            user.as_ref().map(|u| u.key.clone())
+        });
+        let (Ok(handshake), Some(user)) = (handshake, user) else {
+            counters.unauthenticated.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+
+        // From here on the sender is a known user. Anything still wrong is dropped just as
+        // silently, so that quinn never has a reason to answer with an error.
+        let Some(cipher) = BudCipher::from_id(handshake.flags) else {
+            return malformed();
+        };
+        let Some((raw_params, client_hello)) = decode_payload(&handshake.payload) else {
+            return malformed();
+        };
+        let Ok(transport_parameters) = TransportParameters::read(Side::Server, &mut &*raw_params)
+        else {
+            return malformed();
+        };
+        // The one transport parameter check quinn would answer with a CONNECTION_CLOSE.
+        if !has_empty_initial_source_cid(raw_params) {
+            return malformed();
+        }
+        let settings = match &self.settings {
+            ServerSettings::Static(bytes) => bytes.clone(),
+            ServerSettings::Dynamic(provider) => provider(&user, client_hello),
+        };
+        if settings.len() > MAX_SERVER_SETTINGS {
+            return malformed();
+        }
+
+        let ephemeral = *handshake.client_ephemeral();
+        let flight = Arc::new(Flight::new(user, client_hello.to_vec(), cipher, remote));
+        let verified = Box::new(Verified {
+            handshake,
+            transport_parameters,
+            settings,
+        });
+        if !self
+            .cache
+            .insert(ephemeral, dcid, flight, verified, Instant::now())
+        {
+            counters.overflow.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        counters.accepted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+impl Admission for ServerShared {
+    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
+        match shape {
+            // 1-RTT packets: byte 0, then the 8-byte connection id.
+            Shape::Short => self.cid.is_issued(&datagram[1..1 + SERVER_CID_LEN]),
+            Shape::Long => {
+                let Some(header) = LongHeader::parse(datagram) else {
+                    return false;
+                };
+                // Any other version would make quinn answer with Version Negotiation.
+                // Clients have no connection id of their own, so the source id is empty
+                // in everything they send.
+                if header.version != BUD_VERSION || !header.scid.is_empty() {
+                    return false;
+                }
+                match header.ty {
+                    // quinn creates connections from Initial packets only; a closed
+                    // listener lets none through.
+                    LongType::Initial if self.closed.load(Ordering::Acquire) => false,
+                    // A new connection attempt: a client-chosen 16-byte connection id.
+                    LongType::Initial if header.dcid.len() == INITIAL_DCID_LEN => {
+                        self.admit_first_flight(datagram, &header, remote)
+                    }
+                    // Later packets of a handshake, addressed to an id this server issued.
+                    LongType::Initial | LongType::Handshake => {
+                        header.token_len == 0 && self.cid.is_issued(header.dcid)
+                    }
+                    // 0-RTT data following a first flight that was verified.
+                    LongType::ZeroRtt => <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
+                        .is_ok_and(|dcid| self.cache.dcid_live(&dcid)),
+                    // Clients never send Retry.
+                    LongType::Retry => false,
+                }
+            }
+        }
+    }
+}
+
+/// Progress of a connection's handshake as seen by the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeState {
+    Pending,
+    Confirmed,
+    Failed,
+}
+
+/// A connection whose first flight was verified.
+///
+/// It is yielded as soon as handshake message 1 has been authenticated, before the
+/// handshake completes: streams and datagrams the client sent as 0-RTT data are readable
+/// right away. Until [`BudIncoming::handshake_confirmed`] resolves, that data may be a
+/// replay of an earlier connection attempt if the server lost its replay cache (restart),
+/// so only idempotent requests should be acted upon before then.
+pub struct BudIncoming {
+    /// The QUIC connection.
+    pub connection: quinn::Connection,
+    /// The authenticated user.
+    pub user: Arc<BudUser>,
+    /// The application bytes the client put in handshake message 1.
+    pub client_hello: Vec<u8>,
+    /// Whether 0-RTT data is accepted on this connection.
+    pub zero_rtt: bool,
+    /// The packet AEAD the client chose.
+    pub cipher: BudCipher,
+    /// The client's address when the first flight arrived.
+    pub remote_address: SocketAddr,
+    state: watch::Receiver<HandshakeState>,
+}
+
+impl BudIncoming {
+    /// Resolves once the handshake completed (`true`) or the connection failed before
+    /// that (`false`). Completion proves the client holds the ephemeral key of its first
+    /// flight, i.e. that the connection is not a replay.
+    pub async fn handshake_confirmed(&mut self) -> bool {
+        match self.state.wait_for(|s| *s != HandshakeState::Pending).await {
+            Ok(state) => *state == HandshakeState::Confirmed,
+            Err(_) => false,
+        }
+    }
+}
+
+impl fmt::Debug for BudIncoming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BudIncoming")
+            .field("user", &self.user.name)
+            .field("remote_address", &self.remote_address)
+            .field("zero_rtt", &self.zero_rtt)
+            .field("cipher", &self.cipher)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A listening Bud server endpoint.
+pub struct BudListener {
+    endpoint: Endpoint,
+    shared: Arc<ServerShared>,
+    socket_counters: Arc<SocketCounters>,
+    incoming: Mutex<mpsc::Receiver<BudIncoming>>,
+    accept_task: JoinHandle<()>,
+    local_addr: SocketAddr,
+}
+
+impl BudListener {
+    /// Binds a UDP socket on `addr` and starts serving. Must be called inside a Tokio
+    /// runtime.
+    pub fn bind(addr: SocketAddr, config: BudListenerConfig) -> Result<Self> {
+        Self::from_socket(std::net::UdpSocket::bind(addr)?, config)
+    }
+
+    /// Starts serving on an already bound UDP socket. Must be called inside a Tokio
+    /// runtime.
+    pub fn from_socket(socket: std::net::UdpSocket, config: BudListenerConfig) -> Result<Self> {
+        config.transport.validate_server()?;
+        if matches!(&config.settings, ServerSettings::Static(bytes) if bytes.len() > MAX_SERVER_SETTINGS)
+        {
+            return Err(Error::Config("server settings exceed MAX_SERVER_SETTINGS"));
+        }
+        if config.replay_cache_capacity == 0 || config.accept_backlog == 0 {
+            return Err(Error::Config(
+                "replay_cache_capacity and accept_backlog must be non-zero",
+            ));
+        }
+        let transport = Arc::new(config.transport.build()?);
+        let users = build_user_table(config.users)?;
+        let deployment = Deployment::new(&config.keys.public_key());
+        let mask = Mask::new(deployment.mask_key());
+        // The connection id key is private to this process and unrelated to the
+        // deployment key.
+        let cid = CidAuthenticator::new(&crypto::random_array());
+
+        let shared = Arc::new(ServerShared {
+            keys: config.keys,
+            deployment,
+            cache: ReplayCache::new(config.replay_cache_capacity),
+            accept_zero_rtt: config.accept_zero_rtt,
+            users: RwLock::new(users),
+            settings: config.settings,
+            cid: cid.clone(),
+            counters: FilterCounters::default(),
+            closed: AtomicBool::new(false),
+        });
+
+        let socket_counters = Arc::new(SocketCounters::default());
+        let socket = Arc::new(BudSocket::new(
+            socket,
+            mask,
+            shared.clone(),
+            socket_counters.clone(),
+        )?);
+        let local_addr = quinn::AsyncUdpSocket::local_addr(&*socket)?;
+
+        let mut endpoint_config = EndpointConfig::new(Arc::new(ResetKey::random()));
+        endpoint_config
+            .supported_versions(vec![BUD_VERSION])
+            .grease_quic_bit(false)
+            .cid_generator(move || Box::new(BudCidGenerator::new(cid.clone())));
+
+        let mut server_config = quinn::ServerConfig::new(
+            Arc::new(ServerCrypto {
+                shared: shared.clone(),
+            }),
+            Arc::new(TokenKey::random()),
+        );
+        server_config.transport_config(transport);
+        // No NEW_TOKEN frames: the filter drops Initial packets that carry a token.
+        server_config.validation_token.sent(0);
+
+        let endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config,
+            Some(server_config.clone()),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+
+        let (sender, receiver) = mpsc::channel(config.accept_backlog);
+        let per_connection = config.congestion_selector.map(|selector| PerConnection {
+            selector,
+            transport: config.transport.clone(),
+            base: server_config,
+        });
+        let accept_task = tokio::spawn(accept_loop(
+            endpoint.clone(),
+            shared.clone(),
+            sender,
+            per_connection,
+        ));
+
+        Ok(Self {
+            endpoint,
+            shared,
+            socket_counters,
+            incoming: Mutex::new(receiver),
+            accept_task,
+            local_addr,
+        })
+    }
+
+    /// Waits for the next verified connection. Returns `None` once the listener is closed.
+    pub async fn accept(&self) -> Option<BudIncoming> {
+        self.incoming.lock().await.recv().await
+    }
+
+    /// The local address of the UDP socket.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Replaces the set of users. Established connections are not affected.
+    pub fn set_users(&self, users: Vec<BudUser>) -> Result<()> {
+        let table = build_user_table(users)?;
+        *self.shared.users.write().unwrap_or_else(|e| e.into_inner()) = table;
+        Ok(())
+    }
+
+    /// A snapshot of the listener's counters.
+    pub fn stats(&self) -> BudStats {
+        let socket = &self.socket_counters;
+        let filter = &self.shared.counters;
+        BudStats {
+            datagrams_sent: socket.sent.load(Ordering::Relaxed),
+            datagrams_received: socket.received.load(Ordering::Relaxed),
+            datagrams_dropped: socket.dropped.load(Ordering::Relaxed),
+            datagrams_unmaskable: socket.unmaskable.load(Ordering::Relaxed),
+            flights_accepted: filter.accepted.load(Ordering::Relaxed),
+            flights_malformed: filter.malformed.load(Ordering::Relaxed),
+            flights_stale: filter.stale.load(Ordering::Relaxed),
+            flights_replayed: filter.replayed.load(Ordering::Relaxed),
+            flights_unauthenticated: filter.unauthenticated.load(Ordering::Relaxed),
+            flights_overflow: filter.overflow.load(Ordering::Relaxed),
+            incoming_ignored: filter.ignored.load(Ordering::Relaxed),
+            replay_cache_entries: self.shared.cache.len() as u64,
+        }
+    }
+
+    /// The underlying QUIC endpoint.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Closes every connection and stops accepting new ones. From here on the socket
+    /// only serves the connections that are closing down.
+    pub fn close(&self, error_code: VarInt, reason: &[u8]) {
+        // Order matters: first stop feeding quinn connection attempts, then close it.
+        self.shared.closed.store(true, Ordering::Release);
+        self.accept_task.abort();
+        self.endpoint.close(error_code, reason);
+    }
+}
+
+impl Drop for BudListener {
+    /// Dropping the listener stops new connections from being accepted. Connections that
+    /// were already handed out keep working until they are closed.
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.accept_task.abort();
+    }
+}
+
+impl fmt::Debug for BudListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BudListener")
+            .field("local_addr", &self.local_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the accept loop needs to give one connection its own congestion controller.
+struct PerConnection {
+    selector: CongestionSelector,
+    transport: BudTransport,
+    base: quinn::ServerConfig,
+}
+
+impl PerConnection {
+    /// A server configuration for one connection, or `None` to use the listener's.
+    fn server_config(
+        &self,
+        user: &BudUser,
+        client_hello: &[u8],
+    ) -> Option<Arc<quinn::ServerConfig>> {
+        let factory = (self.selector)(user, client_hello)?;
+        let mut transport = self.transport.clone();
+        transport.congestion = Some(factory);
+        // The listener's transport was validated when it was bound; only the controller
+        // differs here, so building cannot fail in practice.
+        let transport = transport.build().ok()?;
+        let mut config = self.base.clone();
+        config.transport_config(Arc::new(transport));
+        Some(Arc::new(config))
+    }
+}
+
+/// Turns the connections quinn offers into [`BudIncoming`] values.
+///
+/// Every offered connection is either accepted or ignored; it is never refused, retried
+/// or dropped, because each of those makes quinn send a packet.
+async fn accept_loop(
+    endpoint: Endpoint,
+    shared: Arc<ServerShared>,
+    sender: mpsc::Sender<BudIncoming>,
+    per_connection: Option<PerConnection>,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        let dcid = incoming.orig_dst_cid();
+        // Only a first flight the socket filter verified, and only once.
+        let Some((ephemeral, flight)) = shared.cache.begin_accept(&dcid) else {
+            shared.counters.ignored.fetch_add(1, Ordering::Relaxed);
+            incoming.ignore();
+            continue;
+        };
+        let custom = per_connection
+            .as_ref()
+            .and_then(|per| per.server_config(&flight.user, &flight.client_hello));
+        let accepted = match custom {
+            Some(config) => incoming.accept_with(config),
+            None => incoming.accept(),
+        };
+        let connecting = match accepted {
+            Ok(connecting) => connecting,
+            Err(_) => {
+                shared.cache.finish(&ephemeral);
+                continue;
+            }
+        };
+        let (state_sender, state) = watch::channel(HandshakeState::Pending);
+        let connection = match connecting.into_0rtt() {
+            Ok((connection, established)) => {
+                let shared = shared.clone();
+                let flight = flight.clone();
+                tokio::spawn(async move {
+                    // Resolves when the handshake completes or the connection is lost.
+                    established.await;
+                    shared.cache.finish(&ephemeral);
+                    let _ = state_sender.send(if flight.is_confirmed() {
+                        HandshakeState::Confirmed
+                    } else {
+                        HandshakeState::Failed
+                    });
+                });
+                connection
+            }
+            // quinn always grants 0.5-RTT access on the server side; if that ever changes,
+            // give the connection up rather than hand out something half-working.
+            Err(_) => {
+                shared.cache.finish(&ephemeral);
+                continue;
+            }
+        };
+        let incoming = BudIncoming {
+            connection,
+            user: flight.user.clone(),
+            client_hello: flight.client_hello.clone(),
+            zero_rtt: shared.accept_zero_rtt,
+            cipher: flight.cipher,
+            remote_address: flight.remote,
+            state,
+        };
+        match sender.try_send(incoming) {
+            Ok(()) => {}
+            // Backlog full: dropping the value closes the connection.
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/listener.rs"]
+mod tests;
