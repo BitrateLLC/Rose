@@ -4,6 +4,8 @@
 //! Goodput is always measured where the data is received: by this process
 //! for downloads, by the sink (queried out of band over a direct connection)
 //! for uploads. That keeps data parked in proxy buffers out of the result.
+//! In both directions the window starts when this process starts to connect,
+//! so the first second contains the connection (and proxy session) set-up.
 //!
 //! A transfer is a fixed time window, not a fixed amount of data: only bytes
 //! that reach the receiver within `duration` seconds count, and whatever is
@@ -21,9 +23,10 @@ use crate::util::{Args, ms_since, r3};
 
 const CHUNK: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long an upload keeps writing past the window: the sink's clock starts
-/// only when the request reaches it, so without the margin its last second
-/// would be starved by the connection set-up time.
+/// How long an upload keeps writing past the window: the sink's record runs
+/// on this process's clock, but the request that carries the clock offset
+/// needs one path delay (plus any proxy buffering) to get there, so without
+/// the margin the sink's last second could be starved.
 const SENDER_MARGIN: Duration = Duration::from_secs(2);
 /// Socket timeout used to notice the end of the window while blocked.
 const POLL: Duration = Duration::from_millis(100);
@@ -139,12 +142,18 @@ fn upload(
         }
     };
     res.setup_ms = Some(ms_since(start));
-    if let Err(e) = stream.write_all(&Request::Receive { id }.encode()) {
+    // Tell the sink how much of the window the set-up has used, so that its
+    // per-second record starts where ours does.
+    let request = Request::Receive {
+        id,
+        offset_ms: start.elapsed().as_millis() as u64,
+    };
+    if let Err(e) = stream.write_all(&request.encode()) {
         res.error = Some(format!("send request: {e}"));
         return res;
     }
-    // The sink's clock starts when the request header reaches it; keep
-    // writing a little past the window so its last second stays fed.
+    // Keep writing a little past the window so the sink's last second
+    // stays fed (see `SENDER_MARGIN`).
     let _ = stream.set_write_timeout(Some(POLL));
     let data = vec![0x5Au8; CHUNK];
     let mut written = 0u64;
@@ -199,10 +208,54 @@ pub fn steady_mbps(bins: &[u64], warmup_s: usize, duration_s: usize) -> Option<f
     if end <= warmup_s {
         return None;
     }
-    let sum: u64 = (warmup_s..end)
+    mean_mbps(bins, warmup_s, end)
+}
+
+fn mean_mbps(bins: &[u64], from: usize, to: usize) -> Option<f64> {
+    if to <= from {
+        return None;
+    }
+    let sum: u64 = (from..to).map(|i| bins.get(i).copied().unwrap_or(0)).sum();
+    Some(mbps(sum, (to - from) as f64))
+}
+
+/// Second in which the transfer first reached its final rate: the index of
+/// the first one-second bin at or above 90 % of the median of the second
+/// half of the steady window `[warmup, duration - 1)`.
+///
+/// "First reached" on purpose: under random loss a converged flow still has
+/// isolated slow seconds, which must not count as ramp-up. A flow that is
+/// uniformly slow (a loss-based controller collapsed by random loss) reaches
+/// its own final rate at once and reports 0.
+pub fn ramp_s(bins: &[u64], warmup_s: usize, duration_s: usize) -> Option<usize> {
+    let end = duration_s.checked_sub(1)?;
+    if end <= warmup_s {
+        return None;
+    }
+    let half = warmup_s + (end - warmup_s) / 2;
+    let mut tail: Vec<u64> = (half..end)
         .map(|i| bins.get(i).copied().unwrap_or(0))
-        .sum();
-    Some(mbps(sum, (end - warmup_s) as f64))
+        .collect();
+    tail.sort_unstable();
+    let mid = tail.len() / 2;
+    let median = if tail.len() % 2 == 1 {
+        tail[mid] as f64
+    } else {
+        (tail[mid - 1] + tail[mid]) as f64 / 2.0
+    };
+    let threshold = 0.9 * median;
+    (0..end).find(|&i| bins.get(i).copied().unwrap_or(0) as f64 >= threshold)
+}
+
+/// Goodput over the last third of the steady window (rounded up to whole
+/// seconds): the least start-up-sensitive figure a run can give.
+pub fn tail_mbps(bins: &[u64], warmup_s: usize, duration_s: usize) -> Option<f64> {
+    let end = duration_s.checked_sub(1)?;
+    if end <= warmup_s {
+        return None;
+    }
+    let third = (end - warmup_s).div_ceil(3);
+    mean_mbps(bins, end - third, end)
 }
 
 /// Entry point of `benchtool load`.
@@ -275,6 +328,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         .iter()
         .map(|r| r.client_bytes_written)
         .sum::<Option<u64>>();
+    let ramp = ramp_s(&bins, warmup_s, duration_s);
     let out = json!({
         "tool": "load",
         "mode": mode,
@@ -288,6 +342,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "goodput_mbps": r3(mbps(bytes, duration_s as f64)),
         "goodput_steady_mbps": steady_mbps(&bins, warmup_s, duration_s).map(r3),
         "steady_window_s": [warmup_s, duration_s.saturating_sub(1)],
+        // Second in which the transfer first reached 90 % of its final
+        // rate, and whether that was before the steady window began. When
+        // it was not, `goodput_steady_mbps` still contains ramp-up.
+        "ramp_s": ramp,
+        "steady_converged": ramp.map(|r| r <= warmup_s),
+        "goodput_tail_mbps": tail_mbps(&bins, warmup_s, duration_s).map(r3),
         "series_mbps": bins.iter().map(|b| r3(mbps(*b, 1.0))).collect::<Vec<_>>(),
         "setup_ms": results.first().and_then(|r| r.setup_ms).map(r3),
         "first_byte_ms": results.first().and_then(|r| r.first_byte_ms).map(r3),
@@ -313,6 +373,64 @@ mod tests {
         assert!((got - 0.5).abs() < 1e-9);
         assert_eq!(steady_mbps(&bins, 3, 4), None);
         assert_eq!(steady_mbps(&bins, 3, 0), None);
+    }
+
+    fn mbit_bins(series: &[f64]) -> Vec<u64> {
+        series.iter().map(|m| (m * 125_000.0) as u64).collect()
+    }
+
+    #[test]
+    fn slow_ramp_inside_the_window_is_detected() {
+        // Recorded: kernel BBR, 100 Mbit/s, RTT 100 ms, 2 % loss, 20 s run
+        // with a 5 s warm-up. It needs 8 s to reach the link rate.
+        let bins = mbit_bins(&[
+            5.5, 15.7, 24.7, 29.5, 40.2, 51.2, 67.7, 84.6, 92.2, 99.0, 76.9, 73.4, 93.0, 95.0,
+            92.0, 96.7, 94.5, 94.4, 86.3, 97.2,
+        ]);
+        let ramp = ramp_s(&bins, 5, 20);
+        assert_eq!(ramp, Some(8));
+        assert!(
+            ramp.is_some_and(|r| r > 5),
+            "window must count as not converged"
+        );
+        let steady = steady_mbps(&bins, 5, 20).unwrap();
+        assert!((steady - 85.49).abs() < 0.01, "steady {steady}");
+        let tail = tail_mbps(&bins, 5, 20).unwrap();
+        assert!((90.0..95.0).contains(&tail), "tail {tail}");
+    }
+
+    #[test]
+    fn dips_after_convergence_are_not_ramp() {
+        // Recorded: official Hysteria 2 BBR in the same scenario. It is at
+        // rate in second 2; the later slow seconds (73.5, 80.3) are loss
+        // recovery, not start-up.
+        let bins = mbit_bins(&[
+            5.2, 72.7, 106.5, 84.8, 96.7, 92.8, 104.3, 94.2, 95.4, 93.7, 73.5, 115.8, 95.3, 94.9,
+            95.2, 94.4, 94.5, 94.5, 80.3, 86.7,
+        ]);
+        assert_eq!(ramp_s(&bins, 5, 20), Some(2));
+        // A ramp that ends exactly where the window starts is converged.
+        let edge = mbit_bins(&[
+            6.0, 26.9, 43.0, 58.0, 72.2, 95.8, 93.0, 94.0, 93.5, 94.1, 93.9,
+        ]);
+        assert_eq!(ramp_s(&edge, 5, 11), Some(5));
+    }
+
+    #[test]
+    fn collapsed_and_dead_flows_report_no_ramp() {
+        // CUBIC under random loss: uniformly slow from the first second.
+        let flat = mbit_bins(&[0.7; 20]);
+        assert_eq!(ramp_s(&flat, 5, 20), Some(0));
+        let tail = tail_mbps(&flat, 5, 20).unwrap();
+        assert!((tail - 0.7).abs() < 1e-6);
+        // Nothing received at all.
+        assert_eq!(ramp_s(&[], 5, 20), Some(0));
+        // No steady window, no figure.
+        assert_eq!(ramp_s(&flat, 5, 6), None);
+        assert_eq!(tail_mbps(&flat, 5, 6), None);
+        // A short window: the last third is rounded up to one second.
+        let short = mbit_bins(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!((tail_mbps(&short, 2, 5).unwrap() - 4.0).abs() < 1e-6);
     }
 
     #[test]

@@ -20,7 +20,8 @@ const REPORT_TTL: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone)]
 struct Report {
     bytes: u64,
-    /// Bytes received in each one-second bin since the request header arrived.
+    /// Bytes received in each one-second bin. Bin 0 starts `offset` before
+    /// the request header arrived, i.e. when the client started the transfer.
     bins: Vec<u64>,
     /// Time from the header to the last received byte.
     elapsed: Duration,
@@ -123,7 +124,14 @@ fn send(mut stream: TcpStream, data: &[u8], limit_bytes: Option<u64>, limit: Opt
     finish(stream);
 }
 
-fn receive(mut stream: TcpStream, id: u64, reports: &Reports) {
+/// Index of the one-second bin for data received `since` after the request
+/// header, when the client had spent `offset` on the transfer before
+/// sending it.
+fn bin_index(since: Duration, offset: Duration) -> usize {
+    (since + offset).as_secs() as usize
+}
+
+fn receive(mut stream: TcpStream, id: u64, offset: Duration, reports: &Reports) {
     let start = Instant::now();
     let mut buf = vec![0u8; CHUNK];
     let mut report = Report {
@@ -141,7 +149,7 @@ fn receive(mut stream: TcpStream, id: u64, reports: &Reports) {
             Ok(n) => {
                 let now = Instant::now();
                 let since = now.duration_since(start);
-                let bin = since.as_secs() as usize;
+                let bin = bin_index(since, offset);
                 if report.bins.len() <= bin {
                     report.bins.resize(bin + 1, 0);
                 }
@@ -189,7 +197,11 @@ fn handle(mut stream: TcpStream, data: &[u8], reports: &Reports) {
     match Request::decode(&header) {
         Ok(Request::SendBytes(n)) => send(stream, data, Some(n), None),
         Ok(Request::SendMillis(ms)) => send(stream, data, None, Some(Duration::from_millis(ms))),
-        Ok(Request::Receive { id }) => receive(stream, id, reports),
+        Ok(Request::Receive { id, offset_ms }) => {
+            // An absurd offset would only allocate bins; cap it.
+            let offset = Duration::from_millis(offset_ms.min(600_000));
+            receive(stream, id, offset, reports);
+        }
         Ok(Request::Query { id, wait_ms }) => query(stream, id, wait_ms, reports),
         Err(_) => {}
     }
@@ -253,6 +265,22 @@ mod tests {
         let p = payload();
         assert_eq!(p.len(), CHUNK);
         assert!(p.windows(8).take(100).any(|w| w != &p[..8]));
+    }
+
+    #[test]
+    fn upload_bins_are_on_the_client_clock() {
+        let ms = Duration::from_millis;
+        // No set-up time: bins count from the header.
+        assert_eq!(bin_index(ms(0), ms(0)), 0);
+        assert_eq!(bin_index(ms(999), ms(0)), 0);
+        assert_eq!(bin_index(ms(1000), ms(0)), 1);
+        // 340 ms of connection set-up: the first bin is only 660 ms long
+        // for the sink, exactly as the first second of a download holds
+        // the set-up time.
+        assert_eq!(bin_index(ms(0), ms(340)), 0);
+        assert_eq!(bin_index(ms(659), ms(340)), 0);
+        assert_eq!(bin_index(ms(660), ms(340)), 1);
+        assert_eq!(bin_index(ms(2700), ms(340)), 3);
     }
 
     #[test]

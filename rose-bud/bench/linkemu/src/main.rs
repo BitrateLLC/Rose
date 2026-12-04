@@ -3,13 +3,15 @@
 //! Two network namespaces each get a TUN interface with an address on a
 //! shared prefix. This process holds both TUN descriptors and moves IP
 //! packets between them, applying per direction: a path-MTU filter, an
-//! optional UDP policer, random loss, a rate-limited bottleneck with a
-//! tail-drop queue, and a fixed propagation delay with optional jitter.
+//! optional UDP policer, random and time-correlated loss, a rate-limited
+//! bottleneck with a tail-drop queue, and a fixed propagation delay with
+//! optional jitter.
 //! Because it works at the IP layer, TCP and UDP based protocols see exactly
 //! the same link, and the kernel TCP stack reacts to it as to a real path.
 
 mod config;
 mod shaper;
+mod stall;
 mod stats;
 mod tun;
 
@@ -24,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use config::{Config, Parsed};
 use shaper::{DirConfig, Proto, Shaper, Verdict};
+use stall::StallWatch;
 use stats::DirStats;
 use tun::{NetNs, SideConfig};
 
@@ -72,6 +75,12 @@ struct Timing {
     spin_ns: u64,
     /// `SCHED_FIFO` priority, 0 for the normal scheduler.
     rt_prio: i32,
+    /// Origin of the fade schedule, shared by both directions.
+    fade_origin_ns: u64,
+    /// Seed of the fade schedule, shared by both directions.
+    fade_seed: u64,
+    /// Stalls longer than this are counted as long ones.
+    long_stall_ns: u64,
 }
 
 /// Forwards one direction until `stop` is set.
@@ -84,14 +93,25 @@ fn run_direction(
     stats: &DirStats,
     stop: &AtomicBool,
 ) {
-    let Timing { spin_ns, rt_prio } = timing;
+    let Timing {
+        spin_ns,
+        rt_prio,
+        fade_origin_ns,
+        fade_seed,
+        long_stall_ns,
+    } = timing;
     tun::set_min_timer_slack();
     if rt_prio > 0
         && let Err(e) = tun::set_realtime(rt_prio)
     {
         eprintln!("linkemu: {e}; continuing with normal scheduling");
     }
+    let limited = cfg.rate_bps > 0;
     let mut shaper = Shaper::new(cfg, seed);
+    // Both directions fade at the same instants: a route flap or a radio
+    // fade takes out data and acknowledgements together.
+    shaper.sync_fades(fade_origin_ns, fade_seed);
+    let mut watch = StallWatch::new(tun::now_ns());
     let mut heap: BinaryHeap<Pending> = BinaryHeap::new();
     let mut pool: Vec<Vec<u8>> = Vec::new();
     let mut scratch = vec![0u8; READ_BUF];
@@ -100,6 +120,9 @@ fn run_direction(
     while !stop.load(Ordering::Relaxed) {
         // Stage 1: deliver everything that is due.
         let mut now = tun::now_ns();
+        if let Some(over) = watch.tick(now) {
+            stats.on_stall(over, long_stall_ns);
+        }
         let mut delivered = 0;
         while delivered < BATCH {
             match heap.peek() {
@@ -115,6 +138,9 @@ fn run_direction(
             pool.push(p.data);
             delivered += 1;
             now = tun::now_ns();
+            if let Some(over) = watch.tick(now) {
+                stats.on_stall(over, long_stall_ns);
+            }
         }
 
         // Stage 2: take in what the kernel has queued for us.
@@ -122,7 +148,10 @@ fn run_direction(
         while received < BATCH {
             let n = match tun::read_packet(in_fd, &mut scratch) {
                 Ok(Some(n)) => n,
-                Ok(None) => break,
+                Ok(None) => {
+                    watch.nothing_waiting();
+                    break;
+                }
                 Err(e) => {
                     eprintln!("linkemu: read failed, stopping direction: {e}");
                     return;
@@ -132,7 +161,17 @@ fn run_direction(
             if n == 0 {
                 continue;
             }
+            // The packet is stamped when it is read. If the thread was
+            // stalled, it may have been waiting in the TUN queue for a
+            // while; the watch measures how much link time that hides.
             let arrival = tun::now_ns();
+            if let Some(over) = watch.tick(arrival) {
+                stats.on_stall(over, long_stall_ns);
+            }
+            let idle = watch.idle_after_stall(arrival, shaper.link_free_ns());
+            if limited && idle > 0 {
+                stats.on_stall_idle(idle);
+            }
             let packet = &scratch[..n];
             let proto = Proto::classify(packet);
             stats.on_rx(n, proto);
@@ -156,11 +195,16 @@ fn run_direction(
         // next deadline (or until a packet arrives), then busy-wait the
         // remaining `spin_ns` so that the wake-up latency of the timer does
         // not turn into delivery lateness.
+        let before = tun::now_ns();
         let wait = heap
             .peek()
-            .map_or(IDLE_WAIT_NS, |top| top.due_ns.saturating_sub(tun::now_ns()));
+            .map_or(IDLE_WAIT_NS, |top| top.due_ns.saturating_sub(before));
         if wait > spin_ns {
-            tun::wait_readable(in_fd, (wait - spin_ns).min(IDLE_WAIT_NS));
+            let timeout = (wait - spin_ns).min(IDLE_WAIT_NS);
+            tun::wait_readable(in_fd, timeout);
+            if let Some(over) = watch.after_sleep(before, timeout, tun::now_ns()) {
+                stats.on_stall(over, long_stall_ns);
+            }
         } else {
             std::hint::spin_loop();
         }
@@ -194,7 +238,8 @@ impl Runtime {
             .and_then(|()| tun::read_if_counters(&self.cfg.ifname));
         format!(
             "{{\"pid\":{},\"final\":{},\"uptime_ns\":{},\"seed\":{},\"mtu\":{},\"spin_ns\":{},\
-             \"rt_prio\":{},\"addr_a\":\"{}\",\"addr_b\":\"{}\",\"up\":{},\"down\":{}}}\n",
+             \"rt_prio\":{},\"txqueuelen\":{},\"long_stall_ns\":{},\"addr_a\":\"{}\",\
+             \"addr_b\":\"{}\",\"up\":{},\"down\":{}}}\n",
             std::process::id(),
             last,
             tun::now_ns() - self.started_ns,
@@ -202,6 +247,8 @@ impl Runtime {
             self.cfg.mtu,
             self.cfg.spin_ns,
             self.cfg.rt_prio,
+            self.cfg.txqueuelen,
+            self.cfg.long_stall_ns,
             self.cfg.addr_a,
             self.cfg.addr_b,
             stats::render_dir(&self.cfg.up_spec, &self.cfg.up, &self.up, a, b),
@@ -292,6 +339,9 @@ fn run(cfg: Config) -> Result<(), String> {
         let timing = Timing {
             spin_ns: rt.cfg.spin_ns,
             rt_prio: rt.cfg.rt_prio,
+            fade_origin_ns: rt.started_ns,
+            fade_seed: rt.cfg.seed,
+            long_stall_ns: rt.cfg.long_stall_ns,
         };
         std::thread::Builder::new()
             .name(name.to_owned())
