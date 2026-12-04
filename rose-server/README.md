@@ -42,6 +42,63 @@ sudo systemctl enable --now rose
 sudo systemctl status rose
 ```
 
+## Bud inbound (experimental)
+
+[Bud](../rose-bud) is Rose's own UDP protocol: QUIC transport with a Noise-style 0-RTT handshake instead of TLS. It needs no certificate; the server has a static key pair and every user a 32-byte key. It is **experimental**: the wire format may still change and the handshake has had no outside cryptographic review. It is available in standalone mode only (the panel agent does not know the type yet).
+
+```bash
+rose bud keygen
+#   server-private-key: ...   -> "private_key" of the inbound
+#   server-public-key:  ...   -> given to every client (--server-key)
+#   user-key:           ...   -> "key" of one user, and that user's --user-key
+```
+
+```json
+{
+  "tag": "bud-in",
+  "type": "bud",
+  "listen": "0.0.0.0",
+  "port": 443,
+  "private_key": "<server-private-key>",
+  "users": [
+    { "name": "alice", "key": "<user-key>" },
+    { "name": "bob", "secret": "<long random text>", "send_mbps": 50 }
+  ],
+  "congestion": "cubic",
+  "max_send_mbps": 200,
+  "recv_mbps": 200,
+  "idle_timeout_secs": 180,
+  "udp": true,
+  "zero_rtt": true,
+  "quic": "auto"
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `private_key` | Required. The server's private key as printed by `rose bud keygen` (43 characters of unpadded URL-safe base64). |
+| `users` | Required, at least one. Each has a `name` (what `routing` rules with `user` match) and either `key` (base64, from `keygen`) or `secret` (any high-entropy text the key is derived from; the client passes the same text as `--user-secret`). Two users must not share a key. `send_mbps` caps the Brutal rate of that user's connections. |
+| `congestion` | `cubic` (default), `bbr` or `brutal`, for the server's sending direction. With `brutal` each connection is sent to at the rate its client declares (`--down-mbps`), capped by `max_send_mbps` and the user's `send_mbps`; a connection for which none of the three is set runs BBR. Brutal is an approximation here: it runs somewhat below the target, and does not limit the rate on very short paths. |
+| `max_send_mbps` | Upper bound of the Brutal rate of any connection, in Mbit/s (fractions allowed). |
+| `recv_mbps` | The server's receive rate in Mbit/s, announced to clients as the cap of their own Brutal rate. |
+| `idle_timeout_secs` | Idle time after which a connection is dropped (default 180). Keep it well above 25 s, the longest keep-alive interval of the client. |
+| `handshake_timeout_secs` | How long a client gets to prove that its first flight is not a replay (default 10). |
+| `udp` | Relay UDP (default `true`). |
+| `zero_rtt` | Accept requests sent with the first datagram (default `true`). With `false`, clients must run with `--no-zero-rtt`: a request a client sends in its first flight is not repeated and fails. |
+| `quic` | Advice to clients on QUIC flows to port 443 inside the tunnel: `auto` (default), `block` or `tunnel`. |
+
+A `tls`, `reality` or `transport` block is rejected. Destinations are dialled through the shared `routing` rules like for every other inbound.
+
+The same binary is the client, a local SOCKS5 server (CONNECT and UDP ASSOCIATE):
+
+```bash
+rose bud client --listen 127.0.0.1:1080 --server server.example:443 \
+    --server-key <server-public-key> --user-key <user-key>
+rose bud --help      # all options: --congestion, --up-mbps, --down-mbps, --quic, --no-zero-rtt, ...
+```
+
+A client whose key, server key or clock (more than 120 s off) is wrong gets no answer at all and reports a handshake timeout.
+
 ## License
 
 GPL-3.0-or-later

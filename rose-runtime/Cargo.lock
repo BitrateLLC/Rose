@@ -992,6 +992,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rose-bud"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "base64ct",
+ "blake2",
+ "bytes",
+ "chacha20 0.9.1",
+ "chacha20poly1305",
+ "getrandom 0.4.3",
+ "quinn",
+ "quinn-proto",
+ "rose-core",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "rose-core"
 version = "0.1.0"
 dependencies = [
@@ -1179,6 +1201,7 @@ name = "rose-runtime"
 version = "0.1.0"
 dependencies = [
  "rose-anytls",
+ "rose-bud",
  "rose-core",
  "rose-dokodemo",
  "rose-grpc",

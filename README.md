@@ -37,7 +37,7 @@ Layer 1  Independent Protocol & Transport Crates (zero mutual dependencies)
          ├── Protocols:  rose-vless, rose-vmess, rose-trojan, rose-shadowsocks,
          │               rose-snell, rose-socks, rose-http, rose-mixed, rose-dokodemo,
          │               rose-anytls, rose-naive, rose-hysteria, rose-hysteria2,
-         │               rose-tuic, rose-masque, rose-wireguard
+         │               rose-tuic, rose-masque, rose-wireguard, rose-bud (experimental)
          └── Transports: rose-ws, rose-grpc, rose-xhttp, rose-httpupgrade, rose-h2,
                          rose-quic, rose-mkcp, rose-obfs, rose-shadowtls
                  │
@@ -48,7 +48,7 @@ Layer 0  Shared Core Primitives
 
 ---
 
-## Crate Catalog (29 Crates)
+## Crate Catalog (30 Crates)
 
 ### Core, Runtime, Agent & Server
 
@@ -59,7 +59,7 @@ Layer 0  Shared Core Primitives
 | [`rose-agent`](./rose-agent) | Pluggable control-plane agent: `ControlPlane` trait, cancel-safe `wss://`/`ws://` panel client, `Reconciler`, per-node/per-user traffic metering, online IP & device limits, TCP speed limits, host stats, and local snapshot cache |
 | [`rose-server`](./rose-server) | Deployable `rose` CLI binary (`rose run/check -m standalone\|agent`) with zero-dependency JSON loader and `systemd` unit |
 
-### Proxy Protocols (16 Crates)
+### Proxy Protocols (17 Crates)
 
 | Crate | Protocol / Features |
 | :--- | :--- |
@@ -79,6 +79,7 @@ Layer 0  Shared Core Primitives
 | [`rose-tuic`](./rose-tuic) | TUIC v5 (QUIC, native/QUIC UDP relay, 0-RTT), runtime `update_users` |
 | [`rose-masque`](./rose-masque) | MASQUE (`connect-udp` over HTTP/3 datagrams & capsules), runtime `update_users` |
 | [`rose-wireguard`](./rose-wireguard) | Pure-Rust WireGuard (Noise_IKpsk2, ChaCha20-Poly1305, TAI64N) |
+| [`rose-bud`](./rose-bud) | **Experimental.** Bud: QUIC transport with a Noise-style 0-RTT handshake instead of TLS, masked datagrams, silent to probes, TCP & UDP, Cubic / BBR / Brutal, runtime `update_users`; ships a SOCKS5 client (`rose bud client`) |
 
 ### Transports & Obfuscators (9 Crates)
 
@@ -213,8 +214,8 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 
 Pushes to `main` do not auto-trigger CI; `release.yml` runs automatically on `v*` tags (and manual `workflow_dispatch`), while `ci.yml` is available on demand via `workflow_dispatch`.
 
-- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml): Verifies pure-Rust zero-C dependency constraints, runs `cargo test` across all 29 crates (including `rose-core`, `rose-runtime`, `rose-agent`, `rose-server` standalone/full, and all protocol/transport crates) under `RUSTFLAGS="-D warnings"`, and cross-builds both Linux `amd64` and `arm64` variants.
-- [`.github/workflows/release.yml`](./.github/workflows/release.yml): Runs the full 29-crate test suite first, then builds and publishes four Linux release archives per tag with ELF architecture checks, OpenSSL-absence checks, and `SHA256SUMS.txt`:
+- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml): Verifies pure-Rust zero-C dependency constraints, runs `cargo test` across all 30 crates (including `rose-core`, `rose-runtime`, `rose-agent`, `rose-server` standalone/full, and all protocol/transport crates) under `RUSTFLAGS="-D warnings"`, and cross-builds both Linux `amd64` and `arm64` variants.
+- [`.github/workflows/release.yml`](./.github/workflows/release.yml): Runs the full 30-crate test suite first, then builds and publishes four Linux release archives per tag with ELF architecture checks, OpenSSL-absence checks, and `SHA256SUMS.txt`:
   - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz` *(Full: Standalone + Panel Agent)*
   - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz` *(Standalone-only, built with `--no-default-features`)*
 

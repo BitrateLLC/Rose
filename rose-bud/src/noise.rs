@@ -1,0 +1,392 @@
+//! The Bud handshake: a custom Noise NK variant with an encrypted identity hint and a
+//! per-user pre-shared key.
+//!
+//! ```text
+//! <- s                                (pre-message: the client knows the server static key)
+//! -> e, es, [hint], psk, payload      (message 1)
+//! <- e, ee, payload                   (message 2)
+//! ```
+//!
+//! This module is pure computation: no I/O, no clock, no randomness of its own. The byte
+//! layouts and the key schedule are specified in `PROTOCOL.md`.
+
+use crate::crypto::{self, HASH_LEN, TAG_LEN};
+use crate::keys::{ServerKeys, UID_LEN, UserKey};
+use crate::{BUD_VERSION, Error, Result};
+use zeroize::Zeroize;
+
+const PROTOCOL_NAME: &[u8] = b"Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s";
+const LABEL_PROLOGUE: &[u8] = b"bud prologue";
+const LABEL_EARLY: &[u8] = b"bud 0rtt";
+const LABEL_HS_CLIENT: &[u8] = b"bud hs c";
+const LABEL_HS_SERVER: &[u8] = b"bud hs s";
+const LABEL_APP_CLIENT: &[u8] = b"bud app c";
+const LABEL_APP_SERVER: &[u8] = b"bud app s";
+const LABEL_EXPORTER: &[u8] = b"bud exp";
+
+/// Accepted clock difference between client and server, in seconds.
+pub const TIMESTAMP_WINDOW_SECS: u32 = 120;
+
+const HINT_PLAIN_LEN: usize = UID_LEN + 2;
+const HINT_LEN: usize = HINT_PLAIN_LEN + TAG_LEN;
+/// Bytes of message 1 before its variable-length sealed payload:
+/// timestamp, client ephemeral key, hint, payload length.
+pub(crate) const MSG1_FIXED_LEN: usize = 4 + 32 + HINT_LEN + 2;
+/// Bytes of message 2 before its sealed payload: server ephemeral key, payload length.
+pub(crate) const MSG2_FIXED_LEN: usize = 32 + 2;
+/// Upper bound on the plaintext carried by either handshake message.
+pub(crate) const MAX_PAYLOAD_LEN: usize = 1024;
+
+/// Whether `timestamp` (seconds, 32-bit wrapping) lies within the accepted window of `now`.
+pub(crate) fn timestamp_fresh(timestamp: u32, now: u32) -> bool {
+    let diff = now.wrapping_sub(timestamp) as i32;
+    diff.unsigned_abs() <= TIMESTAMP_WINDOW_SECS
+}
+
+/// The running handshake hash and chaining key.
+#[derive(Clone)]
+struct Symmetric {
+    h: [u8; HASH_LEN],
+    ck: [u8; HASH_LEN],
+}
+
+impl Symmetric {
+    fn new(server_public: &[u8; 32], timestamp: u32) -> Self {
+        let ck = crypto::hash(&[PROTOCOL_NAME]);
+        // Prologue: binds the protocol label, the QUIC version, the server identity and the
+        // coarse timestamp into every key derived afterwards.
+        let h = crypto::hash(&[
+            &ck,
+            LABEL_PROLOGUE,
+            &BUD_VERSION.to_be_bytes(),
+            server_public,
+            &timestamp.to_be_bytes(),
+        ]);
+        let mut sym = Self { h, ck };
+        // Pre-message `<- s`.
+        sym.mix_hash(server_public);
+        sym
+    }
+
+    fn mix_hash(&mut self, data: &[u8]) {
+        self.h = crypto::hash(&[&self.h, data]);
+    }
+
+    /// `MixKey` without a cipher key output (used for the `e` tokens, as in Noise PSK modes).
+    fn mix_chain(&mut self, input: &[u8]) {
+        self.ck = crypto::kdf1(&self.ck, &[input]);
+    }
+
+    /// `MixKey`: returns the fresh cipher key.
+    fn mix_key(&mut self, input: &[u8]) -> [u8; HASH_LEN] {
+        let (ck, key) = crypto::kdf2(&self.ck, input);
+        self.ck = ck;
+        key
+    }
+
+    /// `MixKeyAndHash` (the `psk` token): returns the fresh cipher key.
+    fn mix_key_and_hash(&mut self, input: &[u8]) -> [u8; HASH_LEN] {
+        let (ck, temp_h, key) = crypto::kdf3(&self.ck, input);
+        self.ck = ck;
+        self.mix_hash(&temp_h);
+        key
+    }
+
+    fn derive(&self, label: &[u8]) -> [u8; HASH_LEN] {
+        crypto::kdf1(&self.ck, &[&self.h, label])
+    }
+}
+
+impl Drop for Symmetric {
+    fn drop(&mut self) {
+        self.ck.zeroize();
+    }
+}
+
+/// Secrets produced by a completed handshake.
+#[derive(Clone)]
+pub(crate) struct TrafficSecrets {
+    pub(crate) handshake_client: [u8; HASH_LEN],
+    pub(crate) handshake_server: [u8; HASH_LEN],
+    pub(crate) app_client: [u8; HASH_LEN],
+    pub(crate) app_server: [u8; HASH_LEN],
+    pub(crate) exporter: [u8; HASH_LEN],
+}
+
+impl TrafficSecrets {
+    fn new(sym: &Symmetric) -> Self {
+        Self {
+            handshake_client: sym.derive(LABEL_HS_CLIENT),
+            handshake_server: sym.derive(LABEL_HS_SERVER),
+            app_client: sym.derive(LABEL_APP_CLIENT),
+            app_server: sym.derive(LABEL_APP_SERVER),
+            exporter: sym.derive(LABEL_EXPORTER),
+        }
+    }
+}
+
+impl Drop for TrafficSecrets {
+    fn drop(&mut self) {
+        self.handshake_client.zeroize();
+        self.handshake_server.zeroize();
+        self.app_client.zeroize();
+        self.app_server.zeroize();
+        self.exporter.zeroize();
+    }
+}
+
+/// Client side, after message 1 has been produced.
+pub(crate) struct ClientHandshake {
+    sym: Symmetric,
+    ephemeral_secret: [u8; 32],
+    early_secret: [u8; HASH_LEN],
+}
+
+impl ClientHandshake {
+    /// Builds message 1. `ephemeral_secret` must be 32 fresh random bytes.
+    pub(crate) fn start(
+        server_public: &[u8; 32],
+        user_key: &UserKey,
+        flags: u16,
+        timestamp: u32,
+        payload: &[u8],
+        ephemeral_secret: [u8; 32],
+    ) -> Result<(Self, Vec<u8>)> {
+        if payload.len() > MAX_PAYLOAD_LEN {
+            return Err(Error::PayloadTooLarge);
+        }
+        let ephemeral_public = crypto::public_key(&ephemeral_secret);
+        let mut sym = Symmetric::new(server_public, timestamp);
+
+        // e
+        sym.mix_hash(&ephemeral_public);
+        sym.mix_chain(&ephemeral_public);
+        // es
+        let mut shared = crypto::dh(&ephemeral_secret, server_public).ok_or(Error::InvalidKey)?;
+        let mut k1 = sym.mix_key(&shared);
+        shared.zeroize();
+        // hint
+        let mut hint_plain = [0u8; HINT_PLAIN_LEN];
+        hint_plain[..UID_LEN].copy_from_slice(&user_key.uid());
+        hint_plain[UID_LEN..].copy_from_slice(&flags.to_be_bytes());
+        let hint = crypto::seal(&k1, &sym.h, &hint_plain);
+        k1.zeroize();
+        sym.mix_hash(&hint);
+        // psk
+        let mut k2 = sym.mix_key_and_hash(user_key.as_bytes());
+        let sealed = crypto::seal(&k2, &sym.h, payload);
+        k2.zeroize();
+        sym.mix_hash(&sealed);
+
+        let early_secret = sym.derive(LABEL_EARLY);
+
+        let mut message = Vec::with_capacity(MSG1_FIXED_LEN + sealed.len());
+        message.extend_from_slice(&timestamp.to_be_bytes());
+        message.extend_from_slice(&ephemeral_public);
+        message.extend_from_slice(&hint);
+        message.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+        message.extend_from_slice(&sealed);
+
+        Ok((
+            Self {
+                sym,
+                ephemeral_secret,
+                early_secret,
+            },
+            message,
+        ))
+    }
+
+    /// The secret protecting 0-RTT packets.
+    pub(crate) fn early_secret(&self) -> &[u8; HASH_LEN] {
+        &self.early_secret
+    }
+
+    /// Processes a complete message 2, returning its payload and the traffic secrets.
+    pub(crate) fn finish(mut self, message: &[u8]) -> Result<(Vec<u8>, TrafficSecrets)> {
+        let (ephemeral, sealed) = split_message2(message)?;
+        // e
+        self.sym.mix_hash(&ephemeral);
+        self.sym.mix_chain(&ephemeral);
+        // ee
+        let mut shared =
+            crypto::dh(&self.ephemeral_secret, &ephemeral).ok_or(Error::HandshakeAuth)?;
+        let mut k3 = self.sym.mix_key(&shared);
+        shared.zeroize();
+        let payload = crypto::open(&k3, &self.sym.h, sealed).ok_or(Error::HandshakeAuth)?;
+        k3.zeroize();
+        self.sym.mix_hash(sealed);
+        Ok((payload, TrafficSecrets::new(&self.sym)))
+    }
+}
+
+impl Drop for ClientHandshake {
+    fn drop(&mut self) {
+        self.ephemeral_secret.zeroize();
+        self.early_secret.zeroize();
+    }
+}
+
+/// Returns the total length of the message starting at `buf` once enough bytes are present
+/// to know it, given the fixed prefix length of that message type.
+fn framed_len(buf: &[u8], fixed_len: usize) -> Result<Option<usize>> {
+    if buf.len() < fixed_len {
+        return Ok(None);
+    }
+    let sealed_len = u16::from_be_bytes([buf[fixed_len - 2], buf[fixed_len - 1]]) as usize;
+    if !(TAG_LEN..=MAX_PAYLOAD_LEN + TAG_LEN).contains(&sealed_len) {
+        return Err(Error::MalformedHandshake);
+    }
+    Ok(Some(fixed_len + sealed_len))
+}
+
+/// Total length of message 1 once its fixed prefix is available.
+pub(crate) fn message1_len(buf: &[u8]) -> Result<Option<usize>> {
+    framed_len(buf, MSG1_FIXED_LEN)
+}
+
+/// Total length of message 2 once its fixed prefix is available.
+pub(crate) fn message2_len(buf: &[u8]) -> Result<Option<usize>> {
+    framed_len(buf, MSG2_FIXED_LEN)
+}
+
+fn split_message2(message: &[u8]) -> Result<([u8; 32], &[u8])> {
+    if message2_len(message)? != Some(message.len()) {
+        return Err(Error::MalformedHandshake);
+    }
+    let mut ephemeral = [0u8; 32];
+    ephemeral.copy_from_slice(&message[..32]);
+    Ok((ephemeral, &message[MSG2_FIXED_LEN..]))
+}
+
+/// A complete, not yet authenticated message 1.
+pub(crate) struct Message1<'a> {
+    pub(crate) timestamp: u32,
+    pub(crate) ephemeral: [u8; 32],
+    hint: &'a [u8],
+    sealed: &'a [u8],
+}
+
+impl<'a> Message1<'a> {
+    /// Splits a buffer holding exactly one message 1.
+    pub(crate) fn parse(message: &'a [u8]) -> Result<Self> {
+        if message1_len(message)? != Some(message.len()) {
+            return Err(Error::MalformedHandshake);
+        }
+        let mut ephemeral = [0u8; 32];
+        ephemeral.copy_from_slice(&message[4..36]);
+        Ok(Self {
+            timestamp: u32::from_be_bytes([message[0], message[1], message[2], message[3]]),
+            ephemeral,
+            hint: &message[36..36 + HINT_LEN],
+            sealed: &message[MSG1_FIXED_LEN..],
+        })
+    }
+}
+
+/// Server side, after message 1 has been verified.
+pub(crate) struct ServerHandshake {
+    sym: Symmetric,
+    client_ephemeral: [u8; 32],
+    early_secret: [u8; HASH_LEN],
+    /// The flags from the hint.
+    pub(crate) flags: u16,
+    /// The decrypted message 1 payload.
+    pub(crate) payload: Vec<u8>,
+}
+
+impl ServerHandshake {
+    /// Verifies message 1: one X25519 operation, then the hint and the payload AEADs.
+    ///
+    /// `lookup` maps the user id from the hint to that user's key. This function does not
+    /// check the timestamp window or replays; the caller does that before paying for the
+    /// X25519 operation.
+    pub(crate) fn read(
+        server: &ServerKeys,
+        message: &Message1<'_>,
+        lookup: impl FnOnce(&[u8; UID_LEN]) -> Option<UserKey>,
+    ) -> Result<Self> {
+        let mut sym = Symmetric::new(server.public_bytes(), message.timestamp);
+        // e
+        sym.mix_hash(&message.ephemeral);
+        sym.mix_chain(&message.ephemeral);
+        // es
+        let mut shared =
+            crypto::dh(server.secret_bytes(), &message.ephemeral).ok_or(Error::HandshakeAuth)?;
+        let mut k1 = sym.mix_key(&shared);
+        shared.zeroize();
+        // hint
+        let hint_plain = crypto::open(&k1, &sym.h, message.hint).ok_or(Error::HandshakeAuth)?;
+        k1.zeroize();
+        sym.mix_hash(message.hint);
+        let mut uid = [0u8; UID_LEN];
+        uid.copy_from_slice(&hint_plain[..UID_LEN]);
+        let flags = u16::from_be_bytes([hint_plain[UID_LEN], hint_plain[UID_LEN + 1]]);
+        // psk
+        let user_key = lookup(&uid).ok_or(Error::UnknownUser)?;
+        let mut k2 = sym.mix_key_and_hash(user_key.as_bytes());
+        let payload = crypto::open(&k2, &sym.h, message.sealed).ok_or(Error::HandshakeAuth)?;
+        k2.zeroize();
+        sym.mix_hash(message.sealed);
+
+        let early_secret = sym.derive(LABEL_EARLY);
+        Ok(Self {
+            sym,
+            client_ephemeral: message.ephemeral,
+            early_secret,
+            flags,
+            payload,
+        })
+    }
+
+    /// The client's ephemeral public key, which identifies this handshake attempt.
+    pub(crate) fn client_ephemeral(&self) -> &[u8; 32] {
+        &self.client_ephemeral
+    }
+
+    /// The secret protecting 0-RTT packets.
+    pub(crate) fn early_secret(&self) -> &[u8; HASH_LEN] {
+        &self.early_secret
+    }
+
+    /// Builds message 2. `ephemeral_secret` must be 32 fresh random bytes.
+    pub(crate) fn respond(
+        mut self,
+        payload: &[u8],
+        ephemeral_secret: [u8; 32],
+    ) -> Result<(Vec<u8>, TrafficSecrets)> {
+        if payload.len() > MAX_PAYLOAD_LEN {
+            return Err(Error::PayloadTooLarge);
+        }
+        let mut ephemeral_secret = ephemeral_secret;
+        let ephemeral_public = crypto::public_key(&ephemeral_secret);
+        // e
+        self.sym.mix_hash(&ephemeral_public);
+        self.sym.mix_chain(&ephemeral_public);
+        // ee
+        let shared = crypto::dh(&ephemeral_secret, &self.client_ephemeral);
+        ephemeral_secret.zeroize();
+        let mut shared = shared.ok_or(Error::HandshakeAuth)?;
+        let mut k3 = self.sym.mix_key(&shared);
+        shared.zeroize();
+        let sealed = crypto::seal(&k3, &self.sym.h, payload);
+        k3.zeroize();
+        self.sym.mix_hash(&sealed);
+
+        let mut message = Vec::with_capacity(MSG2_FIXED_LEN + sealed.len());
+        message.extend_from_slice(&ephemeral_public);
+        message.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+        message.extend_from_slice(&sealed);
+        Ok((message, TrafficSecrets::new(&self.sym)))
+    }
+}
+
+impl Drop for ServerHandshake {
+    fn drop(&mut self) {
+        self.early_secret.zeroize();
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/noise.rs"]
+mod tests;

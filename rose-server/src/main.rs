@@ -21,6 +21,8 @@ enum Command {
     CheckAgent(AgentCliArgs),
     Upgrade(manage::UpgradeArgs),
     Uninstall(manage::UninstallArgs),
+    /// `rose bud ...`: everything after the word `bud`, handed to `rose_bud::cli`.
+    Bud(Vec<String>),
     Version,
     Help,
 }
@@ -56,6 +58,10 @@ fn parse_mode_value(raw: &str) -> Result<RunMode, String> {
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
     let mut iter = args.into_iter().skip(1).peekable();
+    // The Bud tools have their own option set; nothing after `bud` is a `rose` flag.
+    if iter.peek().is_some_and(|arg| arg == "bud") {
+        return Ok(Command::Bud(iter.skip(1).collect()));
+    }
     let mut action: Option<&'static str> = None;
     let mut run_mode: Option<RunMode> = None;
     let mut config_path: Option<PathBuf> = None;
@@ -308,6 +314,8 @@ fn print_help() {
          \x20   rose check {mode_hint} -c <CONFIG.json>{agent_extra}\n\
          \x20   rose upgrade [-v <vX.Y.Z>] [--edition full|standalone] [--force]\n\
          \x20   rose uninstall [-d <INSTALL_DIR>]\n\
+         \x20   rose bud keygen\n\
+         \x20   rose bud client --server <HOST:PORT> --server-key <KEY> --user-key <KEY> [options]\n\
          \x20   rose --version\n\
          \x20   rose --help\n\
          \n\
@@ -317,7 +325,8 @@ fn print_help() {
          \n\
          PROTOCOLS:\n\
          \x20   vless, vmess, trojan, shadowsocks, snell, snell-v6, socks, http,\n\
-         \x20   mixed, dokodemo, anytls, naive, hysteria, hysteria2, tuic, masque\n\
+         \x20   mixed, dokodemo, anytls, naive, hysteria, hysteria2, tuic, masque,\n\
+         \x20   bud (experimental; `rose bud --help` for its key generator and SOCKS5 client)\n\
          \n\
          TRANSPORTS:\n\
          \x20   tcp (tls/reality), ws, grpc, xhttp, httpupgrade, h2, quic, mkcp, obfs, shadowtls"
@@ -359,6 +368,33 @@ async fn wait_shutdown_signal() {
     #[cfg(not(unix))]
     {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Runs `rose bud ...`: the Bud key generator and the local SOCKS5 client.
+async fn run_bud(args: Vec<String>) -> ExitCode {
+    use rose_bud::cli;
+
+    match cli::parse_args(args) {
+        Ok(cli::Command::Help) => {
+            println!("{}", cli::usage("rose bud client", "rose bud keygen"));
+            ExitCode::SUCCESS
+        }
+        Ok(cli::Command::Keygen) => {
+            print!("{}", cli::keygen());
+            ExitCode::SUCCESS
+        }
+        Ok(cli::Command::Client(options)) => match cli::run_client("rose bud", *options).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[ERROR] bud client failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("error: {err} (run `rose bud --help`)");
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -483,6 +519,7 @@ async fn main() -> ExitCode {
             println!("rose {VERSION}");
             ExitCode::SUCCESS
         }
+        Command::Bud(args) => run_bud(args).await,
         Command::Upgrade(args) => match manage::run_upgrade(args, VERSION) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -680,6 +717,26 @@ mod tests {
         assert!(parse_args(args(&["rose", "upgrade", "-c", "agent.json"])).is_err());
         assert!(parse_args(args(&["rose", "uninstall", "-m", "agent"])).is_err());
         assert!(parse_args(args(&["rose", "-c", "config.json", "upgrade"])).is_err());
+    }
+
+    #[test]
+    fn hands_everything_after_bud_to_the_bud_command_line() {
+        assert!(matches!(
+            parse_args(args(&["rose", "bud", "keygen"])),
+            Ok(Command::Bud(rest)) if rest == ["keygen"]
+        ));
+        // Options that `rose` itself knows (`-c`, `--help`) belong to the Bud tools here.
+        assert!(matches!(
+            parse_args(args(&["rose", "bud", "client", "--server", "h:1", "-c", "--help"])),
+            Ok(Command::Bud(rest)) if rest == ["client", "--server", "h:1", "-c", "--help"]
+        ));
+        assert!(matches!(
+            parse_args(args(&["rose", "bud"])),
+            Ok(Command::Bud(rest)) if rest.is_empty()
+        ));
+        // `bud` is a subcommand only in first position.
+        assert!(parse_args(args(&["rose", "run", "bud"])).is_err());
+        assert!(parse_args(args(&["rose", "-c", "config.json", "bud"])).is_err());
     }
 
     #[cfg(feature = "agent")]
