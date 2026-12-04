@@ -66,6 +66,33 @@ fn the_watchdog_measures_how_long_the_peer_left_things_unanswered() {
     assert_eq!(watchdog.silent_for(16, 11, sent + 41 * second), 10 * second);
 }
 
+/// The client's own acknowledgements are not something the peer answers, so they
+/// must not start the watchdog's clock: an exchange usually ends with one.
+#[test]
+fn acknowledgements_are_not_counted_as_asking_for_an_answer() {
+    let mut stats = quinn::ConnectionStats::default();
+    assert_eq!(asked(&stats), 0);
+    stats.frame_tx.acks = 5;
+    stats.frame_tx.connection_close = 1;
+    stats.udp_tx.datagrams = 6;
+    assert_eq!(asked(&stats), 0);
+    stats.frame_tx.ping = 1;
+    stats.frame_tx.stream = 2;
+    stats.frame_tx.datagram = 3;
+    stats.frame_tx.handshake_done = 1;
+    assert_eq!(asked(&stats), 7);
+
+    // An idle connection whose last packet was an acknowledgement stays quiet.
+    let start = Instant::now();
+    let mut watchdog = Watchdog::new(asked(&stats), 10);
+    stats.frame_tx.acks += 1;
+    stats.udp_tx.datagrams += 1;
+    assert_eq!(
+        watchdog.silent_for(asked(&stats), 10, start + Duration::from_secs(60)),
+        Duration::ZERO
+    );
+}
+
 #[test]
 fn configuration_is_validated() {
     let config = || {

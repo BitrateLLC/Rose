@@ -22,6 +22,15 @@ fn brutal_rate_is_the_declared_rate_under_the_limits() {
         brutal_send_rate(5_000_000, Some(0), Some(0)),
         Some(5_000_000)
     );
+    // Whatever a client declares and whatever the limits say, never more than 10 Gbit/s.
+    assert_eq!(
+        brutal_send_rate(u64::MAX, None, None),
+        Some(MAX_BRUTAL_RATE)
+    );
+    assert_eq!(
+        brutal_send_rate(u64::MAX, Some(u64::MAX), Some(2_000_000_000)),
+        Some(1_250_000_000)
+    );
 }
 
 /// A limit says what a connection may get, not what its path carries: a client that

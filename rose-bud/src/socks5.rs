@@ -14,7 +14,7 @@ use rose_core::{Address, Destination};
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -27,11 +27,14 @@ const CMD_UDP_ASSOCIATE: u8 = 0x03;
 /// Pause after a failed `accept`. The usual cause is a lack of file descriptors, which
 /// does not go away by trying again at once.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+/// How long `accept` must not have failed before a new failure is reported again.
+const ACCEPT_ERROR_QUIET: Duration = Duration::from_secs(5);
 /// How long a client gets to send its method list and its request.
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the server gets to report on a destination before `CONNECT` is answered
-/// with a failure. It is longer than the 10 s a server spends on a destination by
-/// default, so that the server's own verdict arrives first when there is one.
+/// with a failure. It is longer than what a server spends on a destination by default
+/// (10 s for this crate's server, 15 s for the shared dialer of `rose`), so that the
+/// server's own verdict arrives first when there is one.
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(20);
 
 const REPLY_OK: u8 = 0x00;
@@ -82,28 +85,32 @@ const UNSPECIFIED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED
 ///
 /// A failing `accept` does not end the server: the process running out of file
 /// descriptors, or a connection that was reset while it waited in the backlog, are
-/// conditions that pass. The first error of a series is reported on standard error.
+/// conditions that pass. The first error of a series is reported on standard error; a
+/// series ends when no `accept` has failed for [`ACCEPT_ERROR_QUIET`].
 pub async fn serve_socks5(
     client: BudClient,
     listener: TcpListener,
     options: Socks5Options,
 ) -> Result<()> {
-    let mut failing = false;
+    let mut last_failure: Option<Instant> = None;
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(error) => {
-                if !failing {
+                // A series is told apart by time, not by the next connection that is
+                // accepted: while descriptors are short, accepts succeed and fail in
+                // turn, and each turn would be reported.
+                let now = Instant::now();
+                if last_failure.is_none_or(|at| now.duration_since(at) >= ACCEPT_ERROR_QUIET) {
                     // Not `eprintln!`: a standard error that went away must not
                     // take the server with it.
                     let _ = writeln!(io::stderr(), "SOCKS5: accepting connections fails: {error}");
                 }
-                failing = true;
+                last_failure = Some(now);
                 tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }
         };
-        failing = false;
         let client = client.clone();
         tokio::spawn(async move {
             let _ = serve_socks5_connection(client, stream, options).await;
