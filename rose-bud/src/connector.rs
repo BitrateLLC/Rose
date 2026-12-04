@@ -64,9 +64,19 @@ impl BudConnectorConfig {
 }
 
 /// Client-side socket filter: only datagrams from the server, in this protocol version,
-/// reach quinn.
+/// reach quinn, and only for as long as the one connection of this socket can use them.
+///
+/// The second half matters because of what quinn does with a packet that belongs to no
+/// connection. An endpoint without a server configuration answers an Initial-typed
+/// packet with a stateless reset (`Endpoint::handle_first_packet`), a datagram with a
+/// constant tail that anyone who knows the deployment key could draw from a client
+/// whose connection is gone. So Initial packets are dropped once the handshake is over,
+/// and everything is dropped once the connection is gone.
 struct ClientAdmission {
     server_addr: SocketAddr,
+    outcome: Arc<ClientOutcome>,
+    /// The connection has ended.
+    closed: Arc<AtomicBool>,
 }
 
 impl Admission for ClientAdmission {
@@ -78,6 +88,9 @@ impl Admission for ClientAdmission {
         {
             return false;
         }
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         match shape {
             Shape::Short => true,
             Shape::Long => LongHeader::parse(datagram).is_some_and(|header| {
@@ -86,6 +99,8 @@ impl Admission for ClientAdmission {
                     && header.ty != LongType::Retry
                     // The client's connection id is zero-length.
                     && header.dcid.is_empty()
+                    && !(header.ty == LongType::Initial
+                        && self.outcome.peer_finished.load(Ordering::Acquire))
             }),
         }
     }
@@ -102,6 +117,18 @@ struct Gate {
     /// The next spawned future is the one to hold back.
     armed: AtomicBool,
     open: watch::Sender<bool>,
+    /// Set when the connection driver task ends, which is when quinn forgets the
+    /// connection.
+    closed: Arc<AtomicBool>,
+}
+
+/// Sets a flag when dropped.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Gate {
@@ -139,10 +166,14 @@ impl Runtime for GatedRuntime {
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
         if self.gate.armed.swap(false, Ordering::AcqRel) {
             let mut open = self.gate.open.subscribe();
+            let closed = SetOnDrop(self.gate.closed.clone());
             tokio::spawn(async move {
                 // An error means the sender is gone; run the task anyway.
                 let _ = open.wait_for(|open| *open).await;
-                future.await
+                future.await;
+                // The driver ends when the connection is drained. From here on the
+                // endpoint has no connection left and must not see another datagram.
+                drop(closed);
             });
         } else {
             tokio::spawn(future);
@@ -193,12 +224,15 @@ impl BudConnector {
         let deployment = Deployment::new(&config.server_public_key);
         let outcome = Arc::new(ClientOutcome::default());
 
+        let closed = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SocketCounters::default());
         let socket = Arc::new(BudSocket::new(
             socket,
             Mask::new(deployment.mask_key()),
             Arc::new(ClientAdmission {
                 server_addr: config.server_addr,
+                outcome: outcome.clone(),
+                closed: closed.clone(),
             }),
             counters,
         )?);
@@ -206,6 +240,7 @@ impl BudConnector {
         let gate = Arc::new(Gate {
             armed: AtomicBool::new(false),
             open: watch::Sender::new(false),
+            closed: closed.clone(),
         });
         let runtime = Arc::new(GatedRuntime {
             inner: TokioRuntime,
@@ -254,6 +289,7 @@ impl BudConnector {
             gate: guard,
             outcome,
             endpoint,
+            closed,
             handshake_timeout: config.handshake_timeout,
         })
     }
@@ -266,6 +302,7 @@ pub struct BudConnecting {
     gate: GateGuard,
     outcome: Arc<ClientOutcome>,
     endpoint: Endpoint,
+    closed: Arc<AtomicBool>,
     handshake_timeout: Duration,
 }
 
@@ -291,17 +328,21 @@ impl BudConnecting {
             gate,
             outcome,
             endpoint,
+            closed,
             handshake_timeout,
         } = self;
         drop(gate);
         let accepted = match tokio::time::timeout(handshake_timeout, established).await {
             Ok(accepted) => accepted,
             Err(_) => {
+                // Nothing the server might still send is of use.
+                closed.store(true, Ordering::Release);
                 connection.close(0u32.into(), b"");
                 return Err(Error::HandshakeTimeout);
             }
         };
         if let Some(reason) = connection.close_reason() {
+            closed.store(true, Ordering::Release);
             return Err(Error::Connection(reason));
         }
         Ok(BudConnection {

@@ -5,7 +5,7 @@ edition = "2024"
 description = "An async Tokio pure-Rust server and client library for the Bud UDP proxy protocol: QUIC transport machinery with a Noise-style 0-RTT handshake in place of TLS, a zero-overhead datagram mask, TCP and UDP relay, and selectable congestion control"
 license = "GPL-3.0-or-later"
 readme = "README.md"
-include = ["/src/", "/tests/", "/LICENSE", "/README.md", "/PROTOCOL.md"]
+include = ["/src/", "/tests/", "/examples/", "/LICENSE", "/README.md", "/PROTOCOL.md"]
 keywords = ["bud", "quic", "noise", "proxy", "tokio"]
 categories = ["network-programming", "asynchronous", "cryptography"]
 
@@ -23,7 +23,7 @@ quinn-proto = { version = "0.11", default-features = false }
 rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
 

@@ -6,10 +6,11 @@ mod common;
 
 use common::proxy::*;
 use common::*;
-use rose_bud::{BudUser, UserKey};
+use rose_bud::{BudUser, ServerKeys, ServerPublicKey, UserKey};
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -19,27 +20,44 @@ struct Process {
     child: Child,
     /// The address the binary reported on its first line of standard error.
     addr: SocketAddr,
+    /// Every line of standard error so far.
+    stderr: Arc<Mutex<Vec<String>>>,
 }
 
 impl Process {
     /// Starts `binary` and waits for its `...listening on ADDR` line.
     async fn start(binary: &str, args: &[String]) -> Self {
-        let mut child = Command::new(binary)
-            .args(args)
+        Self::spawn(Command::new(binary).args(args)).await
+    }
+
+    async fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn binary");
-        let stderr = child.stderr.take().expect("stderr");
-        let line = tokio::task::spawn_blocking(move || {
-            let mut line = String::new();
-            BufReader::new(stderr).read_line(&mut line).map(|_| line)
+        let pipe = child.stderr.take().expect("stderr");
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        // Read to the end, so that the binary can always write.
+        std::thread::spawn({
+            let stderr = stderr.clone();
+            move || {
+                for line in BufReader::new(pipe).lines() {
+                    let Ok(line) = line else { return };
+                    stderr.lock().unwrap().push(line);
+                }
+            }
         });
-        let line = within("the binary's first line", line)
-            .await
-            .expect("join")
-            .expect("read stderr");
+        let line = within("the binary's first line", async {
+            loop {
+                if let Some(line) = stderr.lock().unwrap().first().cloned() {
+                    return line;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         let addr = line
             .trim()
             .rsplit_once("listening on ")
@@ -47,7 +65,35 @@ impl Process {
             .1
             .parse()
             .expect("address");
-        Self { child, addr }
+        Self {
+            child,
+            addr,
+            stderr,
+        }
+    }
+
+    /// The lines of standard error after the first.
+    fn log(&self) -> Vec<String> {
+        self.stderr.lock().unwrap()[1..].to_vec()
+    }
+
+    /// The arguments of a `bud-client` for `server` with a SOCKS5 port chosen by the
+    /// system.
+    fn client_args(
+        server: SocketAddr,
+        server_key: &ServerPublicKey,
+        user_key: &UserKey,
+    ) -> Vec<String> {
+        vec![
+            "--listen".to_string(),
+            "127.0.0.1:0".to_string(),
+            "--server".to_string(),
+            server.to_string(),
+            "--server-key".to_string(),
+            server_key.to_base64(),
+            "--user-key".to_string(),
+            user_key.to_base64(),
+        ]
     }
 
     /// Starts `bud-client` with a SOCKS5 port chosen by the system.
@@ -284,8 +330,12 @@ async fn udp_associate_relays_datagrams() {
     expected.extend_from_slice(b"ping");
     assert_eq!(&buffer[..len], expected);
 
-    // By domain name; the answer names the address, as RFC 1928 relays do.
-    exchange("localhost", b"by name".to_vec()).await;
+    // By domain name; the answer names the address, as RFC 1928 relays do. (A name of
+    // the test's own: what `localhost` resolves to is the machine's business.)
+    server
+        .dialer
+        .resolve_udp_host("echo.test", vec![echo.addr.ip()]);
+    exchange("echo.test", b"by name".to_vec()).await;
     let (len, _) = within("udp answer", socket.recv_from(&mut buffer))
         .await
         .expect("recv");
@@ -486,6 +536,18 @@ async fn keygen_output_runs_a_server_and_a_client() {
         field("server-public-key:"),
         field("user-key:"),
     );
+    // `pubkey` gives the public key of a private key back.
+    let output = Command::new(env!("CARGO_BIN_EXE_bud-client"))
+        .args(["pubkey", &private])
+        .output()
+        .expect("run pubkey");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), public);
+    let output = Command::new(env!("CARGO_BIN_EXE_bud-client"))
+        .args(["pubkey", "not a key"])
+        .output()
+        .expect("run pubkey");
+    assert_eq!(output.status.code(), Some(2));
     // Two runs never print the same keys.
     let again = Command::new(env!("CARGO_BIN_EXE_bud-client"))
         .arg("keygen")
@@ -541,4 +603,161 @@ async fn keygen_output_runs_a_server_and_a_client() {
         .await
         .expect("recv");
     assert_eq!(&buffer[..len], packet);
+}
+
+/// A SOCKS5 server that cannot accept for lack of file descriptors waits for better
+/// times instead of ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepting_survives_a_lack_of_descriptors() {
+    let server = ProxyServer::start().await;
+    let args = Process::client_args(server.addr, &server.public_key, &server.user_key);
+    // The shell lowers the limit and becomes the binary.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "ulimit -n 40 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_bud-client"))
+        .args(&args);
+    let client = Process::spawn(&mut command).await;
+
+    // More applications than the binary has descriptors for, none of which says a word.
+    let mut idle = Vec::new();
+    for _ in 0..60 {
+        idle.push(TcpStream::connect(client.addr).await.expect("connect"));
+    }
+    let failing = |line: &String| line.contains("accepting connections fails");
+    within("report", async {
+        while !client.log().iter().any(failing) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    drop(idle);
+    // The tunnel needs a descriptor of its own: let the binary notice that they left.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let target = TcpTarget::start(TargetMode::Echo).await;
+    let address = socks_address("127.0.0.1", target.addr.port());
+    let (stream, code, _) = socks_request(client.addr, 0x01, &address).await;
+    assert_eq!(code, 0x00);
+    assert_eq!(echo_through(stream, b"still here").await, b"still here");
+    // One line for the whole episode, not one per attempt.
+    let log = client.log();
+    assert_eq!(
+        log.iter().filter(|line| failing(line)).count(),
+        1,
+        "{log:?}"
+    );
+}
+
+/// An application that connects and does not finish the negotiation is not kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applications_that_say_nothing_are_dropped() {
+    let server = ProxyServer::start().await;
+    let client = Process::client(&server, &[]).await;
+    let started = std::time::Instant::now();
+    // One that says nothing at all, and one that stops after the method negotiation.
+    let mut silent = TcpStream::connect(client.addr).await.expect("connect");
+    let mut half = TcpStream::connect(client.addr).await.expect("connect");
+    half.write_all(&[0x05, 0x01, 0x00]).await.expect("greeting");
+    let mut choice = [0u8; 2];
+    within("method", half.read_exact(&mut choice))
+        .await
+        .expect("method");
+    assert_eq!(choice, [0x05, 0x00]);
+
+    for stream in [&mut silent, &mut half] {
+        let mut byte = [0u8; 1];
+        let end = within("close", stream.read(&mut byte)).await;
+        assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
+    }
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(14)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
+/// A key that does not fit shows as a server that never answers. The application gets
+/// a SOCKS5 failure, and the operator a line that says where to look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_server_key_is_reported() {
+    let server = ProxyServer::start().await;
+    let wrong = ServerKeys::generate().public_key();
+    let args = Process::client_args(server.addr, &wrong, &server.user_key);
+    let client = Process::start(env!("CARGO_BIN_EXE_bud-client"), &args).await;
+    let target = TcpTarget::start(TargetMode::Echo).await;
+
+    let address = socks_address("127.0.0.1", target.addr.port());
+    let (_stream, code, _) = socks_request(client.addr, 0x01, &address).await;
+    assert_eq!(code, 0x01);
+    assert_eq!(target.accepted(), 0);
+    let reported = |line: &String| {
+        line.contains(&format!("no connection to the server at {}", server.addr))
+            && line.contains("--server-key")
+    };
+    within("report", async {
+        while !client.log().iter().any(reported) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// A server that is stopped tells its clients, and a client goes to the server that
+/// was started in its place with the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_server_is_used_at_once() {
+    let keys = ServerKeys::generate();
+    let user = UserKey::generate();
+    let port = {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        socket.local_addr().unwrap().port()
+    };
+    let server_args = [
+        "--listen".to_string(),
+        format!("127.0.0.1:{port}"),
+        "--key".to_string(),
+        keys.secret_base64(),
+        "--user".to_string(),
+        format!("erin:{}", user.to_base64()),
+    ];
+    let mut first = Process::start(env!("CARGO_BIN_EXE_bud-server"), &server_args).await;
+    let args = Process::client_args(first.addr, &keys.public_key(), &user);
+    let client = Process::start(env!("CARGO_BIN_EXE_bud-client"), &args).await;
+    let target = TcpTarget::start(TargetMode::Echo).await;
+    let address = socks_address("127.0.0.1", target.addr.port());
+
+    let (stream, code, _) = socks_request(client.addr, 0x01, &address).await;
+    assert_eq!(code, 0x00);
+    assert_eq!(echo_through(stream, b"before").await, b"before");
+
+    // SIGTERM: the server closes its connections and ends without an error.
+    let killed = Command::new("kill")
+        .args(["-TERM", &first.child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(killed.success());
+    let status = within(
+        "server exit",
+        tokio::task::spawn_blocking({
+            let mut child = std::mem::replace(
+                &mut first.child,
+                Command::new("true").spawn().expect("spawn true"),
+            );
+            move || child.wait()
+        }),
+    )
+    .await
+    .expect("join")
+    .expect("wait");
+    assert!(status.success(), "{status:?}");
+
+    let _second = Process::start(env!("CARGO_BIN_EXE_bud-server"), &server_args).await;
+    let started = std::time::Instant::now();
+    let (stream, code, _) = socks_request(client.addr, 0x01, &address).await;
+    assert_eq!(code, 0x00);
+    assert_eq!(echo_through(stream, b"after").await, b"after");
+    // Not after the 15 s it takes to give up a server that fell silent.
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
 }

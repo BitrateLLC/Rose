@@ -504,15 +504,138 @@ fn ended_sessions_release_their_identifiers() {
     send(&mut client, &key(1, 2, 53), b"x", MAX, now);
     client.remove_session(1);
     assert_eq!(client.flow_count(), 1);
-    // The lowest free identifier goes to the next flow.
+    // The identifiers of the ended flows rest for a while: a flow that starts at once
+    // gets a fresh one.
     assert_eq!(
         send(&mut client, &key(3, 1, 53), b"x", MAX, now)[0][..2],
+        [0x0d, 0x04]
+    );
+    let just_before = now + MIN_REUSE_IDLE - Duration::from_millis(1);
+    assert_eq!(
+        send(&mut client, &key(3, 2, 53), b"x", MAX, just_before)[0][..2],
+        [0x0d, 0x05]
+    );
+    // After that the lowest free identifier goes to the next flow.
+    let later = now + MIN_REUSE_IDLE;
+    assert_eq!(
+        send(&mut client, &key(3, 3, 53), b"x", MAX, later)[0][..2],
         [0x0d, 0x01]
     );
     assert_eq!(
-        send(&mut client, &key(3, 2, 53), b"x", MAX, now)[0][..2],
+        send(&mut client, &key(3, 4, 53), b"x", MAX, later)[0][..2],
         [0x0d, 0x03]
     );
+}
+
+/// The reason identifiers rest: a FlowAck for a flow that has ended may still be on
+/// its way. If the identifier already belonged to a new flow, the new flow would
+/// switch to the compact form before the peer bound it, and the peer would deliver its
+/// packets to the old flow's destination.
+#[test]
+fn a_late_acknowledgement_of_an_ended_flow_does_not_acknowledge_a_new_one() {
+    let now = Instant::now();
+    let (mut client, mut server) = (mux(64, 64), mux(64, 64));
+    let old = key(1, 1, 53);
+    let datagrams = send(&mut client, &old, b"query", MAX, now);
+    let (_, late_acks) = deliver(&mut server, datagrams, now);
+    assert_eq!(late_acks.len(), 1);
+
+    // The session ends before the acknowledgement arrives, and another one starts.
+    client.remove_session(1);
+    let new = key(2, 9, 4000);
+    let first = send(&mut client, &new, b"hello", MAX, now);
+    assert_eq!(first[0][..2], [0x09, 0x02], "a fresh identifier");
+    deliver(&mut client, late_acks.clone(), now);
+    // Still the full form: the stale acknowledgement was for nobody.
+    let second = send(&mut client, &new, b"again", MAX, now);
+    assert_eq!(second[0][..2], [0x09, 0x02]);
+
+    // The same when the acknowledgement overtakes nothing but arrives a little later.
+    let soon = now + Duration::from_secs(2);
+    let third = send(&mut client, &key(3, 9, 4000), b"x", MAX, soon);
+    assert_eq!(third[0][..2], [0x0d, 0x03]);
+    deliver(&mut client, late_acks, soon);
+    assert_eq!(
+        send(&mut client, &key(3, 9, 4000), b"x", MAX, soon)[0][..2],
+        [0x0d, 0x03]
+    );
+    // The peer delivers every packet of the new flows to their own destination.
+    let (packets, _) = deliver(&mut server, second, now);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].dest, new.dest);
+}
+
+#[test]
+fn resting_identifiers_are_not_available_even_when_none_is_free() {
+    let now = Instant::now();
+    // The peer accepts a single identifier.
+    let mut client = mux(64, 1);
+    assert_eq!(
+        send(&mut client, &key(1, 1, 53), b"x", MAX, now)[0][..2],
+        [0x05, 0x01]
+    );
+    client.remove_session(1);
+    // No identifier: the full form without a bind, which needs none.
+    let unbound = send(&mut client, &key(2, 1, 53), b"x", MAX, now);
+    assert_eq!(unbound[0][..2], [0x09, 0x00]);
+    // Once the identifier has rested, the flow binds it.
+    let later = now + MIN_REUSE_IDLE;
+    assert_eq!(
+        send(&mut client, &key(2, 1, 53), b"x", MAX, later)[0][..2],
+        [0x09, 0x01]
+    );
+}
+
+#[test]
+fn a_smaller_peer_table_discards_resting_identifiers_above_it() {
+    let now = Instant::now();
+    let mut client = mux(64, 64);
+    for last in 1..=4 {
+        send(&mut client, &key(1, last, 53), b"x", MAX, now);
+    }
+    client.remove_session(1);
+    client.set_peer_table(2);
+    let later = now + MIN_REUSE_IDLE;
+    let ids: Vec<u8> = (1..=3)
+        .map(|last| send(&mut client, &key(2, last, 53), b"x", MAX, later)[0][1])
+        .collect();
+    // Identifiers 3 and 4 are gone for good; the third flow stays unbound.
+    assert_eq!(ids, [1, 2, 0]);
+}
+
+/// A fragment must never be joined with pieces of another packet, which is what a
+/// reused packet identifier would otherwise do.
+#[test]
+fn fragments_of_different_packets_are_never_joined() {
+    let start = Instant::now();
+    let (mut client, mut server) = (mux(64, 64), mux(64, 64));
+    let flow = key(1, 7, 4000);
+    exchange(&mut client, &mut server, &flow, b"bind", start);
+
+    // Packet A loses its last fragment.
+    let a = send(&mut client, &flow, &payload(3000, 1), MAX, start);
+    assert_eq!(a.len(), 3);
+    let (packets, _) = deliver(&mut server, a[..2].to_vec(), start);
+    assert!(packets.is_empty());
+
+    // The packet identifier wraps around: packet B has the identifier of A.
+    client.next_packet_id = client.next_packet_id.wrapping_sub(1);
+    let data = payload(3000, 2);
+    let b = send(&mut client, &flow, &data, MAX, start);
+    assert_eq!(b[0][..3], a[0][..3], "same flow and packet identifier");
+    // B's first fragment is lost, its second arrives where A's second already is.
+    let (packets, _) = deliver(&mut server, b[1..].to_vec(), start);
+    assert!(packets.is_empty(), "pieces of A and B were joined");
+    // A's late last fragment does not complete anything either.
+    let (packets, _) = deliver(&mut server, a[2..].to_vec(), start);
+    assert!(packets.is_empty());
+
+    // Pieces that have expired are not completed by a late one.
+    let c = send(&mut client, &flow, &payload(3000, 3), MAX, start);
+    let (packets, _) = deliver(&mut server, c[..2].to_vec(), start);
+    assert!(packets.is_empty());
+    let (packets, _) = deliver(&mut server, c[2..].to_vec(), start + REASSEMBLY_TTL);
+    assert!(packets.is_empty());
 }
 
 /// A datagram that classifies as a QUIC v1 Initial.
@@ -702,6 +825,35 @@ fn quic_baseline_is_at_least_1200_and_per_direction() {
         server.encode(&flow, &quic_short(1201), Direction::Up, 1100, now, &mut out),
         Encoded::Oversize
     );
+}
+
+/// A server's first long-header datagram may be small (an acknowledgement in an
+/// Initial packet, a Retry): it must not pull the downlink baseline below what the
+/// client's first datagram already showed.
+#[test]
+fn a_small_first_downlink_datagram_does_not_lower_the_baseline() {
+    let now = Instant::now();
+    let mut server = mux(64, 64);
+    let flow = key(1, 1, 443);
+    assert!(server.observe_uplink(&flow, &quic_initial(1250), false, now));
+    let mut out = Vec::new();
+    let mut down = |mux: &mut Mux, data: &[u8]| {
+        out.clear();
+        (
+            mux.encode(&flow, data, Direction::Down, MAX, now, &mut out),
+            out.len(),
+        )
+    };
+    assert_eq!(down(&mut server, &quic_initial(60)), (Encoded::Sent, 1));
+    // The uplink's 1250 bytes still stand for the downlink.
+    assert_eq!(down(&mut server, &quic_short(1250)), (Encoded::Sent, 2));
+    assert_eq!(down(&mut server, &quic_short(1251)), (Encoded::Oversize, 0));
+    // A larger long-header datagram raises the baseline, a smaller one after it does
+    // not lower it again.
+    assert_eq!(down(&mut server, &quic_initial(1350)), (Encoded::Sent, 2));
+    assert_eq!(down(&mut server, &quic_initial(100)), (Encoded::Sent, 1));
+    assert_eq!(down(&mut server, &quic_short(1350)), (Encoded::Sent, 2));
+    assert_eq!(down(&mut server, &quic_short(1351)), (Encoded::Oversize, 0));
 }
 
 #[test]

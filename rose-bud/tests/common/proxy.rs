@@ -1,5 +1,6 @@
 //! Helpers for the proxy-layer tests: a `BudServer` on a loopback port with a dialer
-//! that records what it is asked to do, TCP and UDP targets, a relay that adds delay.
+//! that records what it is asked to do, TCP and UDP targets, a relay that adds delay
+//! and one that behaves like a line with a bottleneck.
 
 use super::within;
 use blake2::{Blake2s256, Digest};
@@ -11,7 +12,7 @@ use rose_bud::{
     UserKey,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,6 +74,8 @@ pub struct RecordingDialer {
     tcp_requests: Mutex<Vec<(String, String)>>,
     udp_requests: Mutex<Vec<(String, String)>>,
     udp_redirects: Mutex<HashMap<u16, SocketAddr>>,
+    udp_hosts: Mutex<HashMap<String, Vec<IpAddr>>>,
+    udp_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     denied_users: Mutex<Vec<String>>,
 }
 
@@ -110,6 +113,27 @@ impl RecordingDialer {
     /// Sends UDP packets addressed to any host on `port` to `target` instead.
     pub fn redirect_udp_port(&self, port: u16, target: SocketAddr) {
         self.udp_redirects.lock().unwrap().insert(port, target);
+    }
+
+    /// Resolves the UDP destination `host` to `addresses`, in that order, instead of
+    /// asking the system: what a name resolves to there is not the test's to decide.
+    pub fn resolve_udp_host(&self, host: &str, addresses: Vec<IpAddr>) {
+        self.udp_hosts
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), addresses);
+    }
+
+    /// Makes every UDP resolution wait from now on, until [`Self::release_udp`].
+    pub fn hold_udp(&self) {
+        *self.udp_hold.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Lets the resolutions held by [`Self::hold_udp`] go on.
+    pub fn release_udp(&self) {
+        if let Some(hold) = self.udp_hold.lock().unwrap().take() {
+            hold.close();
+        }
     }
 
     /// Refuses every session of `user` from now on.
@@ -169,9 +193,26 @@ impl Dialer for RecordingDialer {
             .unwrap()
             .get(&destination.port)
             .copied();
+        let hold = self.udp_hold.lock().unwrap().clone();
+        let known = self
+            .udp_hosts
+            .lock()
+            .unwrap()
+            .get(&destination.host)
+            .cloned();
         Box::pin(async move {
+            if let Some(hold) = hold {
+                // Closing the semaphore is what releases the waiters.
+                let _ = hold.acquire().await;
+            }
             if let Some(target) = redirect {
                 return Ok(vec![target]);
+            }
+            if let Some(addresses) = known {
+                return Ok(addresses
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, destination.port))
+                    .collect());
             }
             Ok(
                 tokio::net::lookup_host((destination.host.as_str(), destination.port))
@@ -312,6 +353,8 @@ pub enum TargetMode {
     Source(usize),
     /// Read and discard everything.
     Sink,
+    /// Accept and then neither read nor write, as a destination that hangs.
+    Idle,
 }
 
 /// A TCP server on a loopback port that records what it receives.
@@ -451,6 +494,11 @@ async fn serve_target(stream: TcpStream, mode: TargetMode, record: Arc<Mutex<Tar
                 let _ = writer.shutdown().await;
             }
         }
+        TargetMode::Idle => {
+            // Holding both halves keeps the connection open without taking a byte.
+            std::future::pending::<()>().await;
+            drop((reader, writer));
+        }
         TargetMode::Source(total) => {
             let chunk = super::pattern(64 * 1024, 11);
             let mut sent = 0;
@@ -572,6 +620,165 @@ impl DelayRelay {
 }
 
 impl Drop for DelayRelay {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// What a [`LinkRelay`] did to the datagrams of one direction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinkCounters {
+    pub forwarded: u64,
+    /// Dropped because the queue in front of the bottleneck was full.
+    pub queue_drops: u64,
+    /// Dropped by the line, whatever the queue.
+    pub random_drops: u64,
+}
+
+struct LinkState {
+    /// When the bottleneck has sent what it accepted so far.
+    busy_until: Instant,
+    counters: LinkCounters,
+    random: u64,
+}
+
+/// A UDP relay between one client and the server that behaves like a line: a
+/// bottleneck of a given rate with a tail-drop queue in front of it, a propagation
+/// delay, and optionally random loss. The same in both directions, each with its own
+/// queue.
+pub struct LinkRelay {
+    pub addr: SocketAddr,
+    /// Bytes per second; may be changed while the relay runs.
+    rate: Arc<AtomicU64>,
+    up: Arc<Mutex<LinkState>>,
+    down: Arc<Mutex<LinkState>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// Shape of a [`LinkRelay`].
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    /// Bytes per second.
+    pub rate: u64,
+    pub one_way: Duration,
+    /// How much the bottleneck queues, as the time it takes to send it.
+    pub queue: Duration,
+    /// Datagrams lost by the line, per thousand.
+    pub loss_permille: u32,
+}
+
+impl LinkRelay {
+    pub async fn start(server: SocketAddr, link: Link) -> Self {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind relay"));
+        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind relay"));
+        let addr = front.local_addr().unwrap();
+        let client = Arc::new(Mutex::new(None::<SocketAddr>));
+        let rate = Arc::new(AtomicU64::new(link.rate));
+        let state = |seed: u64| {
+            Arc::new(Mutex::new(LinkState {
+                busy_until: Instant::now(),
+                counters: LinkCounters::default(),
+                random: seed,
+            }))
+        };
+        let (up, down) = (state(0x9e37_79b9_7f4a_7c15), state(0x2545_f491_4f6c_dd1d));
+        // Decides the fate of one datagram: its delivery time, or `None` for a drop.
+        let schedule = {
+            let rate = rate.clone();
+            move |state: &Mutex<LinkState>, len: usize| -> Option<Instant> {
+                let mut state = state.lock().unwrap();
+                let now = Instant::now();
+                state.random = state
+                    .random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                if ((state.random >> 33) % 1000) < u64::from(link.loss_permille) {
+                    state.counters.random_drops += 1;
+                    return None;
+                }
+                let start = state.busy_until.max(now);
+                if start - now > link.queue {
+                    state.counters.queue_drops += 1;
+                    return None;
+                }
+                let rate = rate.load(Ordering::Relaxed).max(1);
+                state.busy_until = start + Duration::from_secs_f64(len as f64 / rate as f64);
+                state.counters.forwarded += 1;
+                Some(state.busy_until + link.one_way)
+            }
+        };
+        let (up_tx, mut up_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        let (down_tx, mut down_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        let mut tasks = Vec::new();
+        tasks.push(tokio::spawn({
+            let (front, client, up, schedule) =
+                (front.clone(), client.clone(), up.clone(), schedule.clone());
+            async move {
+                let mut buffer = vec![0u8; 65_535];
+                while let Ok((len, from)) = front.recv_from(&mut buffer).await {
+                    *client.lock().unwrap() = Some(from);
+                    if let Some(at) = schedule(&up, len) {
+                        let _ = up_tx.send((at, buffer[..len].to_vec()));
+                    }
+                }
+            }
+        }));
+        tasks.push(tokio::spawn({
+            let (back, down) = (back.clone(), down.clone());
+            async move {
+                let mut buffer = vec![0u8; 65_535];
+                while let Ok((len, from)) = back.recv_from(&mut buffer).await {
+                    if from == server
+                        && let Some(at) = schedule(&down, len)
+                    {
+                        let _ = down_tx.send((at, buffer[..len].to_vec()));
+                    }
+                }
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            while let Some((at, data)) = up_rx.recv().await {
+                tokio::time::sleep_until(at.into()).await;
+                let _ = back.send_to(&data, server).await;
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            while let Some((at, data)) = down_rx.recv().await {
+                tokio::time::sleep_until(at.into()).await;
+                let to = *client.lock().unwrap();
+                if let Some(to) = to {
+                    let _ = front.send_to(&data, to).await;
+                }
+            }
+        }));
+        Self {
+            addr,
+            rate,
+            up,
+            down,
+            tasks,
+        }
+    }
+
+    /// Changes the rate of the bottleneck, in bytes per second.
+    pub fn set_rate(&self, rate: u64) {
+        self.rate.store(rate, Ordering::Relaxed);
+    }
+
+    /// What happened to the datagrams towards the client so far.
+    pub fn down(&self) -> LinkCounters {
+        self.down.lock().unwrap().counters
+    }
+
+    /// What happened to the datagrams towards the server so far.
+    pub fn up(&self) -> LinkCounters {
+        self.up.lock().unwrap().counters
+    }
+}
+
+impl Drop for LinkRelay {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();

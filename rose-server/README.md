@@ -51,6 +51,7 @@ rose bud keygen
 #   server-private-key: ...   -> "private_key" of the inbound
 #   server-public-key:  ...   -> given to every client (--server-key)
 #   user-key:           ...   -> "key" of one user, and that user's --user-key
+rose bud pubkey <server-private-key>   # the public key again, from a private key
 ```
 
 ```json
@@ -64,7 +65,7 @@ rose bud keygen
     { "name": "alice", "key": "<user-key>" },
     { "name": "bob", "secret": "<long random text>", "send_mbps": 50 }
   ],
-  "congestion": "cubic",
+  "congestion": "brutal",
   "max_send_mbps": 200,
   "recv_mbps": 200,
   "idle_timeout_secs": 180,
@@ -77,17 +78,17 @@ rose bud keygen
 | Field | Meaning |
 | :--- | :--- |
 | `private_key` | Required. The server's private key as printed by `rose bud keygen` (43 characters of unpadded URL-safe base64). |
-| `users` | Required, at least one. Each has a `name` (what `routing` rules with `user` match) and either `key` (base64, from `keygen`) or `secret` (any high-entropy text the key is derived from; the client passes the same text as `--user-secret`). Two users must not share a key. `send_mbps` caps the Brutal rate of that user's connections. |
-| `congestion` | `cubic` (default), `bbr` or `brutal`, for the server's sending direction. With `brutal` each connection is sent to at the rate its client declares (`--down-mbps`), capped by `max_send_mbps` and the user's `send_mbps`; a connection for which none of the three is set runs BBR. Brutal is an approximation here: it runs somewhat below the target, and does not limit the rate on very short paths. |
-| `max_send_mbps` | Upper bound of the Brutal rate of any connection, in Mbit/s (fractions allowed). |
+| `users` | Required, at least one. Each has a `name` (what `routing` rules with `user` match) and either `key` (base64, from `keygen`) or `secret` (any high-entropy text the key is derived from; the client passes the same text as `--user-secret`). Two users must not share a key. `send_mbps` caps the Brutal rate of that user's connections; it does nothing with another `congestion`. |
+| `congestion` | `bbr` (default), `cubic` or `brutal`, for the server's sending direction. With `brutal` each connection is sent to at the rate its client declares (`--down-mbps`), capped by `max_send_mbps` and the user's `send_mbps`. The two caps are limits, not rates: a connection whose client declares nothing runs BBR and is not rate limited. Brutal is an approximation here: it runs somewhat below the target, and cannot hold a rate below about nine packets per round trip (0.9 Mbit/s at 100 ms; nothing on a LAN). |
+| `max_send_mbps` | Upper bound of the Brutal rate of any connection, in Mbit/s (fractions allowed). Only with `"congestion": "brutal"`; with another controller the server prints a warning when it loads the configuration and the value has no effect. |
 | `recv_mbps` | The server's receive rate in Mbit/s, announced to clients as the cap of their own Brutal rate. |
-| `idle_timeout_secs` | Idle time after which a connection is dropped (default 180). Keep it well above 25 s, the longest keep-alive interval of the client. |
-| `handshake_timeout_secs` | How long a client gets to prove that its first flight is not a replay (default 10). |
+| `idle_timeout_secs` | Idle time after which a connection is dropped (default 180, at least 30). It is an upper bound: the client has an idle timeout of its own (180 s) and the lower of the two applies. Clients send a keep-alive every 15 to 25 s, and give up a server that answers nothing they send for 15 s. |
+| `handshake_timeout_secs` | How long a client gets to prove that its first flight is not a replay (default 10, at least 1). |
 | `udp` | Relay UDP (default `true`). |
-| `zero_rtt` | Accept requests sent with the first datagram (default `true`). With `false`, clients must run with `--no-zero-rtt`: a request a client sends in its first flight is not repeated and fails. |
+| `zero_rtt` | Accept requests sent with the first datagram (default `true`). With `false`, what a client sent in its first flight is refused; clients send it again by themselves once the handshake is done, at the cost of a round trip (`--no-zero-rtt` on the client avoids the wasted first attempt). |
 | `quic` | Advice to clients on QUIC flows to port 443 inside the tunnel: `auto` (default), `block` or `tunnel`. |
 
-A `tls`, `reality` or `transport` block is rejected. Destinations are dialled through the shared `routing` rules like for every other inbound.
+A `tls`, `reality` or `transport` block is rejected. Destinations are dialled through the shared `routing` rules like for every other inbound, and get the time `routing.connect_timeout_secs` allows; when a `routing` block sets none, Bud gives a destination 10 s.
 
 The same binary is the client, a local SOCKS5 server (CONNECT and UDP ASSOCIATE):
 
@@ -97,7 +98,7 @@ rose bud client --listen 127.0.0.1:1080 --server server.example:443 \
 rose bud --help      # all options: --congestion, --up-mbps, --down-mbps, --quic, --no-zero-rtt, ...
 ```
 
-A client whose key, server key or clock (more than 120 s off) is wrong gets no answer at all and reports a handshake timeout.
+A client whose key, server key or clock (more than 120 s off) is wrong gets no answer at all. Its applications get a SOCKS5 failure, and the client says on standard error that the server did not answer and what to check. `--server` may be a name with several addresses: the client moves on to the next one when one does not answer, and stays with the one that did. An address that does not answer costs the first requests a handshake timeout (10 s), so a name should only carry addresses the inbound listens on: an inbound on `0.0.0.0` is not reachable through the name's IPv6 address.
 
 ## License
 

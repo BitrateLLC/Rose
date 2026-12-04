@@ -271,3 +271,27 @@ fn random_padding_stays_in_range() {
     }
     assert!(seen_nonzero);
 }
+
+/// A limit above what a request may carry used to make every request fail
+/// (`encode_tcp_request` refuses more than `MAX_PADDING`), and `u16::MAX` overflowed.
+#[test]
+fn random_padding_never_exceeds_what_a_request_may_carry() {
+    let destination = Destination::new(Address::Domain("example.com".into()), 443);
+    for max in [4096, 4097, 40_000, u16::MAX] {
+        let mut largest = 0;
+        for _ in 0..2000 {
+            let padding = random_padding(max);
+            assert!(
+                padding as u64 <= MAX_PADDING,
+                "{padding} for a limit of {max}"
+            );
+            largest = largest.max(padding);
+            encode_tcp_request(&destination, padding, &mut Vec::new()).unwrap();
+        }
+        // The whole range is used, not a part of it.
+        assert!(
+            largest > 3000,
+            "largest padding {largest} for a limit of {max}"
+        );
+    }
+}

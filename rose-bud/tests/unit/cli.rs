@@ -18,6 +18,41 @@ fn help_and_keygen_are_recognised() {
     assert!(matches!(parse_args(args(&["help"])), Ok(Command::Help)));
     assert!(matches!(parse_args(args(&["keygen"])), Ok(Command::Keygen)));
     assert!(parse_args(args(&["keygen", "extra"])).is_err());
+    // A help flag is honoured wherever an option may stand.
+    for list in [
+        &["--server", "h:1", "--help"][..],
+        &["client", "-h"],
+        &["run", "--listen", "127.0.0.1:0", "--help", "--bogus"],
+    ] {
+        assert!(
+            matches!(parse_args(args(list)), Ok(Command::Help)),
+            "{list:?}"
+        );
+    }
+}
+
+#[test]
+fn pubkey_prints_the_public_key_of_a_private_key() {
+    let keys = ServerKeys::generate();
+    let private = keys.secret_base64();
+    match parse_args(args(&["pubkey", private.as_str()])).unwrap() {
+        Command::Pubkey(key) => assert_eq!(key, private),
+        other => panic!("expected the pubkey command, got {other:?}"),
+    }
+    assert_eq!(
+        pubkey(&private).unwrap(),
+        format!("{}\n", keys.public_key().to_base64())
+    );
+    // The key generator's two lines belong together.
+    let text = keygen();
+    let values: Vec<&str> = text
+        .lines()
+        .map(|line| line.split_once(':').unwrap().1.trim())
+        .collect();
+    assert_eq!(pubkey(values[0]).unwrap().trim(), values[1]);
+    assert!(pubkey("not a key").is_err());
+    assert!(parse_args(args(&["pubkey"])).is_err());
+    assert!(parse_args(args(&["pubkey", private.as_str(), "extra"])).is_err());
 }
 
 #[test]
@@ -52,7 +87,7 @@ fn client_options_are_parsed_with_and_without_the_command_word() {
     let plain = client(&base);
     assert_eq!(plain.listen, "127.0.0.1:1080");
     assert_eq!(plain.config.server, Endpoint::new("server.example", 4433));
-    assert_eq!(plain.config.congestion, CongestionControl::Cubic);
+    assert_eq!(plain.config.congestion, CongestionControl::Bbr);
     assert!(plain.config.zero_rtt);
     assert!(!plain.socks.fast_open);
 
@@ -98,6 +133,17 @@ fn client_options_are_parsed_with_and_without_the_command_word() {
         "correct horse battery staple",
     ]);
     assert_eq!(derived.config.server, Endpoint::new("::1", 443));
+
+    // Names are matched without regard to case.
+    let mut list = base.to_vec();
+    list.extend_from_slice(&["--congestion", "Cubic", "--quic", "TUNNEL"]);
+    let options = client(&list);
+    assert_eq!(options.config.congestion, CongestionControl::Cubic);
+    assert_eq!(options.config.quic, Some(QuicPolicy::Tunnel));
+    // The largest padding the protocol allows.
+    let mut list = base.to_vec();
+    list.extend_from_slice(&["--padding", "4096"]);
+    assert_eq!(client(&list).config.request_padding, 4096);
     assert_eq!(
         derived.config.user_key.uid(),
         UserKey::from_secret("correct horse battery staple").uid()
@@ -145,6 +191,13 @@ fn bad_client_options_are_refused() {
         ("--cipher", "des"),
         ("--up-mbps", "-1"),
         ("--padding", "many"),
+        // More than a request may carry: every request would fail.
+        ("--padding", "4097"),
+        ("--padding", "65535"),
+        // A key derived from nothing is a key everybody has.
+        ("--user-secret", ""),
+        // Brutal has no rate to send at.
+        ("--congestion", "brutal"),
     ] {
         let list = [
             "--server",
@@ -162,8 +215,34 @@ fn bad_client_options_are_refused() {
 
 #[test]
 fn usage_names_the_commands_it_was_given() {
-    let text = usage("rose bud client", "rose bud keygen");
+    let text = usage("rose bud client", "rose bud keygen", "rose bud pubkey");
     assert!(text.contains("  rose bud client --server HOST:PORT"));
     assert!(text.contains("\n  rose bud keygen\n"));
+    assert!(text.contains("\n  rose bud pubkey PRIVATE_KEY\n"));
     assert!(text.contains("--congestion"));
+    assert!(text.contains("bbr (default)"));
+}
+
+#[test]
+fn failures_are_reported_with_what_to_check() {
+    let timeout = TunnelFailure {
+        server: Some("192.0.2.1:443".parse().unwrap()),
+        timed_out: true,
+        reason: "handshake timed out".into(),
+    };
+    let line = failure_line("bud-client", &timeout, 0);
+    assert!(line.starts_with("bud-client: no connection to the server at 192.0.2.1:443: "));
+    for hint in ["--server-key", "user key", "120 s", "UDP"] {
+        assert!(line.contains(hint), "{line}");
+    }
+    let other = TunnelFailure {
+        server: None,
+        timed_out: false,
+        reason: "failed to lookup address".into(),
+    };
+    let line = failure_line("rose bud", &other, 3);
+    assert_eq!(
+        line,
+        "rose bud: no connection to the server: failed to lookup address [3 more since the last report]"
+    );
 }

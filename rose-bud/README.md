@@ -21,7 +21,8 @@ Proxy layer:
 - **TCP relay** on QUIC streams: a request of a few bytes, then raw bytes; the first request of a connection rides in the first datagram, half-close and aborts map both ways, destinations are dialled through a `rose_core::Dialer` (policy, routing and per-user traffic accounting)
 - **UDP relay** in QUIC DATAGRAM frames: full-cone sessions, a one-byte header once a flow is established (flow identifiers with FlowAck / FlowReset), fragmentation for packets larger than a datagram, bounded tables everywhere
 - **QUIC inside the tunnel**: flows are recognised by their Initial packet (versions 1 and 2); the client can `block` QUIC to port 443 so that applications fall back to TCP, `tunnel` it, or decide by measured loss (`auto`); path MTU probes of the inner connection are not fragmented
-- **Congestion control** per side: Cubic, BBR, or **Brutal** (a fixed rate with loss compensation; the server sends at the rate each client declares, capped per server and per user)
+- **Congestion control** per side: BBR (the default; the crate's own, built for quinn's window-only controller interface), Cubic, or **Brutal** (a fixed rate with loss compensation; the server sends at the rate each client declares, capped per server and per user)
+- A client that notices a server that fell silent within seconds, tries the next address of a server name when one does not answer, and sends the requests of a refused first flight again by itself
 - A local SOCKS5 server (`CONNECT` and `UDP ASSOCIATE`) in front of the client
 
 ## Server
@@ -42,7 +43,7 @@ async fn serve(
         BudUser::new("bob", bob).with_send_rate_limit(2_500_000),
     ];
     let mut config = BudServerConfig::new(Endpoint::new("0.0.0.0", 443), keys, users)
-        // Send to every client at the rate it declares (or `Cubic`, the default, or `Bbr`).
+        // Send to every client at the rate it declares (or `Bbr`, the default, or `Cubic`).
         .with_congestion(CongestionControl::Brutal)
         .with_max_send_rate(Some(12_500_000));
     config.udp_idle_timeout = std::time::Duration::from_secs(120);
@@ -54,7 +55,13 @@ async fn serve(
 }
 ```
 
-The fields of `BudServerConfig` and their defaults: `accept_zero_rtt` (true), `congestion` (Cubic), `max_send_rate` (none), `recv_rate` (0, not announced), `udp_enabled` (true), `flow_table_size` (1024), `quic_advice` (auto), `dial_timeout` (10 s), `handshake_timeout` (10 s), `udp_idle_timeout` (60 s), `max_udp_sessions` (256 per connection), `response_padding` (0), `replay_cache_capacity` (262144), and `transport` (`BudTransport::server_default()`: 180 s idle timeout, 8 MiB stream and 20 MiB connection windows, 100 ms initial RTT). Users can be replaced while the server runs with `BudServer::update_users`.
+The fields of `BudServerConfig` and their defaults: `accept_zero_rtt` (true), `congestion` (Bbr), `max_send_rate` (none), `recv_rate` (0, not announced), `udp_enabled` (true), `flow_table_size` (1024), `quic_advice` (auto), `dial_timeout` (10 s), `handshake_timeout` (10 s), `udp_idle_timeout` (60 s), `max_udp_sessions` (256 per connection; one more replaces the idlest), `response_padding` (0, at most 4096), `replay_cache_capacity` (262144), and `transport` (`BudTransport::server_default()`: 180 s idle timeout, 16 MiB stream and 128 MiB connection windows, 100 ms initial RTT). Users can be replaced while the server runs with `BudServer::update_users`; `BudServer::stats` and `BudServer::udp_stats` give the counters of its listeners and UDP relays.
+
+The windows decide two things. A stream moves at most one stream window per round trip, so 16 MiB is about 670 Mbit/s at a round trip of 200 ms. And every stream whose reader stopped (a paused download on the client, a destination that does not take an upload on the server) holds up to one stream window of the connection window: with the defaults a connection carries on with seven such streams and comes to a halt for all streams with the eighth. The connection window is also the most memory one peer can make the other hold in stream data.
+
+`max_send_rate` and `BudUser::send_rate_limit` cap the rate a client declares; they apply to Brutal only, and a client that declares no rate is not limited by them (its connection runs BBR).
+
+A busy server needs socket buffers to match: the crate asks the system for 8 MiB send and receive buffers on its UDP socket and gets what `net.core.rmem_max` and `net.core.wmem_max` allow (about 200 kB by default on Linux), so raise those two (`sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608`) on a server that carries more than a few tens of Mbit/s. The same goes for a client on a fast line.
 
 ## Client
 
@@ -90,7 +97,15 @@ async fn fetch(server_key: ServerPublicKey, user_key: UserKey) -> Result<()> {
 }
 ```
 
-One `BudClient` keeps one outer connection and reconnects when it died. The two halves of a `BudStream` implement Tokio's `AsyncRead` and `AsyncWrite`, and `BudStream::relay` copies between a stream and a local connection.
+One `BudClient` keeps one outer connection and opens a new one for the next request when it died. The connection is closed when the last clone of the client, the last stream and the last UDP session are dropped, or by `BudClient::close`. The two halves of a `BudStream` implement Tokio's `AsyncRead` and `AsyncWrite`, and `BudStream::relay` copies between a stream and a local connection.
+
+What the client does about a server that does not behave:
+
+- A server that stopped answering (it was restarted, or a NAT on the path forgot the mapping) is given up after 15 s of sending without receiving anything (`dead_peer_timeout`); an idle client notices 15 s after its next keep-alive (they are 15 to 25 s apart). A server that is shut down in an orderly way says so, and the client reconnects with the next request.
+- `server` may be a name with several addresses, and `server_addresses` may list more: an attempt that got no answer is followed by one to the next address, and an address that answered is kept. Every address that does not answer costs the requests that wait one handshake timeout (10 s), so a name should only carry addresses the server listens on.
+- A Bud server answers nothing it cannot verify, so a wrong key and a wrong clock look exactly like a server that is down. `BudClient::failures` reports every attempt that failed, with the address and whether it timed out; `bud-client` prints it with a hint.
+- When a server refuses the data of a first flight (`accept_zero_rtt` off), the requests that were sent in it are sent again after the handshake without the application noticing.
+- A UDP payload is dropped, like on a full socket buffer, when more waits for the tunnel than it sends in about 75 ms (`UdpStats::dropped_congested`); a flow that offers more than the line carries does not delay the others by more than that.
 
 ## Binaries
 
@@ -102,6 +117,7 @@ bud-client keygen
 #   server-private-key: ...
 #   server-public-key:  ...
 #   user-key:           ...
+bud-client pubkey <server-private-key>   # the public key again
 
 bud-server --listen 0.0.0.0:443 --key <server-private-key> --user alice:<user-key>
 bud-client --listen 127.0.0.1:1080 --server server.example:443 \
@@ -114,23 +130,25 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | Option | Meaning |
 |---|---|
 | `--listen ADDR:PORT` | local SOCKS5 address (default `127.0.0.1:1080`; port 0 picks one, printed on standard error) |
-| `--server HOST:PORT` | the Bud server (UDP) |
+| `--server HOST:PORT` | the Bud server (UDP); a name with several addresses is tried address by address |
 | `--server-key KEY` | the server's public key |
 | `--user-key KEY` / `--user-secret TEXT` | the user's key, or a high-entropy secret to derive it from |
-| `--congestion cubic\|bbr\|brutal` | congestion control of the upload direction (default `cubic`) |
+| `--congestion bbr\|cubic\|brutal` | congestion control of the upload direction (default `bbr`) |
 | `--up-mbps N`, `--down-mbps N` | line rates in Mbit/s: the Brutal upload rate (required for `brutal`), and the rate declared to the server for its Brutal |
 | `--quic auto\|block\|tunnel` | QUIC to port 443 (default: the server's advice) |
 | `--no-zero-rtt` | send nothing before the handshake completed |
-| `--fast-open` | answer `CONNECT` before the server reported on the destination (saves a round trip; a failed destination then shows as a closed connection) |
-| `--cipher aes\|chacha`, `--padding N` | packet cipher; random padding of up to N bytes per request |
+| `--fast-open` | answer `CONNECT` before the server reported on the destination. The application's first bytes then leave without waiting for the server's response, which saves it one round trip per connection; a failed destination shows as a closed connection instead of a SOCKS5 error. (The bytes do not share the first datagram of a new tunnel with the handshake: the request has left by the time the application has read the reply.) |
+| `--cipher aes\|chacha`, `--padding N` | packet cipher; random padding of up to N bytes per request (at most 4096) |
 
-`bud-server` takes `--listen`, `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion`, `--max-send-mbps`, `--recv-mbps`, `--quic-advice`, `--no-udp` and `--no-zero-rtt`.
+Names of controllers and policies are accepted in any case. `bud-client` keeps running when the server cannot be reached and says so on standard error, at most once every 10 s: with the address it tried and, when the server did not answer, what to check (the two keys, the clocks, UDP reachability). A `CONNECT` that gets no word from the server about its destination within 20 s is answered with a SOCKS5 failure, and an application that does not finish the SOCKS5 negotiation within 10 s is dropped.
 
-The command line of `bud-client` lives in `rose_bud::cli`, and the `rose` server binary exposes the same code as `rose bud keygen` and `rose bud client ...`. In `rose`, the server side is an inbound of type `bud` in the JSON config (see the README of `rose-server`).
+`bud-server` takes `--listen`, `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps`, `--quic-advice`, `--no-udp` and `--no-zero-rtt`. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
+
+The command line of `bud-client` lives in `rose_bud::cli`, and the `rose` server binary exposes the same code as `rose bud keygen`, `rose bud pubkey` and `rose bud client ...`. In `rose`, the server side is an inbound of type `bud` in the JSON config (see the README of `rose-server`).
 
 ## End-to-end test of the binaries
 
-`tests/e2e.sh` builds `rose` and `bud-client`, starts `rose` with three Bud inbounds and drives eight clients through their SOCKS5 ports against local TCP and UDP echo servers: integrity of relayed TCP and UDP (fragments included), every congestion control, both ciphers, the routing rules, UDP switched off, and that a client with a wrong user key or server key gets not a single datagram back. It needs `python3` and takes about half a minute.
+`tests/e2e.sh` builds `rose` and `bud-client`, starts `rose` with three Bud inbounds and drives nine clients through their SOCKS5 ports against local TCP and UDP echo servers: integrity of relayed TCP and UDP (fragments included), every congestion control, both ciphers, the routing rules, UDP switched off, a first flight that the server refuses, that a client with a wrong user key or server key gets not a single datagram back and says so, and that a client goes on with a restarted server at once. It needs `python3` and takes about half a minute.
 
 ```sh
 rose-bud/tests/e2e.sh            # debug binaries
@@ -175,13 +193,11 @@ async fn client(server_public_key: ServerPublicKey, alice: UserKey) -> Result<()
     let _ = send.write_all(b"first request").await;
     let connection = connecting.established().await?;
     // When the server refused 0-RTT, streams opened before this point are gone and
-    // their requests have to be sent again.
+    // their requests have to be sent again. (`BudClient` does that by itself.)
     println!("0-RTT accepted: {}", connection.zero_rtt_accepted);
     Ok(())
 }
 ```
-
-Keys are exchanged as unpadded URL-safe base64 (`ServerKeys::secret_base64`, `ServerPublicKey::to_base64`, `UserKey::to_base64` and the matching `from_base64`).
 
 Keys are exchanged as unpadded URL-safe base64 (`ServerKeys::secret_base64`, `ServerPublicKey::to_base64`, `UserKey::to_base64` and the matching `from_base64`).
 
@@ -192,11 +208,11 @@ cargo test --manifest-path rose-bud/Cargo.toml
 cargo run --release --manifest-path rose-bud/Cargo.toml --example loopback_bench -- --mib 1024
 ```
 
-Unit tests live in `tests/unit/` (compiled into the library). The integration tests in `tests/*.rs` run real endpoints over loopback UDP: the transport tests through a relay that can drop and record datagrams, the proxy tests against TCP and UDP targets (`proxy_tcp`, `proxy_udp`, `proxy_congestion`), and `socks5_e2e` drives the two binaries through their SOCKS5 port. The example pushes data through the TCP relay with client, server and target in one process and prints the throughput.
+Unit tests live in `tests/unit/` (compiled into the library). The integration tests in `tests/*.rs` run real endpoints over loopback UDP: the transport tests through a relay that can drop and record datagrams, the proxy tests against TCP and UDP targets (`proxy_tcp`, `proxy_udp`, `proxy_congestion` on a relay that has a rate, a delay, a queue and loss, `proxy_resilience` with servers that fall silent, refuse or do not exist), and `socks5_e2e` drives the two binaries through their SOCKS5 port. Some of them measure rates and round-trip times of a debug build and want a machine that is not busy with something else. The example pushes data through the TCP relay with client, server and target in one process and prints the throughput.
 
 ## Limitations
 
-Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC, classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, port hopping, the h3 appearance. Brutal is window-based and does not limit the rate on paths with a very small round-trip time. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
+Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC, classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, port hopping, the h3 appearance. Brutal is window-based: it does not hold a rate below about nine packets per round trip (0.9 Mbit/s at 100 ms, everything on a LAN), and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
 
 ## License
 

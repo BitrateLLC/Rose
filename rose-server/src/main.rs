@@ -315,6 +315,7 @@ fn print_help() {
          \x20   rose upgrade [-v <vX.Y.Z>] [--edition full|standalone] [--force]\n\
          \x20   rose uninstall [-d <INSTALL_DIR>]\n\
          \x20   rose bud keygen\n\
+         \x20   rose bud pubkey <PRIVATE_KEY>\n\
          \x20   rose bud client --server <HOST:PORT> --server-key <KEY> --user-key <KEY> [options]\n\
          \x20   rose --version\n\
          \x20   rose --help\n\
@@ -377,13 +378,26 @@ async fn run_bud(args: Vec<String>) -> ExitCode {
 
     match cli::parse_args(args) {
         Ok(cli::Command::Help) => {
-            println!("{}", cli::usage("rose bud client", "rose bud keygen"));
+            println!(
+                "{}",
+                cli::usage("rose bud client", "rose bud keygen", "rose bud pubkey")
+            );
             ExitCode::SUCCESS
         }
         Ok(cli::Command::Keygen) => {
             print!("{}", cli::keygen());
             ExitCode::SUCCESS
         }
+        Ok(cli::Command::Pubkey(private_key)) => match cli::pubkey(&private_key) {
+            Ok(line) => {
+                print!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        },
         Ok(cli::Command::Client(options)) => match cli::run_client("rose bud", *options).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

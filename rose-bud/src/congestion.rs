@@ -1,5 +1,5 @@
-//! Congestion control for the outer connection: quinn's Cubic and BBR, and Brutal, a
-//! fixed-rate controller in the spirit of Hysteria's.
+//! Congestion control for the outer connection: quinn's Cubic, this crate's BBR
+//! ([`crate::bbr`]) and Brutal, a fixed-rate controller in the spirit of Hysteria's.
 //!
 //! # Brutal inside quinn
 //!
@@ -35,7 +35,7 @@
 //! * The acknowledged fraction is computed in bytes, not packets, because quinn reports
 //!   losses in bytes.
 
-use quinn::congestion::{BbrConfig, Controller, ControllerFactory, CubicConfig};
+use quinn::congestion::{Controller, ControllerFactory, CubicConfig};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::fmt;
@@ -56,10 +56,15 @@ const MIN_WINDOW_PACKETS: u64 = 10;
 /// The congestion control algorithm of an outer connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CongestionControl {
-    /// quinn's Cubic (RFC 8312), its default.
-    #[default]
+    /// quinn's Cubic (RFC 8312). It takes every loss for congestion and shrinks its
+    /// window, which makes it slow on paths that lose packets for other reasons.
     Cubic,
-    /// quinn's BBR, which its authors mark as experimental.
+    /// This crate's BBR ([`crate::bbr`]): it follows the measured delivery rate and
+    /// does not slow down for loss that is not congestion. The default.
+    ///
+    /// It is not quinn's BBR, which sends about twice what the path carries through
+    /// quinn's own pacer; see the module documentation of [`crate::bbr`].
+    #[default]
     Bbr,
     /// A fixed target rate with loss compensation; see the module documentation.
     Brutal,
@@ -98,9 +103,9 @@ pub fn cubic_factory() -> SharedControllerFactory {
     Arc::new(CubicConfig::default())
 }
 
-/// The factory for quinn's BBR.
+/// The factory for this crate's BBR, [`crate::bbr::Bbr`].
 pub fn bbr_factory() -> SharedControllerFactory {
-    Arc::new(BbrConfig::default())
+    Arc::new(crate::bbr::BbrFactory)
 }
 
 /// State of one connection's Brutal controller that outlives the controller itself.
@@ -317,8 +322,9 @@ impl Controller for Brutal {
             return floor;
         };
         let window = self.target_rate() as f64 * rtt.as_secs_f64() / self.ack_rate;
-        // One packet on top: quinn never fills the last packet of a window.
-        (window as u64 + self.mtu).max(floor)
+        // One packet on top: quinn never fills the last packet of a window. The
+        // conversion from a float saturates, the addition has to as well.
+        (window as u64).saturating_add(self.mtu).max(floor)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -340,7 +346,7 @@ pub fn controller_kind(connection: &quinn::Connection) -> Option<CongestionContr
     let state = connection.congestion_state().into_any();
     if state.is::<Brutal>() {
         Some(CongestionControl::Brutal)
-    } else if state.is::<quinn::congestion::Bbr>() {
+    } else if state.is::<crate::bbr::Bbr>() {
         Some(CongestionControl::Bbr)
     } else if state.is::<quinn::congestion::Cubic>() {
         Some(CongestionControl::Cubic)
