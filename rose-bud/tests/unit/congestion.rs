@@ -21,7 +21,7 @@ fn names_round_trip() {
         );
     }
     assert!("reno".parse::<CongestionControl>().is_err());
-    assert_eq!(CongestionControl::default(), CongestionControl::Cubic);
+    assert_eq!(CongestionControl::default(), CongestionControl::Bbr);
 }
 
 #[test]
@@ -209,6 +209,16 @@ fn stock_factories_build_their_controllers() {
         bbr_factory()
             .build(now, MTU)
             .into_any()
-            .is::<quinn::congestion::Bbr>()
+            .is::<crate::bbr::Bbr>()
     );
+}
+
+#[test]
+fn window_arithmetic_does_not_overflow() {
+    let now = Instant::now();
+    let (mut controller, handle) = brutal(u64::MAX, now);
+    controller.acked(now, 1200, Duration::from_secs(10));
+    assert_eq!(controller.window(), u64::MAX);
+    handle.set_rate(u64::MAX - 1);
+    assert_eq!(controller.window(), u64::MAX);
 }

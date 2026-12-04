@@ -91,6 +91,9 @@ pub struct UdpStats {
     pub dropped_unknown_flow: u64,
     /// Datagrams that could not be parsed, sent or reassembled.
     pub dropped_malformed: u64,
+    /// Packets dropped because more was waiting for the outer connection than it sends
+    /// in about 75 ms.
+    pub dropped_congested: u64,
 }
 
 macro_rules! counters {
@@ -129,7 +132,15 @@ counters!(
     dropped_oversize,
     dropped_unknown_flow,
     dropped_malformed,
+    dropped_congested,
 );
+
+impl UdpCounters {
+    /// Counts a packet that was dropped because the outer connection is congested.
+    pub(crate) fn count_congested(&self) {
+        bump(&self.dropped_congested);
+    }
+}
 
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +189,8 @@ pub(crate) struct Received {
 struct QuicFlow {
     /// `max(1200, length of the first uplink Initial datagram)`.
     up: u16,
-    /// `max(1200, length of the first downlink long-header datagram)`, once seen.
+    /// The largest of `up` and the lengths of the downlink long-header datagrams seen
+    /// so far; `None` until the first of them.
     down: Option<u16>,
 }
 
@@ -268,13 +280,23 @@ impl Reassembler {
         if count < 2 || index >= count || piece.is_empty() {
             return None;
         }
-        if self
-            .partial
-            .get(&key)
-            .is_some_and(|p| p.parts.len() != usize::from(count))
-        {
-            // The packet id was reused for another packet: the old one is lost.
-            self.remove(&key);
+        if let Some(partial) = self.partial.get(&key) {
+            if partial.parts.len() == usize::from(count)
+                && partial.parts[usize::from(index)].as_ref() == Some(&piece)
+            {
+                // A duplicate changes nothing.
+                return None;
+            }
+            if partial.parts.len() != usize::from(count)
+                || partial.parts[usize::from(index)].is_some()
+                || now.saturating_duration_since(partial.created) >= REASSEMBLY_TTL
+            {
+                // The packet id was reused for another packet: the old one is lost.
+                // That is also the case when a different piece arrives for a place
+                // that is taken, or when the pieces that are there have expired;
+                // joining old and new pieces would deliver a packet nobody sent.
+                self.remove(&key);
+            }
         }
         if !self.partial.contains_key(&key) {
             self.make_room(piece.len(), now);
@@ -290,9 +312,6 @@ impl Reassembler {
         }
         let entry = self.partial.get_mut(&key)?;
         let slot = &mut entry.parts[usize::from(index)];
-        if slot.is_some() {
-            return None;
-        }
         // Headers included, a reassembled message never needs more than this.
         if entry.bytes + piece.len() > MAX_UDP_PAYLOAD + 512 {
             self.remove(&key);
@@ -322,6 +341,10 @@ pub(crate) struct Mux {
     tx: HashMap<FlowKey, TxFlow>,
     tx_ids: HashMap<u64, FlowKey>,
     free_ids: BinaryHeap<Reverse<u64>>,
+    /// Identifiers of flows that ended, with the time from which they may be bound
+    /// again: [`MIN_REUSE_IDLE`] after their last packet. Until then a FlowAck or a
+    /// FlowReset that is still on its way would be taken for the new flow's.
+    quarantine: BinaryHeap<Reverse<(Instant, u64)>>,
     next_id: u64,
     /// Identifiers `1..=peer_table` may be bound; the peer's receive table size.
     peer_table: u64,
@@ -349,6 +372,7 @@ impl Mux {
             tx: HashMap::new(),
             tx_ids: HashMap::new(),
             free_ids: BinaryHeap::new(),
+            quarantine: BinaryHeap::new(),
             next_id: 1,
             peer_table: u64::from(peer_table),
             tx_capacity: (peer_table as usize).saturating_mul(4).max(4096),
@@ -387,10 +411,18 @@ impl Mux {
             }
         }
         self.free_ids.retain(|Reverse(id)| *id <= self.peer_table);
+        self.quarantine
+            .retain(|Reverse((_, id))| *id <= self.peer_table);
         self.next_id = self.next_id.min(self.peer_table + 1);
     }
 
-    fn allocate_id(&mut self) -> u64 {
+    fn allocate_id(&mut self, now: Instant) -> u64 {
+        while let Some(Reverse((ready, id))) = self.quarantine.peek().copied()
+            && ready <= now
+        {
+            self.quarantine.pop();
+            self.free_ids.push(Reverse(id));
+        }
         if let Some(Reverse(id)) = self.free_ids.pop() {
             return id;
         }
@@ -406,7 +438,8 @@ impl Mux {
             && flow.id != 0
         {
             self.tx_ids.remove(&flow.id);
-            self.free_ids.push(Reverse(flow.id));
+            self.quarantine
+                .push(Reverse((flow.last_used + MIN_REUSE_IDLE, flow.id)));
         }
     }
 
@@ -557,11 +590,13 @@ impl Mux {
                     return Encoded::Blocked;
                 }
                 if let Some(state) = &mut flow.quic {
-                    if direction == Direction::Down
-                        && state.down.is_none()
-                        && is_long_header(payload)
-                    {
-                        state.down = Some(baseline(payload.len()));
+                    if direction == Direction::Down && is_long_header(payload) {
+                        // The downlink starts from the uplink's baseline and only
+                        // grows: a server's first long-header datagram may be a short
+                        // one (an acknowledgement, a Retry) and says nothing about
+                        // what the path carries.
+                        let seen = baseline(payload.len());
+                        state.down = Some(state.down.unwrap_or(state.up).max(seen));
                     }
                     quic = Some(match direction {
                         Direction::Up => state.up,
@@ -573,11 +608,11 @@ impl Mux {
             None => (0, false),
         };
         let id = if id == 0 && self.tx.contains_key(key) {
-            let mut id = self.allocate_id();
+            let mut id = self.allocate_id(now);
             if id == 0 && self.peer_table > 0 {
                 self.pressure_sweep(now);
                 // The sweep never removes this flow: it was used just now.
-                id = self.allocate_id();
+                id = self.allocate_id(now);
             }
             if id != 0 {
                 self.tx_ids.insert(id, key.clone());

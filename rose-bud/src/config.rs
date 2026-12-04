@@ -60,15 +60,29 @@ pub struct BudTransport {
     pub max_concurrent_bidi_streams: u32,
     /// Unidirectional streams the peer may have open at once.
     pub max_concurrent_uni_streams: u32,
-    /// Per-stream receive window in bytes.
+    /// Per-stream receive window in bytes: what the peer may send on one stream before
+    /// the local reader has consumed any of it. It bounds the throughput of a stream at
+    /// one window per round trip.
     pub stream_receive_window: u32,
-    /// Connection-level receive window in bytes.
+    /// Connection-level receive window in bytes: what the peer may send on all streams
+    /// together that has not been consumed yet.
+    ///
+    /// Every stream whose reader stopped (a paused download, a destination that does
+    /// not take an upload) holds up to one stream window of it, and new credit is only
+    /// announced in steps of an eighth. The connection therefore carries on with
+    /// `floor(7/8 * receive_window / stream_receive_window)` such streams (seven with
+    /// the defaults) and comes to a halt for all streams with one more. It is also the
+    /// most memory one peer can make this end hold in stream data.
     pub receive_window: u32,
     /// Connection-level send buffer limit in bytes.
     pub send_window: u64,
     /// Bytes of received QUIC datagrams buffered before the oldest are dropped.
     pub datagram_receive_buffer_size: usize,
-    /// Bytes of outgoing QUIC datagrams buffered before sends are refused or dropped.
+    /// Bytes of outgoing QUIC datagrams buffered before the oldest are dropped.
+    ///
+    /// This is quinn's limit, in bytes. The UDP relay keeps far less waiting: it stops
+    /// queueing a flow's packets when what waits would take the connection more than
+    /// about 75 ms to send, and counts them in `UdpStats::dropped_congested`.
     pub datagram_send_buffer_size: usize,
     /// Whether path MTU discovery runs. The initial MTU is always [`INITIAL_MTU`].
     pub mtu_discovery: bool,
@@ -81,7 +95,8 @@ pub struct BudTransport {
 }
 
 impl BudTransport {
-    /// Defaults for a server: 100 ms initial RTT, no keep-alive.
+    /// Defaults for a server: 100 ms initial RTT, no keep-alive, an idle timeout of
+    /// 180 s, windows of 16 MiB per stream and 128 MiB per connection.
     pub fn server_default() -> Self {
         Self {
             max_idle_timeout: Duration::from_secs(180),
@@ -90,9 +105,11 @@ impl BudTransport {
             congestion: None,
             max_concurrent_bidi_streams: 1024,
             max_concurrent_uni_streams: 0,
-            stream_receive_window: 8 << 20,
-            receive_window: 20 << 20,
-            send_window: 20 << 20,
+            // The largest stream window a stream opened with 0-RTT can grow into; see
+            // `ZERO_RTT_STREAM_WINDOW_FACTOR`.
+            stream_receive_window: 16 << 20,
+            receive_window: 128 << 20,
+            send_window: 64 << 20,
             datagram_receive_buffer_size: 1_250_000,
             datagram_send_buffer_size: 1 << 20,
             mtu_discovery: true,
@@ -100,11 +117,14 @@ impl BudTransport {
         }
     }
 
-    /// Defaults for a client: quinn's initial RTT, 20 s keep-alive.
+    /// Defaults for a client: those of a server, with a 20 s keep-alive.
+    ///
+    /// The initial RTT of 100 ms decides when a first flight that got no answer is sent
+    /// again: after about 300 ms instead of the second that quinn's default of 333 ms
+    /// makes it.
     pub fn client_default() -> Self {
         Self {
             keep_alive_interval: Some(Duration::from_secs(20)),
-            initial_rtt: None,
             ..Self::server_default()
         }
     }
@@ -278,3 +298,7 @@ pub(crate) fn zero_rtt_parameters() -> Vec<u8> {
     put(0x20, u64::from(ZERO_RTT_MAX_DATAGRAM_FRAME)); // max_datagram_frame_size
     out
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/config.rs"]
+mod tests;

@@ -298,9 +298,20 @@ where `len16` is a 16-bit length and `i` a single byte.
   always empty.
 * **Version negotiation.** There is one version. Version Negotiation packets are
   neither sent nor acted upon.
-* **Stateless reset.** Servers never send one. Clients keep QUIC's behaviour of
-  recognising one, but will not receive any; a client learns that a server lost its
-  state through its idle timeout (clients SHOULD send keep-alives).
+* **Stateless reset.** Servers never send one, and clients never send one either
+  (section 8.2). A client therefore cannot be told that a server lost its state, and
+  QUIC's idle timeout does not tell it: the timer is restarted by what the client
+  itself sends, keep-alives included. A client SHOULD give a connection up when it
+  keeps sending and receives nothing at all. This implementation does so after 15
+  seconds (`dead_peer_timeout`), measured from the first datagram that nothing was
+  received after, and opens a new connection for the next request. A server that is
+  shut down in an orderly way closes its connections with CONNECTION_CLOSE, which a
+  client acts on at once. What a client sees of a server that went away:
+
+  | The server | A client with traffic | An idle client |
+  |---|---|---|
+  | was shut down in an orderly way | at once | at once |
+  | was killed, lost its state or changed address | 15 s after it last heard of it | its next keep-alive (15 to 25 s) plus 15 s |
 * **ECN.** Senders MUST NOT set ECN codepoints in the IP header.
 
 ### 5.7 Transport parameters and 0-RTT
@@ -332,7 +343,11 @@ refuses a larger `stream_receive_window`.)
 
 A server that refuses 0-RTT (flag bit 0 clear) cannot open 0-RTT packets and discards
 them; the client then discards the state of everything it sent before the handshake
-completed and its application re-sends it.
+completed, and what it sent has to be sent again. The proxy client of this
+implementation does that itself: it keeps what was written to streams of the first
+flight (at most the 1048576 bytes of `initial_max_data`) and the first datagrams
+until the server's verdict is known, and after a refusal opens the streams again and
+brings them to the same state, without the application noticing.
 
 0-RTT data is not forward secret, and its replay protection is that of section 9.
 
@@ -453,6 +468,19 @@ A client drops every datagram whose source is not the server address it connecte
 and long-header packets whose version is not `0x42756401`, whose type is Retry, or
 whose destination connection id is not empty.
 
+A client is as silent as a server towards anything that is not its connection:
+
+* Once the handshake completed (the finish byte of section 4.6 was read), a client
+  MUST drop every Initial packet. The server sends none from then on, so what arrives
+  is a replay or made up.
+* Once its connection ended, for whatever reason, a client MUST drop every datagram
+  for as long as it keeps the socket open, and it SHOULD close the socket.
+
+Both rules exist because a QUIC endpoint answers a packet it cannot attribute to a
+connection with a stateless reset, and that answer would tell somebody who replays a
+recorded datagram of the server to the client's address that a Bud client is (or was)
+there. A client never sends a stateless reset.
+
 ## 9. Replay protection
 
 The server keeps a table of verified first flights, keyed by `e_c`, each with the
@@ -471,9 +499,23 @@ entry is forgotten, its message 1 is rejected by its timestamp.
 When the table is full, new first flights are dropped until entries expire.
 
 A server that loses the table (a restart) can be made to accept a replayed first flight
-for up to 120 seconds, and to process the 0-RTT data that came with it. The replayed
-connection can never complete its handshake. Applications that must not act on a replay
-wait for the confirmation of section 4.6 before doing anything that is not idempotent.
+for as long as its timestamp is within the window, and to process the 0-RTT data that
+came with it. That is up to 240 seconds after the flight was first sent: a client whose
+clock is 120 seconds ahead sends a flight that stays acceptable for 240 seconds. The
+replayed connection can never complete its handshake. Applications that must not act on
+a replay wait for the confirmation of section 4.6 before doing anything that is not
+idempotent.
+
+The proxy layer of this implementation does not wait with everything: to save the
+round trip, a server dials the destination of a TCP relay request (section 14) as soon
+as the request arrives, and sends what the destination says first back at once. The
+bytes the client sent on the stream wait for the confirmation, and so does all relayed
+UDP (section 15). Whoever replays a first flight within the exposure above therefore makes
+the server look a name up and connect to a destination once more; the destination sees
+a connection that sends nothing and is closed when the confirmation fails to arrive
+(`handshake_timeout`, 10 seconds by default). The replaying party learns nothing: what
+the destination says goes out encrypted under keys it does not have, and no more of it
+than the amplification limit of section 8 allows.
 
 ## 10. Security considerations
 
@@ -496,8 +538,11 @@ wait for the confirmation of section 4.6 before doing anything that is not idemp
   users cannot read or impersonate each other.
 * **Silence has two exceptions inherited from QUIC**: a valid packet of an established
   connection arriving from a new address makes the server send a path challenge to
-  that address (connection migration); and an authenticated client is of course
-  answered.
+  that address (connection migration), in a datagram of 1200 bytes; and an
+  authenticated client is of course answered. The first means that whoever can replay
+  a recorded packet of a live connection from another address, before the server has
+  seen that packet, gets one datagram sent to that address. A duplicate of a packet
+  the server already processed gets nothing.
 * **Length and timing.** The first three datagrams of a connection are at least 1200
   bytes long, as in QUIC, and the client's first datagram is between 1200 and 1232
   bytes. The mask hides contents, not sizes or timing.
@@ -534,7 +579,7 @@ Not implemented in this crate:
 * **Replay table persistence and sharing.** The table lives in memory, per listener.
   It is not written to disk on shutdown, not shared between processes or servers, and
   there is no start-up quarantine: after a restart, first flights recorded in the last
-  120 seconds can be replayed (section 9). Deployments that run several listeners with
+  240 seconds can be replayed (section 9). Deployments that run several listeners with
   the same server key have the same exposure between listeners.
 * **Per-user quota in the replay table.** One user can fill the table (default
   capacity 262144 entries) and so keep others from connecting until entries expire.
@@ -557,7 +602,10 @@ Not implemented in the proxy layer:
 * **The passthrough lane** for QUIC short-header packets (design section 6.4). QUIC
   flows are relayed in DATAGRAM frames like any other UDP.
 * **Two-queue scheduling of datagrams by class.** All relayed UDP shares the QUIC
-  library's single datagram queue, which drops its oldest entries when full.
+  library's single datagram queue. Both ends bound it in time rather than by class
+  (section 15.6): a flow that offers more than the tunnel sends loses its own excess
+  and delays the other flows by at most the bound, but nothing gives a small flow
+  precedence over a large one.
 * **Exact pacing for Brutal, and a guard against a rate that the path cannot carry.**
   Section 17 describes what the controller does instead and where it is inaccurate.
 * **Server-measured loss for the `auto` policy.** The client decides from the loss it
@@ -567,9 +615,15 @@ Not implemented in the proxy layer:
   destination has a TCP fallback before its QUIC is blocked.
 * **TCP reset propagation.** An aborted stream closes the TCP connection on the other
   side with the socket's normal close, not with a forced RST.
-* **Transparent recovery from refused 0-RTT.** When a server refuses 0-RTT, requests
-  the client sent in its first flight are lost and the affected relays fail; the
-  client library does not replay them. Clients of such servers SHOULD disable 0-RTT.
+* **A way for a server to say that it is alive but will not answer.** A client whose
+  key, server key or clock is wrong sees exactly what a client of a server that is
+  down sees. The client of this implementation reports every failed attempt with the
+  address it tried, and with what to check when the attempt timed out
+  (`BudClient::failures`; the command line prints it).
+* **Addresses of a server beyond the one that answers.** A client given a name with
+  several addresses, or several addresses, tries them in turn: a new attempt goes to
+  the address after the one that failed last, and an address that answered is kept.
+  There is no racing of addresses and no preference by family.
 * **Keep-alive jitter per interval.** A client picks its keep-alive interval at random
   between 15 and 25 seconds once per connection.
 * **IPv6 has not been run.** The address formats are implemented and unit-tested; the
@@ -596,6 +650,13 @@ Deviations from the design document:
 * **Confirmation signal.** The design does not define when a server may consider a
   0-RTT connection "not a replay". This specification defines it as the first
   authenticated Handshake packet (section 4.6).
+* **First-flight data waits for the confirmation.** The design relies on the replay
+  table alone and lets a server act on 0-RTT data at once. Because the table does
+  not survive a restart (section 9), section 14 has the server hold the client's
+  bytes until the confirmation. The destination is dialled, and heard, at once; but
+  where the client speaks first (TLS, HTTP), its first bytes reach the destination
+  one round trip later than the design's 0-RTT promises. A request on a new
+  connection costs the application one round trip more than on a warm one, not none.
 * **Flow control credit of first-flight streams.** The design gives no value for the
   per-stream credit a client assumes before it has the server's transport parameters.
   This specification fixes it at 2097152 bytes and adds the rule of section 5.7 on
@@ -625,6 +686,23 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   "refuse" and "close" answers to an Initial packet are built outside its normal
   packet builder and do not get the padding of section 6; the filter of section 8
   exists to make them unreachable, and a closed listener passes no Initial packets on.
+* A client endpoint of the library (one without a server configuration) answers an
+  Initial packet that is not the answer to its own with a stateless reset
+  (`Endpoint::handle_first_packet`), and so does it answer any datagram once its
+  connection is gone from its tables. With an empty client connection id every
+  datagram from the server's address "matches" the one connection while that
+  connection exists, and none does afterwards. The client's filter (section 8.2)
+  drops Initial packets once the finish byte was read and everything once the
+  connection's driver has ended or the handshake was given up; the tests
+  `a_client_whose_connection_ended_is_silent` and
+  `a_proxy_client_with_a_dead_tunnel_is_silent` in `tests/silence.rs` hold it to that.
+* The library restarts its idle timer whenever it sends an ack-eliciting packet, so a
+  client that keeps sending never sees an idle timeout. The client's watchdog
+  (section 5.6) counts datagrams sent and received instead.
+* The space the library reports for outgoing datagrams
+  (`datagram_send_buffer_space`) is never the configured size, because the library
+  counts its own bookkeeping against it. The bound of section 15.6 takes the size of
+  the empty queue from a new connection.
 * The server relies on the library never answering a first Initial packet once the
   rules of section 8 passed, on `ignore` being silent, and on duplicate packet numbers
   being discarded before any other processing. The tests in `tests/silence.rs`
@@ -726,16 +804,26 @@ End of data maps as follows, in both directions:
 |---|---|
 | FIN received from the TCP peer | the sending direction of the stream is finished (FIN) |
 | stream finished by the QUIC peer | the write side of the TCP connection is shut down (FIN) |
-| read or write error on the TCP connection | RESET_STREAM and STOP_SENDING with error code `0x01`; the TCP connection is closed |
+| read or write error on the TCP connection | STOP_SENDING with error code `0x01`, and RESET_STREAM with the same code unless the sending direction of the stream is already finished; the TCP connection is closed |
 | RESET_STREAM or STOP_SENDING received | the TCP connection is closed; the other direction of the stream is reset or stopped with error code `0x01` |
 
 A relay ends when both directions have ended.
 
+A direction that was finished stays finished. A TCP peer that sent everything it had
+and closed makes later writes to it fail, and that failure MUST NOT turn into a
+RESET_STREAM of the data it sent: a reset discards what the QUIC peer has not read
+yet, which on a slow path is most of an answer.
+
 **0-RTT.** A request that arrives in the first flight may be a replay (section 9).
 A server MAY start connecting to the destination at once, but it MUST NOT send any
 byte of client data to the destination before the connection is confirmed (section
-4.6). It MAY send the response earlier. A server that never sees the confirmation
-closes the connection.
+4.6). It MAY send the response earlier, and with it what the destination sends: a
+protocol in which the server speaks first costs one round trip on a new connection,
+not two. This implementation does all of that. A server that never sees the
+confirmation closes the connection.
+
+What a client sends in its first flight therefore reaches the destination one round
+trip later than it reaches the server (section 12).
 
 A server SHOULD give up on a stream whose request is not complete 10 seconds after
 the stream was opened, answering `0x06`.
@@ -753,9 +841,12 @@ socket of the server towards the Internet. The client numbers its sessions with
 identifiers it chooses, at most 2^60 - 1; they are scoped to the connection. Everything
 a session sends leaves the server from the same local port, whatever the destination,
 and everything that arrives on that port goes back to the session, whatever the
-source (endpoint-independent mapping and filtering). A server closes a session, and
-its socket, when nothing was sent or received on it for the session idle time
-(default 60 seconds); a later packet of that session creates a new one.
+source (endpoint-independent mapping and filtering). (This implementation uses one
+socket per address family, so a session that sends to both IPv4 and IPv6 destinations
+has two ports.) A server closes a session, and its socket, when nothing was sent or
+received on it for the session idle time (default 60 seconds), when the connection
+ends, or to make room (section 15.6); a later packet of that session creates a new
+one.
 
 A **flow** is a pair of a session and a remote address. From client to server the
 address is the destination, which may be a domain name; from server to client it is
@@ -794,9 +885,15 @@ Sender:
    `bind`.
 3. When a FlowReset for the identifier arrives, the sender goes back to step 1 with
    the same identifier: full form until the next FlowAck.
-4. An identifier may be given to another flow once its flow was not used for at least
-   5 seconds. (This implementation drops flows after 60 seconds without use, earlier
-   under pressure, and reuses the lowest free identifier.)
+4. An identifier MUST NOT be given to another flow before its flow was unused for at
+   least 5 seconds, also when the flow ended earlier (its session was closed) and also
+   when no other identifier is free: a FlowAck for the old flow that is still on its
+   way would otherwise switch the new flow to the compact form before the receiver
+   has its binding, and the receiver would deliver the new flow's packets to the old
+   address. (This implementation drops flows after 60 seconds without use, earlier
+   under pressure, lets the identifier of a flow that ended rest until 5 seconds
+   after the flow's last packet, and then reuses the lowest free one. A flow that
+   finds no identifier free stays in full form.)
 
 Receiver:
 
@@ -832,17 +929,46 @@ is dropped. A message is only delivered whole: incomplete ones are dropped after
 seconds, or earlier when the receiver holds more than 64 of them or more than 4 MiB.
 A UDP payload is at most 65535 bytes.
 
+The packet id is 16 bits and wraps; at a few thousand fragmented packets per second
+it comes round within the 5 seconds. Pieces of two messages MUST NOT be joined. A
+fragment that repeats what is held for its (flow id, packet id) is ignored. One that
+contradicts it (another `count`, or other bytes for an index that is already filled),
+or that arrives for an incomplete message whose 5 seconds are over, belongs to a
+later message: the receiver discards the pieces it held and starts over with this
+fragment.
+
 ### 15.5 Server behaviour
 
-For each uplink packet the server asks its policy where the destination is and
-whether the user may send there; packets to destinations that are refused or do not
-resolve are dropped without any signal. A reply from a remote address is relayed to
-the client as a flow of the session whose socket received it.
+For the first uplink packet of a flow the server asks its policy where the
+destination is and whether the user may send there; packets to destinations that are
+refused or do not resolve are dropped without any signal. The answer holds for the
+flow: this implementation remembers it for as long as the session lives and does not
+ask again, so a change of policy, or of a name's addresses, reaches a flow when its
+session ends. When a name has several addresses the flow goes to the first one the
+server has a socket for; UDP gives no sign of an address that does not answer, so
+there is no falling back to the next. A reply from a remote address is relayed to the
+client as a flow of the session whose socket received it.
+
+Nothing is relayed before the connection is confirmed (section 4.6), and a server
+stops relaying, and closes every socket, when the connection ends.
 
 ### 15.6 Limits
 
 A sender that cannot send a packet (no room in the datagram queue, a payload above
 65535 bytes, more than 255 fragments) drops it. Nothing in the UDP relay is reliable.
+
+The datagram queue SHOULD be bounded in time, not only in bytes: a queue that holds a
+megabyte is a queue of seconds on a slow path, and one flow that offers more than the
+connection sends would add those seconds to every other flow. Both ends of this
+implementation queue a payload only while what already waits, plus the payload, can
+leave within 75 milliseconds at the rate the connection sends at (its congestion
+window per round trip), but always when nothing waits, and never less than 32 full
+datagrams. A payload that finds no room is dropped whole and counted
+(`UdpStats::dropped_congested`). The drop is at the tail: a packet that was queued is
+sent.
+
+A server relays at most 256 sessions per connection (`max_udp_sessions`). A packet for
+one session more ends the session that was idle the longest; it is not refused.
 
 ## 16. QUIC inside the tunnel
 
@@ -887,9 +1013,12 @@ blocking has lasted at least 300 seconds.
 
 ### 16.3 Packet sizes of QUIC flows
 
-Both endpoints keep, per QUIC flow and direction, a baseline `B`: the length of the
-first long-header packet seen in that direction, but at least 1200. (Until a downlink
-long-header packet was seen, the downlink baseline is the uplink one.)
+Both endpoints keep, per QUIC flow and direction, a baseline `B`. Uplink: the length
+of the first packet of the flow (the Initial that made it a QUIC flow), which is at
+least 1200. Downlink: the uplink baseline, raised to the length of every longer
+long-header packet seen in the downlink. The downlink baseline never goes down: the
+first long-header packet of a server may be a short one (a Retry, an acknowledgement
+in a Handshake packet) and says nothing about what the path carries.
 
 * A long-header packet is always relayed, in fragments if necessary.
 * A short-header packet of at most `B` bytes is always relayed, in fragments if
@@ -906,8 +1035,30 @@ inner packets fit one outer packet.
 ## 17. Congestion control
 
 Each side chooses the controller for what it sends; nothing about it is negotiated
-beyond the two rates of section 13. This implementation offers Cubic and BBR as the
-QUIC library provides them, and Brutal.
+beyond the two rates of section 13. This implementation offers the QUIC library's
+Cubic, a BBR of its own (the default on both sides) and Brutal.
+
+**BBR.** The QUIC library's pacer cannot be given a rate; it follows the congestion
+window. The library's own BBR keeps a window of two bandwidth-delay products, as the
+original does beside its pacing rate, and so sends about twice what the path carries.
+The BBR of this implementation makes the window the rate control:
+
+```
+window    = bandwidth * (gain * min_rtt + allowance) + 3 packets
+allowance = max(5 ms, min_rtt / 8) * share        0.1 <= share <= 1
+```
+
+`bandwidth` is the largest delivery rate sample of the last 10 round trips, `min_rtt`
+the smallest round-trip sample of the last 10 seconds (re-measured with a window of 4
+packets for 200 ms when it was not refreshed for that long). `gain` is 2 until the
+bandwidth stops growing by 25 % over three round trips, and then cycles through
+`1.25, 0.75, 1, 1, 1, 1, 1, 1`, one step per `min_rtt`. Loss does not lower the
+window, with one exception: a round trip that loses more than a fifth of its bytes
+halves `share` and replaces the bandwidth estimate by what was delivered in that
+round trip, when that is lower. Round trips that lose 2 % or less bring `share` back,
+a 32nd per round trip. The allowance is a standing queue of at most that time at the
+bottleneck; it is what keeps the rate from sinking below the estimate when
+acknowledgements are delayed. The first window is 32 packets.
 
 **Brutal** sends at a fixed target rate `R` and compensates loss instead of backing
 off:
@@ -921,15 +1072,23 @@ window   = max(10 packets, R * smoothed_rtt / ack_rate + 1 packet)
 or lost in those 5 seconds. Before the first round-trip sample the window is 10
 packets. ECN marks are ignored. The window is the only output: the library derives
 its pacing from the window, and the controller does not correct for that. On a path
-with a round trip of 40 ms the tests measure 85 to 95 % of `R`; where `R *
-smoothed_rtt` is below 10 packets (very short paths) the 10 packet minimum is the
-window and the rate is not limited to `R`.
+with a round trip of 40 ms the tests measure 85 to 95 % of `R`.
+
+The 10 packet minimum is the window whenever `R * smoothed_rtt / ack_rate` is below 9
+packets, and the rate is then not `R` but up to 10 packets per round trip. That is
+every path on which `R` is less than about 9 packets per round trip: 110 kB/s (0.9
+Mbit/s) at 100 ms, 550 kB/s at 20 ms, 11 MB/s at 1 ms. Brutal is not a rate limiter
+for low rates, and not one at all on a LAN or on loopback; a server-wide or per-user
+limit below that is not enforced.
 
 The target rate:
 
-* Server: the smallest non-zero value among the receive rate in the client's hello,
-  the server-wide limit and the user's limit. If all three are absent or zero, the
-  connection uses BBR instead.
+* Server: the receive rate in the client's hello, lowered to the server-wide limit
+  and to the user's limit where those are set and smaller. The limits are caps, not
+  rates: a connection whose client declared no receive rate (0) is not sent to at a
+  limit, since a limit says what a connection may get and not what the path to that
+  client carries. Such a connection uses BBR instead and is not rate limited at all.
+  A server that has to hold every user to a rate needs something else than Brutal.
 * Client: its configured upload rate, lowered to the receive rate in the server's
   settings when that is non-zero and smaller. The settings arrive with message 2;
   the first flight is sent at the configured rate.
@@ -947,12 +1106,22 @@ The target rate:
 | control operations | `0x01` FlowAck, `0x02` FlowReset |
 | FlowAck repetition | at most once per 20 ms and flow |
 | FlowReset limit | burst 16, 20 per second, 100 ms per flow |
-| flow identifier reuse | after 5 s without use |
+| flow identifier reuse | not before 5 s without use |
 | fragments per message | 2 to 255 |
 | reassembly | 5 s, 64 messages, 4 MiB |
 | UDP payload | at most 65535 bytes |
 | session idle time | 60 s (default) |
+| sessions per connection | 256 (default); the idlest makes room |
+| datagram queue | 75 ms at the current rate, at least 32 datagrams |
 | request timeout | 10 s |
+| time for the confirmation of a first flight | 10 s (default) |
+| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7) |
+| connection receive window | 128 MiB (default) |
+| idle timeout | 180 s (default, both sides; the lower one applies) |
+| client keep-alive | 15 to 25 s, drawn once per connection |
+| client gives up a silent server | after 15 s of sending without an answer (default) |
+| client handshake timeout | 10 s (default) |
+| first retransmission of a first flight | about 300 ms (initial round-trip estimate 100 ms) |
 | QUIC versions recognised | `0x00000001`, `0x6b3343cf` |
 | QUIC policy port | 443 |
 | `auto`: start, stop, minimum duration, sample | 2 %, 0.5 %, 300 s, 50 packets |

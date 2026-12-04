@@ -377,3 +377,203 @@ async fn closed_listener_stays_silent() {
     assert_eq!(stats.flights_accepted, 1, "{stats:?}");
     assert_eq!(server.accepted().len(), 1);
 }
+
+/// Everything someone on the path could send to a client from the server's address:
+/// what the server really sent (to this client and to another one), random bytes, and
+/// well-formed packets of this protocol that only the deployment key is needed for.
+fn datagrams_for_a_client(mask_key: &[u8; 16], recorded: &[&Relay], rng: &mut Lcg) -> Vec<Vec<u8>> {
+    let bud = rose_bud::BUD_VERSION;
+    let mut out = Vec::new();
+    for relay in recorded {
+        out.extend(relay.datagrams(Dir::ToClient).into_iter().take(12));
+    }
+    for len in [48, 200, 1200] {
+        out.push(rng.bytes(len));
+        out.push(spec::mask(mask_key, &rng.bytes(len)));
+    }
+    // Long headers addressed to the client's zero-length connection id, of every type.
+    for packet_type in 0..4u8 {
+        for len in [48, 200, 1200] {
+            let scid = rng.bytes(8);
+            let packet = long_packet(rng, packet_type, bud, &[], &scid, None, len);
+            out.push(spec::mask(mask_key, &packet));
+        }
+    }
+    // ... and to a connection id the client never had.
+    let (dcid, scid) = (rng.bytes(8), rng.bytes(8));
+    let packet = long_packet(rng, 0, bud, &dcid, &scid, None, 1200);
+    out.push(spec::mask(mask_key, &packet));
+    out
+}
+
+/// Sends `datagrams` to the client behind `relay` and returns how many datagrams the
+/// client sent in return.
+async fn answers_of_the_client(relay: &Relay, datagrams: &[Vec<u8>]) -> usize {
+    // Let whatever the client still has to say (a close, acknowledgements) pass first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = relay.datagrams(Dir::ToServer).len();
+    for datagram in datagrams {
+        relay.inject(datagram.clone());
+        // Slower than any rate limit on stateless resets.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relay.datagrams(Dir::ToServer).len() - before
+}
+
+/// A client endpoint has no server configuration, and quinn answers an Initial packet
+/// for a connection such an endpoint does not know with a stateless reset: a datagram
+/// that anyone who knows the deployment key could draw from a client whose connection
+/// is over, and that looks like nothing else the protocol sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_whose_connection_ended_is_silent() {
+    let server = EchoServer::start();
+    let mask_key = spec::mask_key(server.public_key.as_bytes());
+    let mut rng = Lcg(7);
+    // Another client's session, as material.
+    let (other, _other_client) = captured_session(&server, false).await;
+
+    // The client closed its connection. Its endpoint, and with it the socket, lives on
+    // for as long as the connection handle does.
+    let (relay, client) = captured_session(&server, true).await;
+    let probes = datagrams_for_a_client(&mask_key, &[&relay, &other], &mut rng);
+    assert!(probes.len() > 30);
+    assert_eq!(
+        answers_of_the_client(&relay, &probes).await,
+        0,
+        "after a close by the client\n{}",
+        relay.trace(&mask_key)
+    );
+    drop(client);
+
+    // The server closed the connection.
+    let (relay, client) = captured_session(&server, false).await;
+    let index = server.accepted().len() - 1;
+    server.connection(index).close(3u32.into(), b"go away");
+    within("close notice", client.connection.closed()).await;
+    within("client drain", client.endpoint().wait_idle()).await;
+    let probes = datagrams_for_a_client(&mask_key, &[&relay, &other], &mut rng);
+    assert_eq!(
+        answers_of_the_client(&relay, &probes).await,
+        0,
+        "after a close by the server\n{}",
+        relay.trace(&mask_key)
+    );
+    drop(client);
+
+    // The path went dark and the connection timed out.
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let relay = Relay::start(server.addr, {
+        let cut = cut.clone();
+        move |_, _, _| !cut.load(Ordering::SeqCst)
+    })
+    .await;
+    let mut config = server.client_config(relay.addr);
+    config.transport.max_idle_timeout = Duration::from_secs(1);
+    config.transport.keep_alive_interval = None;
+    let client = connect(config).await;
+    let data = pattern(2000, 3);
+    assert_eq!(echo(&client.connection, &data).await, data);
+    cut.store(true, Ordering::SeqCst);
+    let reason = within("idle timeout", client.connection.closed()).await;
+    assert!(
+        matches!(reason, quinn::ConnectionError::TimedOut),
+        "{reason:?}"
+    );
+    within("client drain", client.endpoint().wait_idle()).await;
+    let probes = datagrams_for_a_client(&mask_key, &[&relay, &other], &mut rng);
+    assert_eq!(
+        answers_of_the_client(&relay, &probes).await,
+        0,
+        "after an idle timeout\n{}",
+        relay.trace(&mask_key)
+    );
+    drop(client);
+
+    // A handshake that never got an answer.
+    let relay = Relay::start(server.addr, |dir, _, _| dir == Dir::ToClient).await;
+    let mut config = server.client_config(relay.addr);
+    config.handshake_timeout = Duration::from_millis(300);
+    let connecting = BudConnector::connect(config).await.expect("connect");
+    let connection = connecting.connection().clone();
+    assert!(connecting.established().await.is_err());
+    let probes = datagrams_for_a_client(&mask_key, &[&other], &mut rng);
+    assert_eq!(
+        answers_of_the_client(&relay, &probes).await,
+        0,
+        "after a handshake timeout\n{}",
+        relay.trace(&mask_key)
+    );
+    drop(connection);
+}
+
+/// The same for the proxy client, which keeps its dead tunnel until the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_client_with_a_dead_tunnel_is_silent() {
+    use common::proxy::ProxyServer;
+    let server = ProxyServer::start().await;
+    let mask_key = spec::mask_key(server.public_key.as_bytes());
+    let mut rng = Lcg(11);
+
+    let relay = Relay::transparent(server.addr).await;
+    let client = rose_bud::BudClient::new(server.client_config_via(relay.addr)).expect("client");
+    within("handshake", client.connect())
+        .await
+        .expect("handshake");
+    // The server ends the connection; the client holds on to the dead tunnel.
+    server.connection(0).await.close(1u32.into(), b"");
+    within("death notice", async {
+        while client.connection().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let probes = datagrams_for_a_client(&mask_key, &[&relay], &mut rng);
+    assert_eq!(
+        answers_of_the_client(&relay, &probes).await,
+        0,
+        "{}",
+        relay.trace(&mask_key)
+    );
+
+    // Closed by the client itself.
+    let relay = Relay::transparent(server.addr).await;
+    let client = rose_bud::BudClient::new(server.client_config_via(relay.addr)).expect("client");
+    within("handshake", client.connect())
+        .await
+        .expect("handshake");
+    client.close();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let probes = datagrams_for_a_client(&mask_key, &[&relay], &mut rng);
+    assert_eq!(
+        answers_of_the_client(&relay, &probes).await,
+        0,
+        "{}",
+        relay.trace(&mask_key)
+    );
+}
+
+/// On a live connection the same datagrams are ignored, Initial packets included, and
+/// do no harm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stray_datagrams_do_not_disturb_a_live_client() {
+    let server = EchoServer::start();
+    let mask_key = spec::mask_key(server.public_key.as_bytes());
+    let mut rng = Lcg(13);
+    let (other, _other_client) = captured_session(&server, false).await;
+    let (relay, client) = captured_session(&server, false).await;
+    let probes = datagrams_for_a_client(&mask_key, &[&relay, &other], &mut rng);
+    for datagram in &probes {
+        relay.inject(datagram.clone());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client.connection.close_reason().is_none());
+    let data = pattern(50_000, 9);
+    assert_eq!(echo(&client.connection, &data).await, data);
+    // What the client sent is what a client sends: nothing of it is a datagram that
+    // does not unmask to packets of its connection.
+    for datagram in relay.datagrams(Dir::ToServer) {
+        assert!(spec::unmask(&mask_key, &datagram).is_some());
+    }
+}

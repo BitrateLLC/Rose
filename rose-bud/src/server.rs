@@ -1,16 +1,18 @@
 //! The Bud proxy server: TCP relay on bidirectional streams and UDP relay on QUIC
 //! datagrams, on top of the transport's [`BudListener`].
 
+use crate::budget::DatagramBudget;
 use crate::congestion::{BrutalFactory, CongestionControl, bbr_factory, cubic_factory};
 use crate::listener::{
-    BudIncoming, BudListener, BudListenerConfig, BudUser, CongestionSelector, ServerSettings,
+    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
+    ServerSettings,
 };
 use crate::protocol::{
-    DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, Settings, Status,
-    encode_tcp_response, random_padding, read_tcp_request,
+    DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, MAX_PADDING, Settings,
+    Status, encode_tcp_response, random_padding, read_tcp_request,
 };
 use crate::quic::QuicPolicy;
-use crate::stream::{abort, relay};
+use crate::stream::relay;
 use crate::udp::{Direction, FlowKey, Mux, UdpCounters, UdpStats};
 use crate::{BudTransport, Error, Result, ServerKeys};
 use bytes::Bytes;
@@ -50,7 +52,7 @@ pub struct BudServerConfig {
     /// The users allowed to connect. [`BudUser::send_rate_limit`] caps the Brutal rate of
     /// a user's connections.
     pub users: Vec<BudUser>,
-    /// Transport tuning: idle timeout (180 s), windows (8 MiB per stream, 20 MiB per
+    /// Transport tuning: idle timeout (180 s), windows (16 MiB per stream, 128 MiB per
     /// connection), initial RTT. A congestion controller set here overrides
     /// [`BudServerConfig::congestion`] for connections that do not use Brutal.
     pub transport: BudTransport,
@@ -60,10 +62,13 @@ pub struct BudServerConfig {
     ///
     /// With [`CongestionControl::Brutal`] a connection is sent to at the receive rate
     /// its client declared, capped by [`BudServerConfig::max_send_rate`] and the user's
-    /// limit; a client that declared nothing gets the lower of those two limits, and BBR
-    /// when neither is set. With Cubic or BBR, declared rates are ignored.
+    /// limit. A client that declared nothing is served with BBR and is not rate
+    /// limited: the two limits cap declared rates, they are not targets, because a
+    /// fixed rate that the path to a client cannot carry would only be lost on the
+    /// way. With Cubic or BBR, declared rates and both limits are ignored.
     pub congestion: CongestionControl,
-    /// Upper bound in bytes per second for the Brutal rate of any connection.
+    /// Upper bound in bytes per second for the Brutal rate of any connection. Without
+    /// effect on connections that do not run Brutal.
     pub max_send_rate: Option<u64>,
     /// The server's receive rate in bytes per second, announced to clients as the cap of
     /// their Brutal rate. `0` announces nothing.
@@ -81,9 +86,11 @@ pub struct BudServerConfig {
     pub handshake_timeout: Duration,
     /// Idle time after which a UDP session (and its outbound socket) is dropped.
     pub udp_idle_timeout: Duration,
-    /// UDP sessions one connection may have at once.
+    /// UDP sessions one connection may have at once. One more evicts the session that
+    /// was idle the longest.
     pub max_udp_sessions: usize,
-    /// Responses are padded with a random number of bytes up to this.
+    /// Responses are padded with a random number of bytes up to this (at most
+    /// [`MAX_PADDING`](crate::protocol::MAX_PADDING)).
     pub response_padding: u16,
     /// Size of the transport's replay cache.
     pub replay_cache_capacity: usize,
@@ -154,12 +161,17 @@ impl BudServerConfig {
 }
 
 /// The rate a connection is sent to under Brutal: the client's declared receive rate,
-/// capped by the server-wide and the per-user limit. `None` when nothing fixes a rate.
+/// capped by the server-wide and the per-user limit. `None` when the client declared
+/// nothing: a limit says what a connection may get at most, not what its path carries,
+/// and sending at it regardless would lose on the way whatever the path cannot carry.
 pub(crate) fn brutal_send_rate(
     declared: u64,
     server_limit: Option<u64>,
     user_limit: Option<u64>,
 ) -> Option<u64> {
+    if declared == 0 {
+        return None;
+    }
     [Some(declared), server_limit, user_limit]
         .into_iter()
         .flatten()
@@ -215,6 +227,9 @@ impl<D: Dialer + 'static> BudServer<D> {
             return Err(Error::Config(
                 "max_udp_sessions and handshake_timeout must be non-zero",
             ));
+        }
+        if u64::from(config.response_padding) > MAX_PADDING {
+            return Err(Error::Config("response_padding exceeds MAX_PADDING"));
         }
         let users = config.users.clone();
         Ok(Self {
@@ -272,7 +287,7 @@ impl<D: Dialer + 'static> BudServer<D> {
         if listener.transport.congestion.is_none() {
             listener.transport.congestion = Some(match config.congestion {
                 CongestionControl::Cubic => cubic_factory(),
-                // Connections without a known rate fall back to BBR.
+                // Under Brutal, connections whose client declared no rate run BBR.
                 CongestionControl::Bbr | CongestionControl::Brutal => bbr_factory(),
             });
         }
@@ -423,11 +438,13 @@ impl<D: Dialer + 'static> BudServer<D> {
             });
         }
 
-        if let Some(task) = datagrams {
-            task.abort();
-        }
+        // The relay is shut before its task is stopped: from here on nothing may bind
+        // a socket for this connection any more, whatever is still in flight.
         if let Some(relay) = udp {
             relay.shutdown();
+        }
+        if let Some(task) = datagrams {
+            task.abort();
         }
         Ok(())
     }
@@ -477,12 +494,40 @@ impl<D: Dialer + 'static> BudServer<D> {
         {
             return;
         }
-        if !wait_confirmed(&mut confirmed).await {
-            abort(&mut send, &mut recv);
-            return;
-        }
+        // What the destination says goes to the client at once: a banner or a
+        // response that needs no request arrives one round trip after the first
+        // flight. What the client sent waits for the proof that it is no replay.
         let (reader, writer) = remote.into_split();
-        let _ = relay(send, recv, reader, writer).await;
+        let gate = async move { wait_confirmed(&mut confirmed).await };
+        let _ = relay(send, recv, reader, writer, gate).await;
+    }
+
+    /// Counters of all listeners of this server that still exist, summed.
+    pub fn stats(&self) -> BudStats {
+        let listeners: Vec<Arc<BudListener>> = self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut total = BudStats::default();
+        for stats in listeners.iter().map(|listener| listener.stats()) {
+            total.datagrams_sent += stats.datagrams_sent;
+            total.datagrams_received += stats.datagrams_received;
+            total.datagrams_dropped += stats.datagrams_dropped;
+            total.datagrams_unmaskable += stats.datagrams_unmaskable;
+            total.flights_accepted += stats.flights_accepted;
+            total.flights_malformed += stats.flights_malformed;
+            total.flights_stale += stats.flights_stale;
+            total.flights_replayed += stats.flights_replayed;
+            total.flights_unauthenticated += stats.flights_unauthenticated;
+            total.flights_overflow += stats.flights_overflow;
+            total.incoming_ignored += stats.incoming_ignored;
+            total.replay_cache_entries += stats.replay_cache_entries;
+        }
+        total
     }
 
     /// Counters of the UDP relays of all live connections, summed.
@@ -507,6 +552,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.dropped_oversize += stats.dropped_oversize;
             total.dropped_unknown_flow += stats.dropped_unknown_flow;
             total.dropped_malformed += stats.dropped_malformed;
+            total.dropped_congested += stats.dropped_congested;
         }
         total
     }
@@ -523,6 +569,29 @@ impl<D: Dialer + 'static> BudServer<D> {
                 .mux
                 .forget_received_flows();
         }
+    }
+
+    /// The number of UDP relays that still exist: those of live connections, and those
+    /// that something still holds on to after its connection ended. For tests.
+    #[doc(hidden)]
+    pub fn live_udp_relays(&self) -> usize {
+        self.live_relays().len()
+    }
+
+    /// The number of UDP sessions (outbound sockets) of all live connections. For tests.
+    #[doc(hidden)]
+    pub fn udp_sessions(&self) -> usize {
+        self.live_relays()
+            .iter()
+            .map(|relay| {
+                relay
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .len()
+            })
+            .sum()
     }
 
     fn live_relays(&self) -> Vec<Arc<UdpRelay<D>>> {
@@ -559,6 +628,8 @@ struct UdpState {
     sessions: HashMap<u64, Session>,
     /// Destinations the dialer resolved and allowed.
     routes: HashMap<FlowKey, SocketAddr>,
+    /// The connection is gone: no session may be created any more.
+    shut: bool,
 }
 
 /// The UDP relay of one connection.
@@ -569,6 +640,7 @@ struct UdpRelay<D> {
     counters: Arc<UdpCounters>,
     state: Mutex<UdpState>,
     resolves: Arc<Semaphore>,
+    budget: DatagramBudget,
     idle_timeout: Duration,
     max_sessions: usize,
     epoch: Instant,
@@ -583,6 +655,7 @@ impl<D: Dialer + 'static> UdpRelay<D> {
         idle_timeout: Duration,
         max_sessions: usize,
     ) -> Arc<Self> {
+        let budget = DatagramBudget::new(&connection);
         Arc::new(Self {
             connection,
             dialer,
@@ -592,8 +665,10 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                 mux,
                 sessions: HashMap::new(),
                 routes: HashMap::new(),
+                shut: false,
             }),
             resolves: Arc::new(Semaphore::new(MAX_CONCURRENT_RESOLVES)),
+            budget,
             idle_timeout,
             max_sessions,
             epoch: Instant::now(),
@@ -661,7 +736,12 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                 let relay = self.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    relay.resolve_and_send(key, payload).await;
+                    // A resolution that outlives the connection is abandoned.
+                    let connection = relay.connection.clone();
+                    tokio::select! {
+                        () = relay.resolve_and_send(key, payload) => {}
+                        _ = connection.closed() => {}
+                    }
                 });
             }
         }
@@ -669,7 +749,11 @@ impl<D: Dialer + 'static> UdpRelay<D> {
 
     /// Asks the dialer where `key.dest` is (and whether it is allowed), remembers the
     /// answer and sends the packet.
-    async fn resolve_and_send(self: Arc<Self>, key: FlowKey, payload: Bytes) {
+    ///
+    /// The packet goes to the first address the relay has a socket for, which also
+    /// becomes the flow's route: UDP gives no sign of an address that does not answer,
+    /// so there is nothing to fall back on.
+    async fn resolve_and_send(self: &Arc<Self>, key: FlowKey, payload: Bytes) {
         let endpoint = Endpoint::new(key.dest.address.to_string(), key.dest.port);
         let Ok(addresses) = self.dialer.resolve_udp(&self.context, &endpoint).await else {
             return;
@@ -697,7 +781,8 @@ impl<D: Dialer + 'static> UdpRelay<D> {
     }
 
     /// Looks at an uplink packet for the QUIC rules and returns the session socket that
-    /// reaches `target`, creating the session and the socket when needed.
+    /// reaches `target`, creating the session and the socket when needed. `None` once
+    /// the relay was shut down.
     fn route(
         self: &Arc<Self>,
         state: &mut UdpState,
@@ -706,6 +791,9 @@ impl<D: Dialer + 'static> UdpRelay<D> {
         payload: &[u8],
         now: Instant,
     ) -> Option<Arc<UdpSocket>> {
+        if state.shut {
+            return None;
+        }
         // Flows are tracked under the address the remote will answer from.
         let flow = FlowKey {
             session: session_id,
@@ -715,7 +803,15 @@ impl<D: Dialer + 'static> UdpRelay<D> {
 
         if !state.sessions.contains_key(&session_id) {
             if state.sessions.len() >= self.max_sessions {
-                return None;
+                // Room is made by the session that was idle the longest. Refusing the
+                // new one instead would leave a client that opens sessions quickly
+                // (one per DNS query, say) without UDP until the old ones time out.
+                let oldest = state
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, session)| session.last_active.load(Ordering::Relaxed))
+                    .map(|(id, _)| *id)?;
+                Self::end_session(state, oldest);
             }
             state.sessions.insert(
                 session_id,
@@ -755,6 +851,15 @@ impl<D: Dialer + 'static> UdpRelay<D> {
         Some(socket)
     }
 
+    /// Ends one session: its sockets, its flows and its routes.
+    fn end_session(state: &mut UdpState, id: u64) {
+        if let Some(session) = state.sessions.remove(&id) {
+            let _ = session.closed.send(true);
+        }
+        state.mux.remove_session(id);
+        state.routes.retain(|key, _| key.session != id);
+    }
+
     async fn send(&self, socket: &UdpSocket, target: SocketAddr, payload: &[u8]) {
         let sent = match socket.try_send_to(payload, target) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -767,7 +872,8 @@ impl<D: Dialer + 'static> UdpRelay<D> {
         }
     }
 
-    /// Relays what one outbound socket receives back to the client.
+    /// Relays what one outbound socket receives back to the client, until the session
+    /// ends, the connection closes or the socket fails.
     async fn receive_loop(
         self: Arc<Self>,
         session_id: u64,
@@ -777,15 +883,21 @@ impl<D: Dialer + 'static> UdpRelay<D> {
     ) {
         let mut buffer = vec![0u8; 65_535];
         let mut datagrams = Vec::new();
-        loop {
+        // Whether the session still owns this socket when the loop is left.
+        let mut orphaned = false;
+        'receive: loop {
             let received = tokio::select! {
                 received = socket.recv_from(&mut buffer) => received,
                 _ = closed.changed() => break,
+                _ = self.connection.closed() => break,
             };
             let (len, source) = match received {
                 Ok(received) => received,
                 Err(error) if is_transient(&error) => continue,
-                Err(_) => break,
+                Err(_) => {
+                    orphaned = true;
+                    break;
+                }
             };
             let Some(max_datagram) = self.connection.max_datagram_size() else {
                 break;
@@ -796,6 +908,11 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                 session: session_id,
                 dest: Destination::from(canonical_address(source)),
             };
+            // The whole packet or nothing: a part of a fragmented one is of no use.
+            if !self.budget.admits(&self.connection, len) {
+                self.counters.count_congested();
+                continue;
+            }
             self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -809,8 +926,23 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                     &mut datagrams,
                 );
             for datagram in datagrams.drain(..) {
-                if self.connection.send_datagram(datagram).is_err() {
-                    break;
+                match self.connection.send_datagram(datagram) {
+                    Ok(()) => {}
+                    Err(quinn::SendDatagramError::ConnectionLost(_)) => break 'receive,
+                    // The path MTU shrank under this packet: the next one is cut to it.
+                    Err(_) => break,
+                }
+            }
+        }
+        if orphaned {
+            // The socket is unusable but the session goes on: forget the socket, so
+            // that the next packet of the session binds a new one.
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = state.sessions.get_mut(&session_id) {
+                for slot in [&mut session.v4, &mut session.v6] {
+                    if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &socket)) {
+                        *slot = None;
+                    }
                 }
             }
         }
@@ -830,18 +962,16 @@ impl<D: Dialer + 'static> UdpRelay<D> {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            if let Some(session) = state.sessions.remove(&id) {
-                let _ = session.closed.send(true);
-            }
-            state.mux.remove_session(id);
-            state.routes.retain(|key, _| key.session != id);
+            Self::end_session(&mut state, id);
         }
         state.mux.sweep(Instant::now(), self.idle_timeout);
     }
 
-    /// Ends every session.
+    /// Ends every session, for good: a relay that was shut down binds no socket again,
+    /// whatever resolution or datagram is still in flight for it.
     fn shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shut = true;
         for (_, session) in state.sessions.drain() {
             let _ = session.closed.send(true);
         }

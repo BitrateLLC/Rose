@@ -11,9 +11,10 @@ use rose_core::address::{
 };
 use rose_core::udp::canonical_address;
 use rose_core::{Address, Destination};
-use std::io;
+use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -22,6 +23,16 @@ const METHOD_NONE: u8 = 0x00;
 const METHOD_UNACCEPTABLE: u8 = 0xff;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
+
+/// Pause after a failed `accept`. The usual cause is a lack of file descriptors, which
+/// does not go away by trying again at once.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+/// How long a client gets to send its method list and its request.
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server gets to report on a destination before `CONNECT` is answered
+/// with a failure. It is longer than the 10 s a server spends on a destination by
+/// default, so that the server's own verdict arrives first when there is one.
+const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(20);
 
 const REPLY_OK: u8 = 0x00;
 const REPLY_FAILURE: u8 = 0x01;
@@ -38,9 +49,12 @@ pub struct Socks5Options {
     /// Answer `CONNECT` with success before the server reported on the destination.
     ///
     /// This saves the application one round trip per connection: its first bytes (a
-    /// TLS ClientHello, an HTTP request) leave right behind the request, on a new
-    /// tunnel even in the first datagram. The price is that a destination that cannot
-    /// be reached shows as a closed connection instead of a SOCKS5 error reply.
+    /// TLS ClientHello, an HTTP request) leave right behind the request instead of
+    /// waiting for the server's response. They do not share the first datagram of a
+    /// new tunnel with the handshake, though: the request has left by the time the
+    /// application reads the reply and sends them. The price is that a destination
+    /// that cannot be reached shows as a closed connection instead of a SOCKS5 error
+    /// reply.
     pub fast_open: bool,
 }
 
@@ -65,13 +79,31 @@ async fn reply(stream: &mut TcpStream, code: u8, bound: SocketAddr) -> io::Resul
 const UNSPECIFIED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// Accepts SOCKS5 clients on `listener` forever and relays them through `client`.
+///
+/// A failing `accept` does not end the server: the process running out of file
+/// descriptors, or a connection that was reset while it waited in the backlog, are
+/// conditions that pass. The first error of a series is reported on standard error.
 pub async fn serve_socks5(
     client: BudClient,
     listener: TcpListener,
     options: Socks5Options,
 ) -> Result<()> {
+    let mut failing = false;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                if !failing {
+                    // Not `eprintln!`: a standard error that went away must not
+                    // take the server with it.
+                    let _ = writeln!(io::stderr(), "SOCKS5: accepting connections fails: {error}");
+                }
+                failing = true;
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+        failing = false;
         let client = client.clone();
         tokio::spawn(async move {
             let _ = serve_socks5_connection(client, stream, options).await;
@@ -79,15 +111,8 @@ pub async fn serve_socks5(
     }
 }
 
-/// Serves one SOCKS5 client connection.
-pub async fn serve_socks5_connection(
-    client: BudClient,
-    mut stream: TcpStream,
-    options: Socks5Options,
-) -> Result<()> {
-    let _ = stream.set_nodelay(true);
-
-    // Method negotiation.
+/// Reads the method negotiation and the request, and answers the former.
+async fn negotiate(stream: &mut TcpStream) -> Result<(u8, Destination)> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
     if head[0] != VERSION {
@@ -101,20 +126,34 @@ pub async fn serve_socks5_connection(
     }
     stream.write_all(&[VERSION, METHOD_NONE]).await?;
 
-    // Request.
     let mut request = [0u8; 3];
     stream.read_exact(&mut request).await?;
     if request[0] != VERSION {
         return Err(Error::Protocol("malformed SOCKS5 request"));
     }
-    let destination = match read_socks5_destination(&mut stream).await {
-        Ok(destination) => destination,
+    match read_socks5_destination(stream).await {
+        Ok(destination) => Ok((request[1], destination)),
         Err(error) => {
-            let _ = reply(&mut stream, REPLY_ADDRESS_UNSUPPORTED, UNSPECIFIED).await;
-            return Err(Error::Core(error));
+            let _ = reply(stream, REPLY_ADDRESS_UNSUPPORTED, UNSPECIFIED).await;
+            Err(Error::Core(error))
         }
-    };
-    match request[1] {
+    }
+}
+
+/// Serves one SOCKS5 client connection.
+pub async fn serve_socks5_connection(
+    client: BudClient,
+    mut stream: TcpStream,
+    options: Socks5Options,
+) -> Result<()> {
+    let _ = stream.set_nodelay(true);
+    // A client that connects and says nothing must not hold a descriptor forever.
+    let (command, destination) =
+        match tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate(&mut stream)).await {
+            Ok(negotiated) => negotiated?,
+            Err(_) => return Err(Error::Protocol("SOCKS5 negotiation timed out")),
+        };
+    match command {
         CMD_CONNECT => connect(client, stream, destination, options).await,
         CMD_UDP_ASSOCIATE => associate(client, stream).await,
         _ => {
@@ -137,15 +176,20 @@ async fn connect(
             return Err(error);
         }
     };
-    if !options.fast_open
-        && let Err(error) = tunnel.established().await
-    {
-        let code = match &error {
-            Error::Status(status) => reply_code(*status),
-            _ => REPLY_FAILURE,
-        };
-        let _ = reply(&mut stream, code, UNSPECIFIED).await;
-        return Err(error);
+    if !options.fast_open {
+        // Bounded: a tunnel whose server is gone gives no answer at all, and the
+        // application should not wait for the tunnel to notice.
+        let established = tokio::time::timeout(ESTABLISH_TIMEOUT, tunnel.established())
+            .await
+            .unwrap_or(Err(Error::HandshakeTimeout));
+        if let Err(error) = established {
+            let code = match &error {
+                Error::Status(status) => reply_code(*status),
+                _ => REPLY_FAILURE,
+            };
+            let _ = reply(&mut stream, code, UNSPECIFIED).await;
+            return Err(error);
+        }
     }
     reply(&mut stream, REPLY_OK, UNSPECIFIED).await?;
     let (reader, writer) = stream.into_split();

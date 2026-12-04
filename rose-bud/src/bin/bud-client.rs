@@ -4,7 +4,7 @@ use rose_bud::cli::{self, Command};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let usage = cli::usage("bud-client", "bud-client keygen");
+    let usage = cli::usage("bud-client", "bud-client keygen", "bud-client pubkey");
     let options = match cli::parse_args(std::env::args().skip(1)) {
         Ok(Command::Help) => {
             println!("{usage}");
@@ -14,6 +14,16 @@ fn main() -> ExitCode {
             print!("{}", cli::keygen());
             return ExitCode::SUCCESS;
         }
+        Ok(Command::Pubkey(key)) => match cli::pubkey(&key) {
+            Ok(line) => {
+                print!("{line}");
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("bud-client: {error}");
+                return ExitCode::from(2);
+            }
+        },
         Ok(Command::Client(options)) => *options,
         Err(error) => {
             eprintln!("bud-client: {error}\n\n{usage}");

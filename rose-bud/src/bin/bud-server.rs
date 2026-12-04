@@ -15,8 +15,10 @@ Options:
   --key PRIVATE_KEY         the server's private key (base64, from `bud-client keygen`)
   --user NAME:KEY           a user and its key (base64); may be repeated
   --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret
-  --congestion NAME         cubic (default), bbr or brutal (send at the rate each client declares)
-  --max-send-mbps N         cap of the Brutal rate of any connection, in Mbit/s
+  --congestion NAME         bbr (default), cubic or brutal (send at the rate each client
+                            declares; clients that declare none get bbr)
+  --max-send-mbps N         cap of the Brutal rate of any connection, in Mbit/s (0: no cap);
+                            without effect unless --congestion is brutal
   --recv-mbps N             the server's receive rate announced to clients, in Mbit/s
   --quic-advice POLICY      advice to clients on QUIC to port 443: auto, block or tunnel
   --no-udp                  do not relay UDP
@@ -63,6 +65,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
                 let (name, secret) = value
                     .split_once(':')
                     .ok_or_else(|| format!("{flag}: expected NAME:VALUE"))?;
+                if name.is_empty() || secret.is_empty() {
+                    return Err(format!("{flag}: neither NAME nor VALUE may be empty"));
+                }
                 let key = if flag == "--user" {
                     UserKey::from_base64(secret).map_err(|_| format!("{flag}: invalid key"))?
                 } else {
@@ -70,10 +75,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
                 };
                 users.push(BudUser::new(name, key));
             }
-            "--congestion" => congestion = value()?.parse().map_err(|e| format!("{e}"))?,
-            "--max-send-mbps" => max_send = Some(parse_rate(&value()?)?),
+            "--congestion" => {
+                congestion = value()?
+                    .to_ascii_lowercase()
+                    .parse()
+                    .map_err(|e| format!("--congestion: {e}"))?
+            }
+            "--max-send-mbps" => max_send = Some(parse_rate(&value()?)?).filter(|rate| *rate > 0),
             "--recv-mbps" => recv = parse_rate(&value()?)?,
-            "--quic-advice" => advice = value()?.parse().map_err(|e| format!("{e}"))?,
+            "--quic-advice" => {
+                advice = value()?
+                    .to_ascii_lowercase()
+                    .parse()
+                    .map_err(|e| format!("--quic-advice: {e}"))?
+            }
             "--no-udp" => udp = false,
             "--no-zero-rtt" => zero_rtt = false,
             other => return Err(format!("unknown option {other}")),
@@ -82,6 +97,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
     let keys = keys.ok_or("--key is required")?;
     if users.is_empty() {
         return Err("at least one --user or --user-secret is required".into());
+    }
+    if max_send.is_some() && congestion != CongestionControl::Brutal {
+        eprintln!(
+            "bud-server: warning: --max-send-mbps has no effect with --congestion {congestion}"
+        );
     }
     Ok(BudServerConfig::new(listen, keys, users)
         .with_congestion(congestion)
@@ -96,10 +116,37 @@ async fn run(config: BudServerConfig) -> Result<(), String> {
     let server = BudServer::new(config).map_err(|e| e.to_string())?;
     let listener = server.bind().await.map_err(|e| e.to_string())?;
     eprintln!("bud-server: listening on {}", listener.local_addr());
+    // On SIGINT and SIGTERM every connection is closed with a CONNECTION_CLOSE, so that
+    // clients open a new one at once instead of sending into the void until they give
+    // the old one up.
     server
-        .serve_listener(listener)
+        .serve_listener_until(listener, shutdown_signal())
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        let terminated = async {
+            match &mut terminate {
+                Some(terminate) => {
+                    terminate.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = terminated => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn main() -> ExitCode {

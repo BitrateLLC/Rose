@@ -564,3 +564,241 @@ async fn first_flight_streams_get_their_window_raised() {
         );
     }
 }
+
+/// A destination that reads `request` bytes, answers with `answer` pattern bytes and
+/// closes the connection, without reading what else may come.
+async fn answer_and_close(request: usize, answer: usize) -> (std::net::SocketAddr, Vec<u8>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind destination");
+    let addr = listener.local_addr().unwrap();
+    let body: Vec<u8> = pattern(64 * 1024, 3)
+        .into_iter()
+        .cycle()
+        .take(answer)
+        .collect();
+    tokio::spawn({
+        let body = body.clone();
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; request];
+                    if stream.read_exact(&mut head).await.is_ok() {
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &body).await;
+                    }
+                    // Dropped: the connection is closed in both directions.
+                });
+            }
+        }
+    });
+    (addr, body)
+}
+
+/// A destination that answered and closed has said everything: bytes the client sends
+/// afterwards have nowhere to go, but that must not cut off the answer that is still on
+/// its way to the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_survives_bytes_sent_after_the_destination_closed() {
+    const ANSWER: usize = 300 * 1024;
+    let server = ProxyServer::start().await;
+    // A round trip of 200 ms: the answer takes several of them to arrive.
+    let relay = DelayRelay::start(server.addr, Duration::from_millis(100)).await;
+    let (addr, body) = answer_and_close(4, ANSWER).await;
+    let client = BudClient::new(server.client_config_via(relay.addr)).expect("client");
+
+    let stream = client
+        .connect_tcp_with(&destination(addr), b"GET ")
+        .await
+        .expect("connect_tcp");
+    let (mut send, mut recv) = stream.into_split();
+    let writer = tokio::spawn(async move {
+        // By now the destination is gone and most of its answer is still in flight.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            if send.write_all(&[7u8; 1024]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        send
+    });
+    let mut back = Vec::new();
+    within("answer", recv.read_to_end(&mut back))
+        .await
+        .expect("the answer ends cleanly");
+    assert_eq!(back.len(), ANSWER);
+    assert_eq!(hash(&back), hash(&body));
+    drop(writer.await.expect("writer"));
+}
+
+/// The default windows, an eighth as large: what a stalled stream holds and what the
+/// connection has stay in the same proportion, and megabytes take the place of tens of
+/// megabytes.
+fn scaled_down(transport: &mut rose_bud::BudTransport) {
+    let default = rose_bud::BudTransport::server_default();
+    transport.stream_receive_window = default.stream_receive_window / 8;
+    transport.receive_window = default.receive_window / 8;
+    assert_eq!(
+        transport.stream_receive_window,
+        rose_bud::ZERO_RTT_MAX_STREAM_DATA
+    );
+}
+
+/// Streams the windows are documented to carry while their reader stopped.
+const STALLED: usize = 7;
+
+/// Waits until `counter` has not moved for half a second and returns it.
+async fn settled(counter: impl Fn() -> u64) -> u64 {
+    within("stall", async {
+        let mut last = counter();
+        let mut quiet = 0;
+        while quiet < 5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = counter();
+            quiet = if now == last { quiet + 1 } else { 0 };
+            last = now;
+        }
+        last
+    })
+    .await
+}
+
+/// The server's stream and connection windows leave room for uploads whose destination
+/// stopped reading: other streams of the tunnel keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_uploads_do_not_stop_the_other_streams() {
+    let server = ProxyServer::start_with(|config| scaled_down(&mut config.transport)).await;
+    let hanging = TcpTarget::start(TargetMode::Idle).await;
+    let counter = TcpTarget::start(TargetMode::AnswerAfterFin).await;
+    let client = BudClient::new(server.client_config()).expect("client");
+    assert!(within("handshake", client.connect()).await.is_ok());
+    let connection = client.connection().expect("connection");
+
+    // Uploads into destinations that never read: each fills its stream window (and the
+    // socket buffers behind it) and then waits.
+    let mut uploads = Vec::new();
+    for _ in 0..STALLED {
+        let stream = client
+            .connect_tcp(&hanging.destination())
+            .await
+            .expect("connect_tcp");
+        let (mut send, recv) = stream.into_split();
+        uploads.push((
+            tokio::spawn(async move {
+                let chunk = vec![5u8; 256 * 1024];
+                while send.write_all(&chunk).await.is_ok() {}
+            }),
+            recv,
+        ));
+    }
+    let stalled = settled(|| connection.stats().udp_tx.bytes).await;
+    let window = u64::from(rose_bud::ZERO_RTT_MAX_STREAM_DATA);
+    assert!(
+        stalled >= STALLED as u64 * window,
+        "only {stalled} bytes went out before the uploads stalled"
+    );
+
+    // One more stream still gets through, with more than the credit that was left.
+    let data = Lcg(9).bytes(4 << 20);
+    let answer = round_trip(&client, &counter.destination(), &data).await;
+    assert_eq!(answer, format!("received {} bytes", data.len()).as_bytes());
+    assert_eq!(hash(&counter.connection(0).received), hash(&data));
+    assert_eq!(client.connections_opened(), 1);
+    for (task, _recv) in uploads {
+        task.abort();
+    }
+}
+
+/// The same for downloads the application stopped reading, which is a matter of the
+/// client's windows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_downloads_do_not_stop_the_other_streams() {
+    let server = ProxyServer::start().await;
+    let source = TcpTarget::start(TargetMode::Source(64 << 20)).await;
+    let mut config = server.client_config();
+    scaled_down(&mut config.transport);
+    let client = BudClient::new(config).expect("client");
+    assert!(within("handshake", client.connect()).await.is_ok());
+    let connection = client.connection().expect("connection");
+
+    // Downloads nobody reads.
+    let mut paused = Vec::new();
+    for _ in 0..STALLED {
+        let mut stream = client
+            .connect_tcp(&source.destination())
+            .await
+            .expect("connect_tcp");
+        within("status", stream.established())
+            .await
+            .expect("established");
+        paused.push(stream);
+    }
+    let stalled = settled(|| connection.stats().udp_rx.bytes).await;
+    let window = u64::from(rose_bud::ZERO_RTT_MAX_STREAM_DATA);
+    assert!(
+        stalled >= STALLED as u64 * window,
+        "only {stalled} bytes arrived before the downloads stalled"
+    );
+
+    let small = TcpTarget::start(TargetMode::Source(4 << 20)).await;
+    let back = round_trip(&client, &small.destination(), b"").await;
+    assert_eq!(back.len(), 4 << 20);
+    assert_eq!(client.connections_opened(), 1);
+    drop(paused);
+}
+
+/// What the destination says first does not wait for the client to confirm its first
+/// flight: a banner is back after one round trip, not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_banner_arrives_after_one_round_trip() {
+    const ONE_WAY: Duration = Duration::from_millis(100);
+    let server = ProxyServer::start().await;
+    let relay = DelayRelay::start(server.addr, ONE_WAY).await;
+    let target = TcpTarget::start(TargetMode::GreetAndHalfClose).await;
+    let client = BudClient::new(server.client_config_via(relay.addr)).expect("client");
+
+    let started = tokio::time::Instant::now();
+    let stream = client
+        .connect_tcp(&target.destination())
+        .await
+        .expect("connect_tcp");
+    let (_send, mut recv) = stream.into_split();
+    let mut banner = [0u8; 17];
+    within("banner", recv.read_exact(&mut banner))
+        .await
+        .expect("read");
+    let elapsed = started.elapsed();
+    assert_eq!(&banner, b"hello from target");
+    // One round trip is 200 ms; waiting for the confirmation would make it 400 ms.
+    assert!(elapsed >= 2 * ONE_WAY, "{elapsed:?}");
+    assert!(elapsed < 2 * ONE_WAY + ONE_WAY * 3 / 2, "{elapsed:?}");
+}
+
+/// The destination's bytes reach the client while the client's own bytes are still
+/// held back as a possible replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_banner_arrives_while_the_first_flight_is_unconfirmed() {
+    let server = ProxyServer::start().await;
+    let target = TcpTarget::start(TargetMode::GreetAndHalfClose).await;
+    let (relay, only_first) = first_datagram_relay(&server).await;
+    let client = BudClient::new(server.client_config_via(relay.addr)).expect("client");
+
+    let stream = client
+        .connect_tcp_with(&target.destination(), b"early bytes")
+        .await
+        .expect("connect_tcp");
+    let (_send, mut recv) = stream.into_split();
+    let mut banner = Vec::new();
+    within("banner", recv.read_to_end(&mut banner))
+        .await
+        .expect("read");
+    assert_eq!(banner, b"hello from target");
+    // Nothing but the first datagram reached the server, and nothing of it went on.
+    assert_eq!(server.listener.stats().datagrams_received, 1);
+    assert!(target.connection(0).received.is_empty());
+
+    only_first.store(false, Ordering::SeqCst);
+    let seen = target.wait_for(0, |c| c.received.len() == 11).await;
+    assert_eq!(seen.received, b"early bytes");
+}

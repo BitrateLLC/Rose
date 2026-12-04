@@ -6,7 +6,7 @@ use bytes::Bytes;
 use common::proxy::*;
 use common::*;
 use rose_bud::rose_core::{Address, Destination};
-use rose_bud::{BudClient, BudUdpSession, BudUser, Error, QuicPolicy, UserKey};
+use rose_bud::{BudClient, BudUdpSession, BudUser, CongestionControl, Error, QuicPolicy, UserKey};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -203,15 +203,171 @@ async fn one_session_reaches_many_destinations_from_one_port() {
     assert_eq!(ports.len(), 2);
     assert!(ports.contains(&session_port));
 
-    // A domain name is resolved by the server; the answer names the address it came from.
-    let by_name = Destination::new(Address::Domain("localhost".into()), first.addr.port());
+    // A domain name is resolved by the server; the answer names the address it came
+    // from. (A name of the test's own: what `localhost` resolves to, and in which
+    // order, is the machine's business.)
+    server
+        .dialer
+        .resolve_udp_host("echo.test", vec![first.addr.ip()]);
+    let by_name = Destination::new(Address::Domain("echo.test".into()), first.addr.port());
     let (answer, source) = exchange(&mut session, &by_name, b"by name").await;
     assert_eq!((&answer[..], source), (&b"by name"[..], first.addr));
     assert!(server.dialer.udp_requests().contains(&(
         "alice".to_string(),
-        format!("localhost:{}", first.addr.port())
+        format!("echo.test:{}", first.addr.port())
     )));
     assert_eq!(client.connections_opened(), 1);
+}
+
+/// UDP gives no sign of an address that does not answer, so a name with several
+/// addresses is relayed to the first one the relay has a socket for, and stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_with_several_addresses_is_relayed_to_the_first() {
+    let server = ProxyServer::start().await;
+    let echo = UdpEcho::start().await;
+    let client = BudClient::new(server.client_config()).expect("client");
+    let mut session = client.udp_session();
+    // The same port on another loopback address: nobody listens there.
+    let elsewhere: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    let port = echo.addr.port();
+
+    server
+        .dialer
+        .resolve_udp_host("first.test", vec![echo.addr.ip(), elsewhere]);
+    let name = Destination::new(Address::Domain("first.test".into()), port);
+    for round in 0..3u8 {
+        let (answer, source) = exchange(&mut session, &name, &[round]).await;
+        assert_eq!((&answer[..], source), (&[round][..], echo.addr));
+    }
+    // One resolution: the route is remembered.
+    let resolutions = server
+        .dialer
+        .udp_requests()
+        .iter()
+        .filter(|(_, destination)| destination.starts_with("first.test:"))
+        .count();
+    assert_eq!(resolutions, 1);
+
+    // The other way round the packets go where nobody answers; the relay does not
+    // guess.
+    server
+        .dialer
+        .resolve_udp_host("second.test", vec![elsewhere, echo.addr.ip()]);
+    let name = Destination::new(Address::Domain("second.test".into()), port);
+    let before = echo.sources().len();
+    session.send_to(b"lost", &name).await.expect("send_to");
+    assert!(
+        receive_within(&mut session, Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+    assert_eq!(echo.sources().len(), before);
+}
+
+/// A connection that closes while destinations are still being resolved used to leave
+/// the sockets those resolutions went on to bind, and the tasks reading them, behind
+/// for good: nothing was left that would ever close them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_connection_leaves_no_udp_sockets_behind() {
+    let server = ProxyServer::start().await;
+    let echo = UdpEcho::start().await;
+    assert_eq!(server.server.live_udp_relays(), 0);
+
+    // The control: a connection with sessions, closed in good order.
+    let client = BudClient::new(server.client_config()).expect("client");
+    let mut sessions: Vec<_> = (0..4).map(|_| client.udp_session()).collect();
+    for session in &mut sessions {
+        exchange(session, &echo.destination(), b"ping").await;
+    }
+    assert_eq!(server.server.live_udp_relays(), 1);
+    assert_eq!(server.server.udp_sessions(), 4);
+    client.close();
+    within("relay gone", async {
+        while server.server.live_udp_relays() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // Now with resolutions in flight when the connection closes.
+    server
+        .dialer
+        .resolve_udp_host("slow.test", vec![echo.addr.ip()]);
+    let client = BudClient::new(server.client_config()).expect("client");
+    within("handshake", client.connect())
+        .await
+        .expect("handshake");
+    server.dialer.hold_udp();
+    let sessions: Vec<_> = (0..8).map(|_| client.udp_session()).collect();
+    let name = Destination::new(Address::Domain("slow.test".into()), echo.addr.port());
+    for session in &sessions {
+        session.send_to(b"ping", &name).await.expect("send_to");
+    }
+    // All eight are being resolved.
+    within("resolutions", async {
+        while server
+            .dialer
+            .udp_requests()
+            .iter()
+            .filter(|(_, destination)| destination.starts_with("slow.test:"))
+            .count()
+            < 8
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let before = echo.sources().len();
+    client.close();
+    within("server close", server.connection(1).await.closed()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.dialer.release_udp();
+
+    within("relay gone", async {
+        while server.server.live_udp_relays() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(server.server.udp_sessions(), 0);
+    // And nothing was sent on behalf of a client that is gone.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(echo.sources().len(), before);
+    drop(sessions);
+}
+
+/// One more session than a connection may have used to get no socket at all, until
+/// one of the others had been idle for a minute. Now the one that was idle the longest
+/// makes room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_session_too_many_replaces_the_idlest() {
+    let server = ProxyServer::start_with(|config| config.max_udp_sessions = 3).await;
+    let echo = UdpEcho::start().await;
+    let client = BudClient::new(server.client_config()).expect("client");
+    let mut sessions: Vec<_> = (0..3).map(|_| client.udp_session()).collect();
+    for (index, session) in sessions.iter_mut().enumerate() {
+        exchange(session, &echo.destination(), &[index as u8]).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let ports: Vec<u16> = echo.sources().iter().map(SocketAddr::port).collect();
+    assert_eq!(server.server.udp_sessions(), 3);
+    // The first session is used again: the second is now the idlest.
+    exchange(&mut sessions[0], &echo.destination(), b"again").await;
+
+    let mut fourth = client.udp_session();
+    let (answer, _) = exchange(&mut fourth, &echo.destination(), b"fourth").await;
+    assert_eq!(&answer[..], b"fourth");
+    assert_eq!(server.server.udp_sessions(), 3);
+    // The first and the third kept their sockets...
+    for index in [0usize, 2] {
+        exchange(&mut sessions[index], &echo.destination(), b"kept").await;
+        assert_eq!(echo.sources().last().unwrap().port(), ports[index]);
+    }
+    // ...the second lost its own, and gets a new one when it speaks again.
+    let (answer, _) = send_until_answered(&mut sessions[1], &echo.destination(), b"back").await;
+    assert_eq!(&answer[..], b"back");
+    assert_ne!(echo.sources().last().unwrap().port(), ports[1]);
+    assert_eq!(server.server.udp_sessions(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -544,4 +700,154 @@ async fn the_server_advice_applies_unless_the_client_decides() {
     let mut session = auto.udp_session();
     let (answer, _) = exchange(&mut session, &port_443(), &initial).await;
     assert_eq!(hash(&answer), hash(&initial));
+}
+
+/// What a small flow sees of the tunnel while another flow offers `flood` bytes per
+/// second to a direction of the tunnel that sends `RATE` (the client's when `uplink`,
+/// else the server's): the round-trip times of its packets, how many it sent, and how
+/// many payloads the sending end of that direction refused to queue.
+async fn probe_beside_a_flood(flood: u64, uplink: bool) -> (Vec<Duration>, usize, u64) {
+    const RATE: u64 = 625_000;
+    const PACKET: usize = 1000;
+    const RUN: Duration = Duration::from_secs(4);
+    let server = ProxyServer::start_with(|config| {
+        if !uplink {
+            config.congestion = CongestionControl::Brutal;
+        }
+    })
+    .await;
+    // A round trip of 50 ms.
+    let relay = DelayRelay::start(server.addr, Duration::from_millis(25)).await;
+    let echo = UdpEcho::start().await;
+    // Takes the flood and answers nothing, so that only the uplink is loaded.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind sink");
+    let sink_destination = if uplink {
+        destination(sink.local_addr().unwrap())
+    } else {
+        // Every packet comes back: the flood is the server's to send.
+        echo.destination()
+    };
+    let drain = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 2048];
+        while sink.recv_from(&mut buffer).await.is_ok() {}
+    });
+    let config = if uplink {
+        server
+            .client_config_via(relay.addr)
+            .with_congestion(CongestionControl::Brutal)
+            .with_rates(RATE, 0)
+    } else {
+        server.client_config_via(relay.addr).with_rates(0, RATE)
+    };
+    let client = BudClient::new(config).expect("client");
+    within("handshake", client.connect())
+        .await
+        .expect("handshake");
+
+    let started = tokio::time::Instant::now();
+    let flooder = tokio::spawn({
+        let (session, mut answers) = client.udp_session().split();
+        // What comes back of the flood is of no interest.
+        tokio::spawn(async move { while answers.recv_from().await.is_some() {} });
+        async move {
+            let payload = vec![9u8; PACKET];
+            let mut sent = 0u64;
+            while started.elapsed() < RUN {
+                // As many packets as the offered rate asks for by now.
+                let due = (started.elapsed().as_secs_f64() * flood as f64) as u64 / PACKET as u64;
+                while sent < due {
+                    session
+                        .send_to(&payload, &sink_destination)
+                        .await
+                        .expect("send_to");
+                    sent += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    });
+
+    let (sender, mut receiver) = client.udp_session().split();
+    let destination = echo.destination();
+    let prober = tokio::spawn(async move {
+        let mut sent = 0usize;
+        // The first second is left to the flood to fill what queue there is.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while started.elapsed() < RUN {
+            let stamp = started.elapsed().as_micros() as u64;
+            sender
+                .send_to(&stamp.to_be_bytes(), &destination)
+                .await
+                .expect("send_to");
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The session lasts as long as its sending half.
+        (sent, sender)
+    });
+    let mut times = Vec::new();
+    // Answers are waited for until a second after the last packet left.
+    while let Ok(Some((payload, _))) =
+        tokio::time::timeout_at(started + RUN + Duration::from_secs(1), receiver.recv_from()).await
+    {
+        let stamp = u64::from_be_bytes(payload[..8].try_into().expect("stamp"));
+        times.push(started.elapsed() - Duration::from_micros(stamp));
+    }
+    flooder.await.expect("flooder");
+    let (sent, _sender) = prober.await.expect("prober");
+    drain.abort();
+    times.sort();
+    let dropped = if uplink {
+        client.udp_stats().dropped_congested
+    } else {
+        server.server.udp_stats().dropped_congested
+    };
+    (times, sent, dropped)
+}
+
+/// A flow that offers more than the tunnel sends does not build a queue of seconds in
+/// front of every other flow: what waits is bounded in time, and the excess is dropped
+/// where a UDP socket would drop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_does_not_delay_the_other_flows() {
+    for uplink in [true, false] {
+        let (times, sent, dropped) = probe_beside_a_flood(940_000, uplink).await;
+        assert!(
+            dropped > 0,
+            "the flood was queued in full (uplink: {uplink})"
+        );
+        // Small packets find room where a full one does not: most of them get through.
+        assert!(
+            times.len() * 2 > sent,
+            "{} of {sent} packets came back (uplink: {uplink})",
+            times.len()
+        );
+        // 50 ms of path and at most some 75 ms of queue; without the bound the queue
+        // is more than a second long by now.
+        let p90 = times[times.len() * 9 / 10];
+        println!(
+            "beside a flood (uplink: {uplink}): median {:?}, p90 {p90:?}",
+            times[times.len() / 2]
+        );
+        assert!(
+            p90 < Duration::from_millis(250),
+            "p90 {p90:?} (uplink: {uplink})"
+        );
+    }
+}
+
+/// Below the rate of the tunnel nothing is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flow_below_the_rate_of_the_tunnel_loses_nothing() {
+    let (times, sent, dropped) = probe_beside_a_flood(440_000, true).await;
+    assert_eq!(dropped, 0);
+    assert_eq!(times.len(), sent);
+    let p90 = times[times.len() * 9 / 10];
+    println!(
+        "beside a busy flow: median {:?}, p90 {p90:?}",
+        times[times.len() / 2]
+    );
+    assert!(p90 < Duration::from_millis(150), "p90 {p90:?}");
 }
