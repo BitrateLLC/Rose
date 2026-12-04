@@ -1,0 +1,19 @@
+[package]
+name = "bud-benchtools"
+version = "0.1.0"
+edition = "2024"
+description = "Measurement tools for the proxy benchmark: TCP sink/source, UDP echo, SOCKS5 load, cold-start and UDP latency probes"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "benchtool"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

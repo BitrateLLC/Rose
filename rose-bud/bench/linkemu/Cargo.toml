@@ -1,0 +1,19 @@
+[package]
+name = "bud-linkemu"
+version = "0.1.0"
+edition = "2024"
+description = "Userspace IP link emulator (rate limit, queue, delay, loss) between two network namespaces"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "linkemu"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"

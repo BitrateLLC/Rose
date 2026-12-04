@@ -1,6 +1,7 @@
 //! Feature-gated standalone [`Inbound`] adapters for integrated QUIC/L3 and UDP protocol crates.
 
 #[cfg(any(
+    feature = "bud",
     feature = "hysteria",
     feature = "hysteria2",
     feature = "tuic",
@@ -11,6 +12,7 @@
 ))]
 use crate::{Error, Inbound, Result, ShutdownSignal};
 #[cfg(any(
+    feature = "bud",
     feature = "hysteria",
     feature = "hysteria2",
     feature = "tuic",
@@ -155,6 +157,49 @@ impl<D: rose_core::Dialer + 'static> Inbound for Hysteria2Inbound<D> {
 
     fn run<'a>(&'a self, shutdown: ShutdownSignal) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move { run_until_shutdown(shutdown, self.server.serve(), &self.tag).await })
+    }
+}
+
+#[cfg(feature = "bud")]
+pub struct BudInbound<D: rose_core::Dialer + 'static = rose_core::DefaultDialer> {
+    tag: String,
+    server: rose_bud::BudServer<D>,
+}
+
+#[cfg(feature = "bud")]
+impl<D: rose_core::Dialer + 'static> BudInbound<D> {
+    pub fn new(tag: impl Into<String>, server: rose_bud::BudServer<D>) -> Self {
+        Self {
+            tag: tag.into(),
+            server,
+        }
+    }
+
+    pub fn server(&self) -> &rose_bud::BudServer<D> {
+        &self.server
+    }
+}
+
+#[cfg(feature = "bud")]
+impl<D: rose_core::Dialer + 'static> Inbound for BudInbound<D> {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "bud"
+    }
+
+    /// Unlike the other QUIC adapters, shutdown goes through the server so that clients
+    /// are told at once: Bud has no stateless reset, and a client whose server vanished
+    /// would otherwise only notice through its idle timeout.
+    fn run<'a>(&'a self, mut shutdown: ShutdownSignal) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.server
+                .run_until(async move { shutdown.cancelled().await })
+                .await
+                .map_err(|err| Error::inbound(&self.tag, err))
+        })
     }
 }
 

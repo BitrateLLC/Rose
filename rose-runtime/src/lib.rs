@@ -11,7 +11,7 @@
 //! - [`StreamTransport`]: listener/endpoint accept loop (TCP/TLS/REALITY, WS, gRPC, XHTTP,
 //!   HTTPUpgrade, H2, QUIC, mKCP, Obfs, ShadowTLS) dispatching streams to any [`StreamProtocol`].
 //! - [`Inbound`]: top-level runnable server unit (either a [`ComposedInbound`] or a standalone
-//!   adapter such as Hysteria, Hysteria2, TUIC, MASQUE, WireGuard, or UDP relays).
+//!   adapter such as Hysteria, Hysteria2, TUIC, Bud, MASQUE, WireGuard, or UDP relays).
 //! - [`Registry`]: dynamic plugin registry to register and wire transports, upgrades, protocols,
 //!   and dialers by name.
 //! - [`RouterDialer`] & [`HookedDialer`]: pluggable ACL/routing/observability [`Dialer`]

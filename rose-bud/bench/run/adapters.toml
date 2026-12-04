@@ -1,0 +1,440 @@
+# Protocols under test.
+#
+# Each [adapter.NAME] table describes how to bring one protocol up across the
+# emulated link. The runner starts `server` inside the server namespace, then
+# `client` inside the client namespace, waits for each to be ready, points the
+# load tools at the client's local SOCKS5 port, and stops both afterwards
+# (SIGTERM, then SIGKILL; anything left in a namespace is reported as leaked).
+#
+# Keys of an adapter:
+#   description   free text
+#   kind          "proxy" (default) or "direct" (no processes, kernel TCP end to end)
+#   tcp_cc        kernel TCP congestion control set in BOTH namespaces for the
+#                 run (default "cubic"); only matters for TCP-based transports
+#   requires      binaries that must exist in <home>/bin
+#   lazy          true if the client opens its tunnel on the first request, not
+#                 at start-up; required for the `cold` test
+#   udp           false if the client's SOCKS5 inbound cannot relay UDP; the
+#                 `udp` and `udp_load` tests then refuse to run (default true)
+#   settle_s      extra seconds to wait after the client is ready
+#   socks         HOST:PORT of the client's SOCKS5 inbound
+#   vars          default values of extra template variables (override with
+#                 `bench.py run --var NAME=VALUE`)
+#   files         NAME -> content, written into the run's work directory
+#   server/client { cmd = [...], ready = "...", env = { ... } }
+#   version       { cmd = [...], regex = "..." } run once to record the version
+#   placeholder   true marks an adapter that cannot be run yet
+#
+# Readiness checks (evaluated inside the process's namespace):
+#   tcp:HOST:PORT   a TCP connect succeeds
+#   udp:PORT        a UDP socket is bound to PORT
+#   log:REGEX       the process output matches
+#   sleep:SECONDS   fixed delay
+#
+# Template variables, written ${name}:
+#   bin, work, cert, key        paths (binary dir, per-run work dir, TLS files)
+#   server_ip, client_ip        link addresses (10.77.0.2 / 10.77.0.1)
+#   server_port, socks_port     from [defaults]
+#   password                    from [defaults]
+#   rate_down_mbit, rate_up_mbit, rate_down_bps, rate_up_bps
+#                               the emulated bottleneck of this run (or
+#                               --brutal-default-mbit when the link is unlimited)
+#   rtt_ms                      round-trip time of this run
+#   plus everything in `vars` and `--var`
+
+[defaults]
+server_port = 4433
+socks_port = 1080
+password = "bench-password-0123456789"
+
+# ---------------------------------------------------------------------------
+# Baselines without any proxy: the best a TCP-based proxy can do on this leg.
+
+[adapter.direct-cubic]
+description = "No proxy: kernel TCP CUBIC end to end across the link"
+kind = "direct"
+tcp_cc = "cubic"
+
+[adapter.direct-bbr]
+description = "No proxy: kernel TCP BBR end to end across the link"
+kind = "direct"
+tcp_cc = "bbr"
+
+# ---------------------------------------------------------------------------
+# Official Hysteria 2 (apernet/hysteria release binary) on both ends.
+
+[adapter.hy2-official-bbr]
+description = "Official Hysteria 2 server and client, BBR (no bandwidth declared)"
+requires = ["hysteria"]
+lazy = true
+socks = "127.0.0.1:${socks_port}"
+vars = { fast_open = "false" }
+
+[adapter.hy2-official-bbr.version]
+cmd = ["${bin}/hysteria", "version"]
+regex = 'Version:\s+(\S+)'
+
+[adapter.hy2-official-bbr.files]
+"server.yaml" = """
+listen: ${server_ip}:${server_port}
+tls:
+  cert: ${cert}
+  key: ${key}
+auth:
+  type: password
+  password: ${password}
+"""
+"client.yaml" = """
+server: ${server_ip}:${server_port}
+auth: ${password}
+tls:
+  sni: bench.test
+  ca: ${cert}
+socks5:
+  listen: 127.0.0.1:${socks_port}
+lazy: true
+fastOpen: ${fast_open}
+"""
+
+[adapter.hy2-official-bbr.server]
+cmd = ["${bin}/hysteria", "server", "-c", "${work}/server.yaml", "--disable-update-check"]
+ready = "udp:${server_port}"
+env = { HYSTERIA_DISABLE_UPDATE_CHECK = "1" }
+
+[adapter.hy2-official-bbr.client]
+cmd = ["${bin}/hysteria", "client", "-c", "${work}/client.yaml", "--disable-update-check"]
+ready = "tcp:127.0.0.1:${socks_port}"
+env = { HYSTERIA_DISABLE_UPDATE_CHECK = "1" }
+
+[adapter.hy2-official-brutal]
+description = "Official Hysteria 2, Brutal: client declares the bottleneck rate in both directions"
+requires = ["hysteria"]
+lazy = true
+socks = "127.0.0.1:${socks_port}"
+vars = { fast_open = "false" }
+
+[adapter.hy2-official-brutal.version]
+cmd = ["${bin}/hysteria", "version"]
+regex = 'Version:\s+(\S+)'
+
+[adapter.hy2-official-brutal.files]
+# The server must not set ignoreClientBandwidth, otherwise it falls back to BBR.
+"server.yaml" = """
+listen: ${server_ip}:${server_port}
+tls:
+  cert: ${cert}
+  key: ${key}
+auth:
+  type: password
+  password: ${password}
+ignoreClientBandwidth: false
+"""
+"client.yaml" = """
+server: ${server_ip}:${server_port}
+auth: ${password}
+tls:
+  sni: bench.test
+  ca: ${cert}
+bandwidth:
+  up: ${rate_up_mbit} mbps
+  down: ${rate_down_mbit} mbps
+socks5:
+  listen: 127.0.0.1:${socks_port}
+lazy: true
+fastOpen: ${fast_open}
+"""
+
+[adapter.hy2-official-brutal.server]
+cmd = ["${bin}/hysteria", "server", "-c", "${work}/server.yaml", "--disable-update-check"]
+ready = "udp:${server_port}"
+env = { HYSTERIA_DISABLE_UPDATE_CHECK = "1" }
+
+[adapter.hy2-official-brutal.client]
+cmd = ["${bin}/hysteria", "client", "-c", "${work}/client.yaml", "--disable-update-check"]
+ready = "tcp:127.0.0.1:${socks_port}"
+env = { HYSTERIA_DISABLE_UPDATE_CHECK = "1" }
+
+# ---------------------------------------------------------------------------
+# Rose's own Hysteria 2 inbound, driven by the official Hysteria client.
+
+[adapter.rose-hy2]
+description = "Rose hysteria2 inbound (quinn default congestion control) + official Hysteria client"
+requires = ["rose", "hysteria"]
+lazy = true
+socks = "127.0.0.1:${socks_port}"
+vars = { fast_open = "false" }
+
+[adapter.rose-hy2.version]
+cmd = ["${bin}/rose", "--version"]
+regex = '(\d+\.\d+\.\d+\S*)'
+
+[adapter.rose-hy2.files]
+"server.json" = """
+{
+  "inbounds": [
+    {
+      "tag": "hy2-in",
+      "type": "hysteria2",
+      "listen": "${server_ip}",
+      "port": ${server_port},
+      "users": [ { "name": "bench", "password": "${password}" } ],
+      "tls": { "cert_path": "${cert}", "key_path": "${key}" }
+    }
+  ]
+}
+"""
+"client.yaml" = """
+server: ${server_ip}:${server_port}
+auth: ${password}
+tls:
+  sni: bench.test
+  ca: ${cert}
+socks5:
+  listen: 127.0.0.1:${socks_port}
+lazy: true
+fastOpen: ${fast_open}
+"""
+
+[adapter.rose-hy2.server]
+cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
+ready = "udp:${server_port}"
+
+[adapter.rose-hy2.client]
+cmd = ["${bin}/hysteria", "client", "-c", "${work}/client.yaml", "--disable-update-check"]
+ready = "tcp:127.0.0.1:${socks_port}"
+env = { HYSTERIA_DISABLE_UPDATE_CHECK = "1" }
+
+# ---------------------------------------------------------------------------
+# "Snell-class" TCP proxying: Rose's Snell v5 inbound with the open-source
+# opensnell client. The kernel's TCP congestion control carries the tunnel,
+# so the same adapter exists once per algorithm.
+#
+# udp = false: the opensnell client answers UDP ASSOCIATE with the address of
+# its TCP listener instead of the UDP relay socket it actually opens, so a
+# standard SOCKS5 client has nowhere to send datagrams. Snell's UDP-over-TCP
+# path therefore cannot be measured with this client.
+
+[adapter.rose-snell-cubic]
+description = "Rose Snell v5 inbound + opensnell client, kernel TCP CUBIC"
+requires = ["rose", "snell-client"]
+tcp_cc = "cubic"
+lazy = true
+udp = false
+socks = "127.0.0.1:${socks_port}"
+vars = { snell_reuse = "false" }
+
+[adapter.rose-snell-cubic.version]
+cmd = ["${bin}/rose", "--version"]
+regex = '(\d+\.\d+\.\d+\S*)'
+
+[adapter.rose-snell-cubic.files]
+"server.json" = """
+{
+  "inbounds": [
+    {
+      "tag": "snell-in",
+      "type": "snell",
+      "version": 5,
+      "listen": "${server_ip}",
+      "port": ${server_port},
+      "psk": "${password}",
+      "obfs": "none"
+    }
+  ]
+}
+"""
+"client.conf" = """
+[snell-client]
+listen = 127.0.0.1:${socks_port}
+server = ${server_ip}:${server_port}
+psk = ${password}
+obfs = off
+version = v5
+reuse = ${snell_reuse}
+"""
+
+[adapter.rose-snell-cubic.server]
+cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
+ready = "tcp:${server_ip}:${server_port}"
+
+[adapter.rose-snell-cubic.client]
+cmd = ["${bin}/snell-client", "-c", "${work}/client.conf"]
+ready = "tcp:127.0.0.1:${socks_port}"
+
+[adapter.rose-snell-bbr]
+description = "Rose Snell v5 inbound + opensnell client, kernel TCP BBR"
+requires = ["rose", "snell-client"]
+tcp_cc = "bbr"
+lazy = true
+udp = false
+socks = "127.0.0.1:${socks_port}"
+vars = { snell_reuse = "false" }
+
+[adapter.rose-snell-bbr.version]
+cmd = ["${bin}/rose", "--version"]
+regex = '(\d+\.\d+\.\d+\S*)'
+
+[adapter.rose-snell-bbr.files]
+"server.json" = """
+{
+  "inbounds": [
+    {
+      "tag": "snell-in",
+      "type": "snell",
+      "version": 5,
+      "listen": "${server_ip}",
+      "port": ${server_port},
+      "psk": "${password}",
+      "obfs": "none"
+    }
+  ]
+}
+"""
+"client.conf" = """
+[snell-client]
+listen = 127.0.0.1:${socks_port}
+server = ${server_ip}:${server_port}
+psk = ${password}
+obfs = off
+version = v5
+reuse = ${snell_reuse}
+"""
+
+[adapter.rose-snell-bbr.server]
+cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
+ready = "tcp:${server_ip}:${server_port}"
+
+[adapter.rose-snell-bbr.client]
+cmd = ["${bin}/snell-client", "-c", "${work}/client.conf"]
+ready = "tcp:127.0.0.1:${socks_port}"
+
+# ---------------------------------------------------------------------------
+# Bud: the `rose` binary with a bud inbound on the server side and the
+# `bud-client` binary (SOCKS5: TCP CONNECT and UDP ASSOCIATE) on the client
+# side. One adapter per congestion control. The client connects lazily: its
+# first request opens the tunnel and rides in the first datagram.
+#
+# The key pair below is test material for the emulated link only.
+
+[adapter.bud-cubic]
+description = "Rose bud inbound + bud-client, Cubic (quinn) in both directions"
+requires = ["rose", "bud-client"]
+lazy = true
+socks = "127.0.0.1:${socks_port}"
+# bud_extra: extra bud-client flags for a run, for example
+#   --var bud_extra=--fast-open     or     --var bud_extra=--no-zero-rtt
+vars = { bud_extra = "" }
+
+[adapter.bud-cubic.version]
+cmd = ["${bin}/rose", "--version"]
+regex = '(\d+\.\d+\.\d+\S*)'
+
+[adapter.bud-cubic.files]
+"server.json" = """
+{
+  "inbounds": [
+    {
+      "tag": "bud-in",
+      "type": "bud",
+      "listen": "${server_ip}",
+      "port": ${server_port},
+      "private_key": "yqD0I9pNspaxrVoEKgNZ2SD8IyQwIzZA-6b5jYfB0Y0",
+      "users": [ { "name": "bench", "secret": "${password}" } ],
+      "congestion": "cubic"
+    }
+  ]
+}
+"""
+
+[adapter.bud-cubic.server]
+cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
+ready = "udp:${server_port}"
+
+[adapter.bud-cubic.client]
+cmd = [
+    "/bin/sh", "-c",
+    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion cubic ${bud_extra}",
+]
+ready = "tcp:127.0.0.1:${socks_port}"
+
+[adapter.bud-bbr]
+description = "Rose bud inbound + bud-client, BBR (quinn, experimental upstream) in both directions"
+requires = ["rose", "bud-client"]
+lazy = true
+socks = "127.0.0.1:${socks_port}"
+# bud_extra: extra bud-client flags for a run, for example
+#   --var bud_extra=--fast-open     or     --var bud_extra=--no-zero-rtt
+vars = { bud_extra = "" }
+
+[adapter.bud-bbr.version]
+cmd = ["${bin}/rose", "--version"]
+regex = '(\d+\.\d+\.\d+\S*)'
+
+[adapter.bud-bbr.files]
+"server.json" = """
+{
+  "inbounds": [
+    {
+      "tag": "bud-in",
+      "type": "bud",
+      "listen": "${server_ip}",
+      "port": ${server_port},
+      "private_key": "yqD0I9pNspaxrVoEKgNZ2SD8IyQwIzZA-6b5jYfB0Y0",
+      "users": [ { "name": "bench", "secret": "${password}" } ],
+      "congestion": "bbr"
+    }
+  ]
+}
+"""
+
+[adapter.bud-bbr.server]
+cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
+ready = "udp:${server_port}"
+
+[adapter.bud-bbr.client]
+cmd = [
+    "/bin/sh", "-c",
+    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion bbr ${bud_extra}",
+]
+ready = "tcp:127.0.0.1:${socks_port}"
+
+[adapter.bud-brutal]
+description = "Rose bud inbound + bud-client, Brutal approximation: client declares the bottleneck rate in both directions"
+requires = ["rose", "bud-client"]
+lazy = true
+socks = "127.0.0.1:${socks_port}"
+# bud_extra: extra bud-client flags for a run, for example
+#   --var bud_extra=--fast-open     or     --var bud_extra=--no-zero-rtt
+vars = { bud_extra = "" }
+
+[adapter.bud-brutal.version]
+cmd = ["${bin}/rose", "--version"]
+regex = '(\d+\.\d+\.\d+\S*)'
+
+[adapter.bud-brutal.files]
+"server.json" = """
+{
+  "inbounds": [
+    {
+      "tag": "bud-in",
+      "type": "bud",
+      "listen": "${server_ip}",
+      "port": ${server_port},
+      "private_key": "yqD0I9pNspaxrVoEKgNZ2SD8IyQwIzZA-6b5jYfB0Y0",
+      "users": [ { "name": "bench", "secret": "${password}" } ],
+      "congestion": "brutal"
+    }
+  ]
+}
+"""
+
+[adapter.bud-brutal.server]
+cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
+ready = "udp:${server_port}"
+
+[adapter.bud-brutal.client]
+cmd = [
+    "/bin/sh", "-c",
+    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion brutal --up-mbps ${rate_up_mbit} --down-mbps ${rate_down_mbit} ${bud_extra}",
+]
+ready = "tcp:127.0.0.1:${socks_port}"
