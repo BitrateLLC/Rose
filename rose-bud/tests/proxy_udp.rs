@@ -443,9 +443,15 @@ async fn users_are_accounted_separately() {
         echo.sources().iter().map(SocketAddr::port).collect();
     assert_eq!(ports.len(), 2);
 
-    let traffic = server.dialer.traffic("alice");
+    let traffic = server
+        .dialer
+        .traffic_when("alice", |t| (t.udp_up, t.udp_down) == (300, 300))
+        .await;
     assert_eq!((traffic.udp_up, traffic.udp_down), (300, 300));
-    let traffic = server.dialer.traffic("bob");
+    let traffic = server
+        .dialer
+        .traffic_when("bob", |t| (t.udp_up, t.udp_down) == (100, 100))
+        .await;
     assert_eq!((traffic.udp_up, traffic.udp_down), (100, 100));
     let requests = server.dialer.udp_requests();
     assert_eq!(requests.len(), 2);

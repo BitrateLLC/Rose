@@ -395,6 +395,9 @@ async fn requests_of_a_refused_first_flight_are_sent_again() {
 
     // Several requests in one first flight, one of them still being written to when
     // the verdict arrives, one abandoned before it.
+    // A relay of its own: a `DelayRelay` answers to whoever sent last, and the client
+    // above is still alive.
+    let relay = DelayRelay::start(server.addr, Duration::from_millis(50)).await;
     let client = BudClient::new(server.client_config_via(relay.addr)).expect("client");
     let counting = TcpTarget::start(TargetMode::AnswerAfterFin).await;
     let mut finished = Vec::new();
@@ -448,6 +451,7 @@ async fn requests_of_a_refused_first_flight_are_sent_again() {
 
     // UDP: the first packet of a session travels in the first flight too.
     let udp = UdpEcho::start().await;
+    let relay = DelayRelay::start(server.addr, Duration::from_millis(50)).await;
     let client = BudClient::new(server.client_config_via(relay.addr)).expect("client");
     let mut session = client.udp_session();
     session
