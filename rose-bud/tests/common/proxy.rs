@@ -85,6 +85,23 @@ impl RecordingDialer {
         self.users.lock().unwrap().entry(user).or_default().clone()
     }
 
+    /// The traffic of `user` once `done` holds for it, or what it is after two seconds.
+    ///
+    /// The server counts a packet or a write right after handing it to the system. The
+    /// answer of an echoing destination can be back at the client before the counting
+    /// thread runs again, so a test that looks the moment it has its answer waits here
+    /// for the count instead; what it then asserts is unchanged.
+    pub async fn traffic_when(&self, user: &str, done: impl Fn(&Traffic) -> bool) -> Traffic {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let traffic = self.traffic(user);
+            if done(&traffic) || tokio::time::Instant::now() >= deadline {
+                return traffic;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     pub fn traffic(&self, user: &str) -> Traffic {
         let users = self.users.lock().unwrap();
         let Some(counters) = users.get(user) else {
