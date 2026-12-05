@@ -1027,16 +1027,25 @@ impl<D: Dialer + 'static> UdpRelay<D> {
             }
             // A few packets per turn, so that one busy socket does not keep the
             // thread from the others.
+            let mut drained = false;
             for _ in 0..RECEIVE_BATCH {
                 match self.receive_one(session_id, &socket, &last_active, &mut datagrams) {
                     Received::Relayed(pause) => self.pause(pause).await,
-                    Received::Nothing => break,
+                    Received::Nothing => {
+                        drained = true;
+                        break;
+                    }
                     Received::ConnectionLost => break 'receive,
                     Received::SocketFailed => {
                         orphaned = true;
                         break 'receive;
                     }
                 }
+            }
+            if !drained {
+                // The socket is still readable, so waiting for it would not give the
+                // turn away: the runtime only steps in after many more rounds.
+                tokio::task::yield_now().await;
             }
         }
         if orphaned {
@@ -1090,10 +1099,6 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                 self.counters.count_congested();
                 return Received::Relayed(Duration::ZERO);
             }
-            // Counted once it is on its way to the client, not when it is dropped
-            // here. The pause the dialer asks for is the caller's to wait: the buffer
-            // of the thread is held here.
-            let pause = self.dialer.record_udp(&self.context, 0, len as u64);
             self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1106,6 +1111,9 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                     Instant::now(),
                     datagrams,
                 );
+            // Nothing at all when the packet does not fit into the pieces it may be
+            // cut into.
+            let mut queued = !datagrams.is_empty();
             for datagram in datagrams.drain(..) {
                 match self.connection.send_datagram(datagram) {
                     Ok(()) => {}
@@ -1113,10 +1121,21 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                         return Received::ConnectionLost;
                     }
                     // The path MTU shrank under this packet: the next one is cut to it.
-                    Err(_) => break,
+                    Err(_) => {
+                        queued = false;
+                        break;
+                    }
                 }
             }
             datagrams.clear();
+            // Counted once all of it is on its way to the client, not when it is
+            // dropped here. The pause the dialer asks for is the caller's to wait:
+            // the buffer of the thread is held here.
+            let pause = if queued {
+                self.dialer.record_udp(&self.context, 0, len as u64)
+            } else {
+                Duration::ZERO
+            };
             Received::Relayed(pause)
         })
     }
