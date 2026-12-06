@@ -242,3 +242,307 @@ async fn hysteria2_masquerade_auth_tcp_udp_and_salamander() {
     conn.close(0u32.into(), b"done");
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn hysteria2_udp_burst_zero_loss_and_route_cache() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDialer {
+        inner: DefaultDialer,
+        resolve_calls: Arc<AtomicUsize>,
+    }
+
+    impl Dialer for CountingDialer {
+        fn connect_tcp<'a>(
+            &'a self,
+            ctx: &'a SessionContext,
+            dst: &'a Endpoint,
+        ) -> rose_core::BoxFuture<'a, rose_core::Result<tokio::net::TcpStream>> {
+            self.inner.connect_tcp(ctx, dst)
+        }
+
+        fn resolve_udp<'a>(
+            &'a self,
+            ctx: &'a SessionContext,
+            dst: &'a Endpoint,
+        ) -> rose_core::BoxFuture<'a, rose_core::Result<Vec<SocketAddr>>> {
+            self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.resolve_udp(ctx, dst)
+        }
+    }
+
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+    let dialer = CountingDialer {
+        inner: DefaultDialer::new(Some(Duration::from_secs(5))),
+        resolve_calls: Arc::clone(&resolve_calls),
+    };
+    let server = Hysteria2Server::with_dialer(
+        ServerConfig::new(
+            Endpoint::new("127.0.0.1", 0),
+            vec![Hysteria2User::new("burst-pass").with_name("alice")],
+            test_tls_config(),
+        ),
+        dialer,
+    )
+    .unwrap();
+
+    let (ep, server_addr) = server.bind_endpoint().await.unwrap();
+    let srv = server.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = srv.serve_endpoint(ep).await;
+    });
+
+    // Multi-packet UDP echo target with raised socket buffer.
+    let udp_echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    rose_core::configure_udp_socket(&udp_echo, rose_core::DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+    let udp_echo_addr = udp_echo.local_addr().unwrap();
+    let echo_task = tokio::spawn({
+        let udp_echo = Arc::clone(&udp_echo);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        }
+    });
+
+    let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    let client_cfg = build_insecure_client_config_for_test(&["h3"], transport).unwrap();
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rose_core::configure_std_udp_socket(&std_sock, rose_core::DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+    std_sock.set_nonblocking(true).unwrap();
+    let mut client_ep = QuicEndpoint::new(
+        build_endpoint_config(),
+        None,
+        std_sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
+    client_ep.set_default_client_config(client_cfg);
+
+    let conn = client_ep
+        .connect(server_addr, "hy2.example.com")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Authenticate
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&encode_h3_request(
+            "POST",
+            "/auth",
+            "hysteria",
+            &[("hysteria-auth", "burst-pass"), ("hysteria-cc-rx", "0")],
+        ))
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        let raw = recv.read_to_end(4096).await.unwrap();
+        let (status, _, _) = decode_h3_response(&raw).unwrap();
+        assert_eq!(status, 233);
+    }
+
+    // Blast 128 packets back-to-back (4x the legacy 32-permit semaphore cap).
+    const BURST: usize = 128;
+    let addr_str = udp_echo_addr.to_string();
+    for seq in 0..BURST {
+        let mut payload = vec![0xA5u8; 100];
+        payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+        let raw = encode_udp_message(&UdpMessage {
+            session_id: 99,
+            packet_id: (seq + 1) as u16,
+            frag_id: 0,
+            frag_count: 1,
+            addr: addr_str.clone(),
+            payload: Bytes::from(payload),
+        });
+        conn.send_datagram(raw).unwrap();
+    }
+
+    let mut received = HashSet::with_capacity(BURST);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while received.len() < BURST {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for burst replies: got {}/{BURST}",
+            received.len()
+        );
+        let raw = tokio::time::timeout(remaining, conn.read_datagram())
+            .await
+            .expect("burst reply timeout")
+            .expect("datagram read");
+        let msg = decode_udp_message(&raw).unwrap();
+        assert_eq!(msg.session_id, 99);
+        assert_eq!(msg.payload.len(), 100);
+        let seq = u64::from_be_bytes(msg.payload[..8].try_into().unwrap()) as usize;
+        received.insert(seq);
+    }
+
+    assert_eq!(received.len(), BURST);
+    assert_eq!(resolve_calls.load(Ordering::Relaxed), 1);
+    let drops = server.udp_drop_stats();
+    assert_eq!(drops.dispatch_dropped, 0);
+    assert_eq!(drops.send_datagram_dropped, 0);
+
+    conn.close(0u32.into(), b"done");
+    echo_task.abort();
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn hysteria2_cold_start_domain_burst_coalesces_single_flight() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowDomainDialer {
+        target: SocketAddr,
+        resolve_calls: Arc<AtomicUsize>,
+    }
+
+    impl Dialer for SlowDomainDialer {
+        fn connect_tcp<'a>(
+            &'a self,
+            _ctx: &'a SessionContext,
+            _dst: &'a Endpoint,
+        ) -> rose_core::BoxFuture<'a, rose_core::Result<tokio::net::TcpStream>> {
+            Box::pin(async { Err(rose_core::Error::PolicyDenied("unused".into())) })
+        }
+
+        fn resolve_udp<'a>(
+            &'a self,
+            _ctx: &'a SessionContext,
+            _dst: &'a Endpoint,
+        ) -> rose_core::BoxFuture<'a, rose_core::Result<Vec<SocketAddr>>> {
+            let calls = Arc::clone(&self.resolve_calls);
+            let target = self.target;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(vec![target])
+            })
+        }
+    }
+
+    let udp_echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    rose_core::configure_udp_socket(&udp_echo, rose_core::DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+    let udp_echo_addr = udp_echo.local_addr().unwrap();
+    let echo_task = tokio::spawn({
+        let udp_echo = Arc::clone(&udp_echo);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        }
+    });
+
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+    let server = Hysteria2Server::with_dialer(
+        ServerConfig::new(
+            Endpoint::new("127.0.0.1", 0),
+            vec![Hysteria2User::new("sf-pass").with_name("alice")],
+            test_tls_config(),
+        ),
+        SlowDomainDialer {
+            target: udp_echo_addr,
+            resolve_calls: Arc::clone(&resolve_calls),
+        },
+    )
+    .unwrap();
+
+    let (ep, server_addr) = server.bind_endpoint().await.unwrap();
+    let srv = server.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = srv.serve_endpoint(ep).await;
+    });
+
+    let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    let client_cfg = build_insecure_client_config_for_test(&["h3"], transport).unwrap();
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rose_core::configure_std_udp_socket(&std_sock, rose_core::DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+    std_sock.set_nonblocking(true).unwrap();
+    let mut client_ep = QuicEndpoint::new(
+        build_endpoint_config(),
+        None,
+        std_sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
+    client_ep.set_default_client_config(client_cfg);
+
+    let conn = client_ep
+        .connect(server_addr, "hy2.example.com")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Authenticate
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&encode_h3_request(
+            "POST",
+            "/auth",
+            "hysteria",
+            &[("hysteria-auth", "sf-pass"), ("hysteria-cc-rx", "0")],
+        ))
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        let raw = recv.read_to_end(4096).await.unwrap();
+        let (status, _, _) = decode_h3_response(&raw).unwrap();
+        assert_eq!(status, 233);
+    }
+
+    // Send 96 packets (> 64 semaphore permits) to the same uncached domain while DNS takes 30ms.
+    const BURST: usize = 96;
+    let domain_addr = format!("slow-echo.test:{}", udp_echo_addr.port());
+    for seq in 0..BURST {
+        let mut payload = vec![0x3Cu8; 80];
+        payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+        let raw = encode_udp_message(&UdpMessage {
+            session_id: 101,
+            packet_id: (seq + 1) as u16,
+            frag_id: 0,
+            frag_count: 1,
+            addr: domain_addr.clone(),
+            payload: Bytes::from(payload),
+        });
+        conn.send_datagram(raw).unwrap();
+    }
+
+    let mut received = HashSet::with_capacity(BURST);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while received.len() < BURST {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for single-flight replies: got {}/{BURST}",
+            received.len()
+        );
+        let raw = tokio::time::timeout(remaining, conn.read_datagram())
+            .await
+            .expect("single-flight reply timeout")
+            .expect("datagram read");
+        let msg = decode_udp_message(&raw).unwrap();
+        assert_eq!(msg.session_id, 101);
+        let seq = u64::from_be_bytes(msg.payload[..8].try_into().unwrap()) as usize;
+        received.insert(seq);
+    }
+
+    assert_eq!(received.len(), BURST);
+    assert_eq!(resolve_calls.load(Ordering::Relaxed), 1);
+    let drops = server.udp_drop_stats();
+    assert_eq!(drops.dispatch_dropped, 0);
+    assert_eq!(drops.send_datagram_dropped, 0);
+
+    conn.close(0u32.into(), b"done");
+    echo_task.abort();
+    srv_task.abort();
+}

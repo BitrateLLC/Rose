@@ -1,12 +1,15 @@
 use crate::protocol::{encode_udp_message, parse_host_port, UdpMessage};
 use bytes::Bytes;
 use rose_core::quic::quinn::Connection;
-use rose_core::{Dialer, Endpoint, SessionContext};
+use rose_core::{
+    configure_std_udp_socket, with_optional_timeout, Address, Dialer, Endpoint, SessionContext,
+    DEFAULT_UDP_SOCKET_BUFFER_SIZE,
+};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Semaphore};
@@ -16,7 +19,100 @@ const MAX_FRAGMENTS: usize = 256;
 const MAX_TOTAL_FRAGMENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REASSEMBLED_PACKET_BYTES: usize = 65_535;
 const FRAGMENT_TTL: Duration = Duration::from_secs(10);
-const MAX_CONCURRENT_DNS_DISPATCH: usize = 32;
+const MAX_CONCURRENT_DNS_DISPATCH: usize = 64;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_SEND_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_INFLIGHT_PER_DOMAIN: usize = 128;
+const MAX_INFLIGHT_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Snapshot of server-wide Hysteria 2 UDP datagram drop counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UdpDropStats {
+    /// Uncached domain packets dropped because the async DNS dispatch queue was full.
+    pub dispatch_dropped: u64,
+    /// Fragmented UDP datagrams dropped due to invalid headers or fragment cache limits.
+    pub reassemble_dropped: u64,
+    /// Downlink QUIC datagrams dropped by `Connection::send_datagram`.
+    pub send_datagram_dropped: u64,
+    /// Packets dropped because the connection reached `MAX_UDP_SESSIONS`.
+    pub session_limit_dropped: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct UdpDropCounters {
+    pub(crate) dispatch_dropped: AtomicU64,
+    pub(crate) reassemble_dropped: AtomicU64,
+    pub(crate) send_datagram_dropped: AtomicU64,
+    pub(crate) session_limit_dropped: AtomicU64,
+}
+
+impl UdpDropCounters {
+    pub(crate) fn snapshot(&self) -> UdpDropStats {
+        UdpDropStats {
+            dispatch_dropped: self.dispatch_dropped.load(Ordering::Relaxed),
+            reassemble_dropped: self.reassemble_dropped.load(Ordering::Relaxed),
+            send_datagram_dropped: self.send_datagram_dropped.load(Ordering::Relaxed),
+            session_limit_dropped: self.session_limit_dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct CachedRoute {
+    addrs: Arc<[SocketAddr]>,
+    expires_at: Instant,
+}
+
+struct PendingUdp {
+    session_id: u32,
+    payload: Bytes,
+}
+
+struct InflightDns {
+    entries: HashMap<String, Vec<PendingUdp>>,
+    total_bytes: usize,
+}
+
+impl InflightDns {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn try_enqueue(&mut self, key: &str, session_id: u32, payload: Bytes) -> Option<bool> {
+        let waiters = self.entries.get_mut(key)?;
+        let len = payload.len();
+        if waiters.len() < MAX_INFLIGHT_PER_DOMAIN
+            && self.total_bytes.saturating_add(len) <= MAX_INFLIGHT_TOTAL_BYTES
+        {
+            self.total_bytes += len;
+            waiters.push(PendingUdp {
+                session_id,
+                payload,
+            });
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    fn take(&mut self, key: &str) -> Vec<PendingUdp> {
+        let Some(list) = self.entries.remove(key) else {
+            return Vec::new();
+        };
+        let bytes: usize = list.iter().map(|p| p.payload.len()).sum();
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        list
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
 
 struct FragmentEntry {
     created_at: Instant,
@@ -64,30 +160,51 @@ struct UdpSession {
     generation: u64,
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
-    last_active: Arc<Mutex<Instant>>,
+    last_active_ms: Arc<AtomicU64>,
     shutdown: watch::Sender<bool>,
 }
 
 pub(crate) struct UdpState {
-    sessions: Mutex<HashMap<u32, UdpSession>>,
+    created_at: Instant,
+    closed: AtomicBool,
+    sessions: RwLock<HashMap<u32, UdpSession>>,
+    dns_cache: RwLock<HashMap<String, CachedRoute>>,
+    inflight_dns: Mutex<InflightDns>,
     next_generation: AtomicU64,
     fragments: Mutex<FragmentCache>,
     next_pkt_id: AtomicU16,
     dispatch_sem: Arc<Semaphore>,
+    drops: Arc<UdpDropCounters>,
 }
 
 impl UdpState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(drops: Arc<UdpDropCounters>) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            created_at: Instant::now(),
+            closed: AtomicBool::new(false),
+            sessions: RwLock::new(HashMap::new()),
+            dns_cache: RwLock::new(HashMap::new()),
+            inflight_dns: Mutex::new(InflightDns::new()),
             next_generation: AtomicU64::new(1),
             fragments: Mutex::new(FragmentCache::new()),
             next_pkt_id: AtomicU16::new(1),
             dispatch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_DISPATCH)),
+            drops,
         }
     }
 
-    pub(crate) fn handle_message<D: Dialer + 'static>(
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis() as u64
+    }
+
+    /// Processes an inbound Hysteria 2 UDP datagram message.
+    ///
+    /// Fast path: cached destinations and literal IP destinations are sent inline
+    /// (zero `tokio::spawn`, zero `dispatch_sem` contention, lock-free activity update).
+    /// Slow path: uncached domain destinations are resolved asynchronously behind a
+    /// bounded semaphore so slow DNS queries never stall the datagram reader loop.
+    pub(crate) async fn handle_message<D: Dialer + 'static>(
         self: &Arc<Self>,
         conn: &Connection,
         dialer: &Arc<D>,
@@ -98,51 +215,207 @@ impl UdpState {
         let Some((session_id, addr_str, payload)) = self.reassemble(msg) else {
             return;
         };
+
+        let ctx = SessionContext {
+            peer: Some(peer_addr),
+            user: user_name,
+        };
+
+        // Fast path 1: TTL-cached policy-validated route hit (zero heap allocation, zero spawn).
+        if let Some(addrs) = self.lookup_cached_route(&addr_str) {
+            self.send_to_resolved(session_id, conn, dialer, &ctx, &addrs, &payload)
+                .await;
+            return;
+        }
+
         let Some(dest) = parse_host_port(&addr_str) else {
             return;
         };
 
-        // Acquire dispatch permit BEFORE spawning to prevent unbounded task OOM under load.
-        let Ok(permit) = Arc::clone(&self.dispatch_sem).try_acquire_owned() else {
+        // Fast path 2: literal IP destination — policy/ACL evaluation is local (no DNS syscall).
+        if matches!(dest.address, Address::Ipv4(_) | Address::Ipv6(_)) {
+            let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
+            let Ok(addrs) =
+                with_optional_timeout(Some(DNS_RESOLVE_TIMEOUT), dialer.resolve_udp(&ctx, &endpoint))
+                    .await
+            else {
+                return;
+            };
+            let normalized: Arc<[SocketAddr]> = addrs.into_iter().map(normalize_addr).collect();
+            if normalized.is_empty() {
+                return;
+            }
+            self.insert_cached_route(addr_str, Arc::clone(&normalized));
+            self.send_to_resolved(session_id, conn, dialer, &ctx, &normalized, &payload)
+                .await;
             return;
+        }
+
+        // Slow path: uncached domain name — single-flight coalesce concurrent packets
+        // targeting the same domain during cold start, behind a bounded async DNS semaphore.
+        enum DispatchAction {
+            Done,
+            SendCached(Arc<[SocketAddr]>),
+            SpawnLeader(tokio::sync::OwnedSemaphorePermit),
+        }
+
+        let action = {
+            let mut inflight = self.inflight_dns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(enqueued) = inflight.try_enqueue(&addr_str, session_id, payload.clone()) {
+                if !enqueued {
+                    self.drops.dispatch_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                DispatchAction::Done
+            } else if let Some(addrs) = self.lookup_cached_route(&addr_str) {
+                // Re-check dns_cache after confirming no inflight entry in case a leader
+                // finished between our fast-path lookup and acquiring `inflight_dns`.
+                DispatchAction::SendCached(addrs)
+            } else if let Ok(permit) = Arc::clone(&self.dispatch_sem).try_acquire_owned() {
+                inflight.entries.insert(addr_str.clone(), Vec::new());
+                DispatchAction::SpawnLeader(permit)
+            } else {
+                self.drops.dispatch_dropped.fetch_add(1, Ordering::Relaxed);
+                DispatchAction::Done
+            }
+        };
+
+        let permit = match action {
+            DispatchAction::Done => return,
+            DispatchAction::SendCached(addrs) => {
+                self.send_to_resolved(session_id, conn, dialer, &ctx, &addrs, &payload)
+                    .await;
+                return;
+            }
+            DispatchAction::SpawnLeader(permit) => permit,
         };
 
         let state = Arc::clone(self);
         let conn = conn.clone();
         let dialer = Arc::clone(dialer);
+        let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
         tokio::spawn(async move {
             let _permit = permit;
-            let ctx = SessionContext {
-                peer: Some(peer_addr),
-                user: user_name,
+            let resolved =
+                with_optional_timeout(Some(DNS_RESOLVE_TIMEOUT), dialer.resolve_udp(&ctx, &endpoint))
+                    .await
+                    .ok()
+                    .map(|addrs| {
+                        addrs
+                            .into_iter()
+                            .map(normalize_addr)
+                            .collect::<Arc<[SocketAddr]>>()
+                    })
+                    .filter(|addrs| !addrs.is_empty());
+
+            // Populate dns_cache BEFORE removing the inflight entry so concurrent
+            // callers see either the inflight slot or the fresh cache entry.
+            if let Some(addrs) = &resolved {
+                state.insert_cached_route(addr_str.clone(), Arc::clone(addrs));
+            }
+            let followers = {
+                let mut inflight = state.inflight_dns.lock().unwrap_or_else(|e| e.into_inner());
+                inflight.take(&addr_str)
             };
-            let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
-            let Ok(addrs) = dialer.resolve_udp(&ctx, &endpoint).await else {
+
+            let Some(normalized) = resolved else {
                 return;
             };
-            for target_addr in addrs.into_iter().map(normalize_addr) {
-                let Some(socket) = state.get_or_create_socket(
-                    session_id,
-                    &conn,
-                    target_addr.is_ipv6(),
-                    Arc::clone(&dialer),
-                    ctx.clone(),
-                ) else {
-                    continue;
-                };
-                if let Ok(sent) = socket.send_to(&payload, target_addr).await {
-                    dialer.record_udp(&ctx, sent as u64, 0);
-                    break;
-                }
+            state
+                .send_to_resolved(session_id, &conn, &dialer, &ctx, &normalized, &payload)
+                .await;
+            for pending in followers {
+                state
+                    .send_to_resolved(
+                        pending.session_id,
+                        &conn,
+                        &dialer,
+                        &ctx,
+                        &normalized,
+                        &pending.payload,
+                    )
+                    .await;
             }
         });
     }
 
-    fn reassemble(&self, msg: UdpMessage) -> Option<(u32, String, Bytes)> {
-        if msg.payload.len() > MAX_REASSEMBLED_PACKET_BYTES {
-            return None;
+    fn lookup_cached_route(&self, addr_key: &str) -> Option<Arc<[SocketAddr]>> {
+        let now = Instant::now();
+        let cache = self.dns_cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.get(addr_key)?;
+        if now < entry.expires_at {
+            Some(Arc::clone(&entry.addrs))
+        } else {
+            None
         }
-        if msg.frag_count == 0 || msg.frag_id >= msg.frag_count {
+    }
+
+    fn insert_cached_route(&self, addr_key: String, addrs: Arc<[SocketAddr]>) {
+        let now = Instant::now();
+        let mut cache = self.dns_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES && !cache.contains_key(&addr_key) {
+            cache.retain(|_, v| now < v.expires_at);
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                // Evict one arbitrary entry to stay strictly bounded.
+                if let Some(evict_key) = cache.keys().next().cloned() {
+                    cache.remove(&evict_key);
+                }
+            }
+        }
+        cache.insert(
+            addr_key,
+            CachedRoute {
+                addrs,
+                expires_at: now + DNS_CACHE_TTL,
+            },
+        );
+    }
+
+    async fn send_to_resolved<D: Dialer + 'static>(
+        self: &Arc<Self>,
+        session_id: u32,
+        conn: &Connection,
+        dialer: &Arc<D>,
+        ctx: &SessionContext,
+        addrs: &[SocketAddr],
+        payload: &[u8],
+    ) {
+        for &target_addr in addrs {
+            let Some(socket) = self.get_or_create_socket(
+                session_id,
+                conn,
+                target_addr.is_ipv6(),
+                Arc::clone(dialer),
+                ctx.clone(),
+            ) else {
+                continue;
+            };
+            match socket.try_send_to(payload, target_addr) {
+                Ok(sent) => {
+                    dialer.record_udp(ctx, sent as u64, 0);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if let Ok(Ok(sent)) = tokio::time::timeout(
+                        UDP_SEND_TIMEOUT,
+                        socket.send_to(payload, target_addr),
+                    )
+                    .await
+                    {
+                        dialer.record_udp(ctx, sent as u64, 0);
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn reassemble(&self, msg: UdpMessage) -> Option<(u32, String, Bytes)> {
+        if msg.payload.len() > MAX_REASSEMBLED_PACKET_BYTES
+            || msg.frag_count == 0
+            || msg.frag_id >= msg.frag_count
+        {
+            self.drops.reassemble_dropped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         if msg.frag_count == 1 {
@@ -182,6 +455,7 @@ impl UdpState {
             if (is_new_key && cache.entries.len() >= MAX_FRAGMENTS)
                 || cache.total_bytes.saturating_add(msg.payload.len()) > MAX_TOTAL_FRAGMENT_BYTES
             {
+                self.drops.reassemble_dropped.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         }
@@ -197,10 +471,12 @@ impl UdpState {
         });
 
         if (msg.frag_id as usize) >= entry.parts.len() {
+            self.drops.reassemble_dropped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         if entry.total_bytes.saturating_add(part_len) > MAX_REASSEMBLED_PACKET_BYTES {
             cache.remove_entry(&key);
+            self.drops.reassemble_dropped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         if entry.addr.is_empty() && !msg.addr.is_empty() {
@@ -232,69 +508,95 @@ impl UdpState {
         dialer: Arc<D>,
         ctx: SessionContext,
     ) -> Option<Arc<UdpSocket>> {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let (generation, last_active, shutdown_rx) = if let Some(existing) = map.get_mut(&session_id)
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let now_ms = self.elapsed_ms();
+
+        // Hot path: shared read lock + lock-free atomic activity touch.
         {
-            *existing.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            if is_ipv6 {
-                if let Some(sock) = &existing.v6 {
+            let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&session_id) {
+                let sock = if is_ipv6 {
+                    existing.v6.as_ref()
+                } else {
+                    existing.v4.as_ref()
+                };
+                if let Some(sock) = sock {
+                    existing.last_active_ms.store(now_ms, Ordering::Relaxed);
                     return Some(Arc::clone(sock));
                 }
-            } else if let Some(sock) = &existing.v4 {
-                return Some(Arc::clone(sock));
             }
-            (
-                existing.generation,
-                Arc::clone(&existing.last_active),
-                existing.shutdown.subscribe(),
-            )
-        } else {
-            if map.len() >= MAX_UDP_SESSIONS {
-                return None;
-            }
-            let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-            let last_active = Arc::new(Mutex::new(Instant::now()));
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            map.insert(
-                session_id,
-                UdpSession {
-                    generation,
-                    v4: None,
-                    v6: None,
-                    last_active: Arc::clone(&last_active),
-                    shutdown: shutdown_tx,
-                },
-            );
-            (generation, last_active, shutdown_rx)
-        };
+        }
 
+        // Cold path: bind and tune UDP socket OUTSIDE any lock.
         let bind_addr = if is_ipv6 {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
         let std_sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+        configure_std_udp_socket(&std_sock, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
         std_sock.set_nonblocking(true).ok()?;
-        let socket = Arc::new(UdpSocket::from_std(std_sock).ok()?);
+        let new_socket = Arc::new(UdpSocket::from_std(std_sock).ok()?);
 
-        if let Some(session) = map.get_mut(&session_id) {
-            if session.generation != generation {
+        // Re-check closed state and insert under write lock; if a racing task beat us,
+        // drop the newly bound socket and reuse the existing one.
+        let (generation, last_active_ms, mut shutdown_rx) = {
+            let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
                 return None;
             }
-            if is_ipv6 {
-                session.v6 = Some(Arc::clone(&socket));
+            if let Some(existing) = map.get_mut(&session_id) {
+                existing.last_active_ms.store(now_ms, Ordering::Relaxed);
+                let slot = if is_ipv6 {
+                    &mut existing.v6
+                } else {
+                    &mut existing.v4
+                };
+                if let Some(already) = slot.as_ref() {
+                    return Some(Arc::clone(already));
+                }
+                *slot = Some(Arc::clone(&new_socket));
+                (
+                    existing.generation,
+                    Arc::clone(&existing.last_active_ms),
+                    existing.shutdown.subscribe(),
+                )
             } else {
-                session.v4 = Some(Arc::clone(&socket));
+                if map.len() >= MAX_UDP_SESSIONS {
+                    self.drops
+                        .session_limit_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                let last_active_ms = Arc::new(AtomicU64::new(now_ms));
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let (v4, v6) = if is_ipv6 {
+                    (None, Some(Arc::clone(&new_socket)))
+                } else {
+                    (Some(Arc::clone(&new_socket)), None)
+                };
+                map.insert(
+                    session_id,
+                    UdpSession {
+                        generation,
+                        v4,
+                        v6,
+                        last_active_ms: Arc::clone(&last_active_ms),
+                        shutdown: shutdown_tx,
+                    },
+                );
+                (generation, last_active_ms, shutdown_rx)
             }
-        }
-        drop(map);
+        };
 
-        let recv_sock = Arc::clone(&socket);
+        let recv_sock = Arc::clone(&new_socket);
         let conn = conn.clone();
         let state = Arc::clone(self);
-        let mut shutdown_rx = shutdown_rx;
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 65535];
+            let mut buf = vec![0u8; 65_535];
             loop {
                 let recv_res = tokio::select! {
                     res = recv_sock.recv_from(&mut buf) => res,
@@ -306,21 +608,107 @@ impl UdpState {
                     Err(err) if is_transient_udp_error(&err) => continue,
                     Err(_) => break,
                 };
-                *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                last_active_ms.store(state.elapsed_ms(), Ordering::Relaxed);
                 dialer.record_udp(&ctx, 0, n as u64);
                 let addr_str = normalize_addr(src_addr).to_string();
                 let packet_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-                send_fragmented_reply(&conn, session_id, packet_id, &addr_str, &buf[..n]);
+                state.send_fragmented_reply(&conn, session_id, packet_id, &addr_str, &buf[..n]);
             }
             state.remove_session_if_gen(session_id, generation);
         });
 
-        Some(socket)
+        Some(new_socket)
+    }
+
+    fn send_quinn_datagram(&self, conn: &Connection, raw: Bytes) -> bool {
+        let evicted = conn.datagram_send_buffer_space() < raw.len();
+        match conn.send_datagram(raw) {
+            Ok(()) => {
+                if evicted {
+                    self.drops
+                        .send_datagram_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+            Err(_) => {
+                self.drops
+                    .send_datagram_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn send_fragmented_reply(
+        &self,
+        conn: &Connection,
+        session_id: u32,
+        packet_id: u16,
+        addr: &str,
+        payload: &[u8],
+    ) {
+        let Some(max_dgram) = conn.max_datagram_size() else {
+            self.drops
+                .send_datagram_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let overhead = 8 + varint_len(addr.len()) + addr.len();
+        let Some(max_chunk) = max_dgram.checked_sub(overhead) else {
+            self.drops
+                .send_datagram_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if max_chunk == 0 {
+            self.drops
+                .send_datagram_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        if payload.len() <= max_chunk {
+            let raw = encode_udp_message(&UdpMessage {
+                session_id,
+                packet_id,
+                frag_id: 0,
+                frag_count: 1,
+                addr: addr.to_string(),
+                payload: Bytes::copy_from_slice(payload),
+            });
+            let _ = self.send_quinn_datagram(conn, raw);
+            return;
+        }
+
+        let chunks: Vec<&[u8]> = payload.chunks(max_chunk).collect();
+        let Ok(frag_count) = u8::try_from(chunks.len()) else {
+            self.drops
+                .send_datagram_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let raw = encode_udp_message(&UdpMessage {
+                session_id,
+                packet_id,
+                frag_id: idx as u8,
+                frag_count,
+                addr: addr.to_string(),
+                payload: Bytes::copy_from_slice(chunk),
+            });
+            if !self.send_quinn_datagram(conn, raw) {
+                break;
+            }
+        }
     }
 
     fn remove_session_if_gen(&self, session_id: u32, generation: u64) {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&session_id).is_some_and(|s| s.generation == generation) {
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&session_id)
+            .is_some_and(|s| s.generation == generation)
+        {
             if let Some(session) = map.remove(&session_id) {
                 let _ = session.shutdown.send(true);
             }
@@ -329,11 +717,13 @@ impl UdpState {
 
     pub(crate) fn reap_idle(&self, idle_timeout: Duration) {
         let now = Instant::now();
+        let now_ms = self.elapsed_ms();
+        let idle_ms = idle_timeout.as_millis() as u64;
         {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, session| {
-                let last = *session.last_active.lock().unwrap_or_else(|e| e.into_inner());
-                if now.duration_since(last) > idle_timeout {
+                let last_ms = session.last_active_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) > idle_ms {
                     let _ = session.shutdown.send(true);
                     false
                 } else {
@@ -345,13 +735,35 @@ impl UdpState {
             let mut cache = self.fragments.lock().unwrap_or_else(|e| e.into_inner());
             cache.reap_expired(now);
         }
+        {
+            let mut dns = self.dns_cache.write().unwrap_or_else(|e| e.into_inner());
+            dns.retain(|_, v| now < v.expires_at);
+        }
     }
 
     pub(crate) fn shutdown_all(&self) {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, Ordering::Release);
+        {
+            let mut inflight = self.inflight_dns.lock().unwrap_or_else(|e| e.into_inner());
+            inflight.clear();
+        }
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         for (_, session) in map.drain() {
             let _ = session.shutdown.send(true);
         }
+    }
+}
+
+#[inline]
+fn varint_len(len: usize) -> usize {
+    if len < (1 << 6) {
+        1
+    } else if len < (1 << 14) {
+        2
+    } else if len < (1 << 30) {
+        4
+    } else {
+        8
     }
 }
 
@@ -363,56 +775,6 @@ fn is_transient_udp_error(err: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     ) || matches!(err.raw_os_error(), Some(10040 | 10052 | 10054))
-}
-
-fn send_fragmented_reply(
-    conn: &Connection,
-    session_id: u32,
-    packet_id: u16,
-    addr: &str,
-    payload: &[u8],
-) {
-    let Some(max_dgram) = conn.max_datagram_size() else {
-        return;
-    };
-    let overhead = 10 + addr.len();
-    let Some(max_chunk) = max_dgram.checked_sub(overhead) else {
-        return;
-    };
-    if max_chunk == 0 {
-        return;
-    }
-
-    if payload.len() <= max_chunk {
-        let raw = encode_udp_message(&UdpMessage {
-            session_id,
-            packet_id,
-            frag_id: 0,
-            frag_count: 1,
-            addr: addr.to_string(),
-            payload: Bytes::copy_from_slice(payload),
-        });
-        let _ = conn.send_datagram(raw);
-        return;
-    }
-
-    let chunks: Vec<&[u8]> = payload.chunks(max_chunk).collect();
-    let Ok(frag_count) = u8::try_from(chunks.len()) else {
-        return;
-    };
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        let raw = encode_udp_message(&UdpMessage {
-            session_id,
-            packet_id,
-            frag_id: idx as u8,
-            frag_count,
-            addr: addr.to_string(),
-            payload: Bytes::copy_from_slice(chunk),
-        });
-        if conn.send_datagram(raw).is_err() {
-            break;
-        }
-    }
 }
 
 fn normalize_addr(addr: SocketAddr) -> SocketAddr {

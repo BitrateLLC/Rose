@@ -8,7 +8,7 @@ use crate::protocol::{
     HYSTERIA_TCP_REQUEST_TYPE, TCP_STATUS_ERROR, TCP_STATUS_OK,
 };
 use crate::salamander::{SalamanderObfs, SalamanderUdpSocket};
-use crate::udp::UdpState;
+use crate::udp::{UdpDropCounters, UdpDropStats, UdpState};
 use crate::{Error, Result};
 use bytes::Bytes;
 use rose_core::quic::quinn::{self, Connection, Endpoint as QuicEndpoint, TransportConfig};
@@ -17,7 +17,10 @@ use rose_core::quic::{
     BrutalHandle, CongestionControl,
 };
 use rose_core::tls::TlsConfig;
-use rose_core::{with_optional_timeout, DefaultDialer, Dialer, Endpoint, SessionContext};
+use rose_core::{
+    configure_std_udp_socket, configure_udp_socket, with_optional_timeout, DefaultDialer, Dialer,
+    Endpoint, SessionContext, DEFAULT_UDP_SOCKET_BUFFER_SIZE,
+};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -204,6 +207,7 @@ pub struct Hysteria2Server<D: Dialer = DefaultDialer> {
     udp_idle_timeout: Duration,
     max_idle_timeout: Duration,
     dialer: Arc<D>,
+    udp_drops: Arc<UdpDropCounters>,
 }
 
 impl<D: Dialer> Clone for Hysteria2Server<D> {
@@ -223,6 +227,7 @@ impl<D: Dialer> Clone for Hysteria2Server<D> {
             udp_idle_timeout: self.udp_idle_timeout,
             max_idle_timeout: self.max_idle_timeout,
             dialer: Arc::clone(&self.dialer),
+            udp_drops: Arc::clone(&self.udp_drops),
         }
     }
 }
@@ -253,12 +258,19 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             udp_idle_timeout: config.udp_idle_timeout,
             max_idle_timeout: config.max_idle_timeout,
             dialer: Arc::new(dialer),
+            udp_drops: Arc::new(UdpDropCounters::default()),
         })
+    }
+
+    /// Returns a snapshot of server-wide UDP drop counters across connections.
+    pub fn udp_drop_stats(&self) -> UdpDropStats {
+        self.udp_drops.snapshot()
     }
 
     fn build_connection_transport(&self, brutal: Option<BrutalHandle>) -> TransportConfig {
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        transport.datagram_send_buffer_size(2 * 1024 * 1024);
         if let Some(handle) = brutal {
             transport.congestion_controller_factory(Arc::new(BrutalControllerFactory::new(
                 handle,
@@ -287,6 +299,7 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
 
         if let Some(psk) = &self.salamander_password {
             let tokio_sock = tokio::net::UdpSocket::bind(self.listen.to_string()).await?;
+            configure_udp_socket(&tokio_sock, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
             let local_addr = tokio_sock.local_addr()?;
             let wrapped = Arc::new(SalamanderUdpSocket::new(
                 tokio_sock,
@@ -301,6 +314,7 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             Ok((endpoint, local_addr))
         } else {
             let std_sock = std::net::UdpSocket::bind(self.listen.to_string())?;
+            configure_std_udp_socket(&std_sock, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
             std_sock.set_nonblocking(true)?;
             let local_addr = std_sock.local_addr()?;
             let endpoint = QuicEndpoint::new(
@@ -355,7 +369,7 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         let peer_addr = conn.remote_address();
         let (auth_tx, auth_rx) = watch::channel::<Option<Option<String>>>(None);
         let auth_claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let udp_state = Arc::new(UdpState::new());
+        let udp_state = Arc::new(UdpState::new(Arc::clone(&self.udp_drops)));
 
         // Connection-level authentication watchdog (closes idle unauthenticated QUIC
         // connections with H3_NO_ERROR so active probers see normal HTTP/3 closure).
@@ -474,7 +488,9 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
                     continue;
                 };
                 if let Ok(msg) = decode_udp_message(&dgram) {
-                    udp_dg.handle_message(&conn_dg, &server_dg.dialer, peer_addr, user_name, msg);
+                    udp_dg
+                        .handle_message(&conn_dg, &server_dg.dialer, peer_addr, user_name, msg)
+                        .await;
                 }
             }
         });

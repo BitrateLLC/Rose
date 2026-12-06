@@ -153,6 +153,46 @@ async fn hysteria_v1_tcp_and_udp_relay_with_xplus_obfs() {
         let reply = decode_udp_message(&reply_raw).unwrap();
         assert_eq!(reply.session_id, session_id);
         assert_eq!(reply.data, b"hello hy1 udp");
+
+        // Burst 128 UDP datagrams back-to-back (2x legacy 64-permit dispatch cap) with zero loss.
+        const BURST: usize = 128;
+        for seq in 0..BURST {
+            let mut payload = vec![0x5Au8; 100];
+            payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+            let dg = encode_udp_message(&UdpMessage {
+                session_id,
+                host: "127.0.0.1".into(),
+                port: udp_addr.port(),
+                msg_id: (seq + 2) as u16,
+                frag_id: 0,
+                frag_count: 1,
+                data: payload,
+            })
+            .unwrap();
+            conn.send_datagram(Bytes::from(dg)).unwrap();
+        }
+        let mut received = std::collections::HashSet::with_capacity(BURST);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while received.len() < BURST {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for hy1 burst replies: got {}/{BURST}",
+                received.len()
+            );
+            let raw = tokio::time::timeout(remaining, conn.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            let msg = decode_udp_message(&raw).unwrap();
+            assert_eq!(msg.session_id, session_id);
+            let seq = u64::from_be_bytes(msg.data[..8].try_into().unwrap()) as usize;
+            received.insert(seq);
+        }
+        assert_eq!(received.len(), BURST);
+        let drops = server.udp_drop_stats();
+        assert_eq!(drops.dispatch_dropped, 0);
+        assert_eq!(drops.send_datagram_dropped, 0);
         let _ = s.finish();
     }
 

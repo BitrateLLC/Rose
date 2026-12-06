@@ -1,9 +1,31 @@
 use crate::policy::{Dialer, SessionContext};
 use crate::{Destination, Error, Result};
+use socket2::SockRef;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use tokio::net::UdpSocket;
+
+/// Default kernel `SO_RCVBUF`/`SO_SNDBUF` target (2 MiB) for high-throughput
+/// QUIC and outbound UDP relay sockets.
+pub const DEFAULT_UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+
+/// Best-effort raises `SO_RCVBUF` and `SO_SNDBUF` on a Tokio [`UdpSocket`].
+///
+/// Errors (for example when OS `rmem_max`/`wmem_max` is lower than requested)
+/// are intentionally ignored so binding always succeeds across environments.
+pub fn configure_udp_socket(socket: &UdpSocket, buf_size: usize) {
+    let sock = SockRef::from(socket);
+    let _ = sock.set_recv_buffer_size(buf_size);
+    let _ = sock.set_send_buffer_size(buf_size);
+}
+
+/// Best-effort raises `SO_RCVBUF` and `SO_SNDBUF` on a standard [`std::net::UdpSocket`].
+pub fn configure_std_udp_socket(socket: &std::net::UdpSocket, buf_size: usize) {
+    let sock = SockRef::from(socket);
+    let _ = sock.set_recv_buffer_size(buf_size);
+    let _ = sock.set_send_buffer_size(buf_size);
+}
 
 /// Async reader yielding discrete framed UDP datagrams (returning `Ok(None)` on EOF).
 pub trait PacketReader: Send {

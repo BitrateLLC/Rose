@@ -45,4 +45,7 @@ pub use tcp::{
 };
 #[cfg(feature = "tls")]
 pub use tls::{ServerSigningKey, TlsConfig};
+pub use udp::{
+    configure_std_udp_socket, configure_udp_socket, DEFAULT_UDP_SOCKET_BUFFER_SIZE,
+};
 pub use uuid::Uuid;

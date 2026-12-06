@@ -14,3 +14,4 @@ pub use rose_core::{
 };
 pub use salamander::{blake2b_256, SalamanderObfs, SalamanderUdpSocket};
 pub use server::{Hysteria2Server, Hysteria2User, MasqueradeConfig, ServerConfig};
+pub use udp::UdpDropStats;

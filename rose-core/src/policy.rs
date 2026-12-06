@@ -1,7 +1,7 @@
 use crate::{Endpoint, Error, Result};
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -331,6 +331,14 @@ pub trait Dialer: Send + Sync {
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, Result<Vec<SocketAddr>>> {
         Box::pin(async move {
+            let trimmed = destination
+                .host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Ok(vec![SocketAddr::new(ip, destination.port)]);
+            }
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((destination.host.as_str(), destination.port))
                     .await?

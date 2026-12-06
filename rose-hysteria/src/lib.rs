@@ -14,4 +14,5 @@ pub use rose_core::{
     Address, BoxFuture, Destination, Dialer, Endpoint, ServerSigningKey, SessionContext, TlsConfig,
 };
 pub use server::{HysteriaServer, HysteriaUser, ServerConfig};
+pub use udp::UdpDropStats;
 pub use xplus::{XPlusObfs, XPlusUdpSocket};

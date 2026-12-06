@@ -2,12 +2,15 @@ use crate::protocol::{
     read_client_hello, read_client_request, write_server_hello, write_server_response,
     ServerHello, ServerResponse,
 };
-use crate::udp::UdpManager;
+use crate::udp::{UdpDropCounters, UdpDropStats, UdpManager};
 use crate::{Dialer, Endpoint, Error, Result, SessionContext, TlsConfig, XPlusObfs, XPlusUdpSocket};
 use rose_core::quic::{
     self, quinn, BrutalControllerFactory, BrutalHandle, CongestionControl,
 };
-use rose_core::{with_optional_timeout, DefaultDialer};
+use rose_core::{
+    configure_std_udp_socket, configure_udp_socket, with_optional_timeout, DefaultDialer,
+    DEFAULT_UDP_SOCKET_BUFFER_SIZE,
+};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -109,6 +112,7 @@ struct ServerState {
     connect_timeout: Option<Duration>,
     udp_idle_timeout: Duration,
     limiter: Option<Arc<Semaphore>>,
+    udp_drops: Arc<UdpDropCounters>,
 }
 
 impl ServerState {
@@ -194,8 +198,14 @@ impl HysteriaServer {
                 connect_timeout: config.connect_timeout,
                 udp_idle_timeout: config.udp_idle_timeout,
                 limiter,
+                udp_drops: Arc::new(UdpDropCounters::default()),
             }),
         })
+    }
+
+    /// Returns a snapshot of server-wide UDP drop counters across connections.
+    pub fn udp_drop_stats(&self) -> UdpDropStats {
+        self.state.udp_drops.snapshot()
     }
 
     pub fn update_users(&self, users: Vec<HysteriaUser>) -> Result<()> {
@@ -223,6 +233,7 @@ impl HysteriaServer {
             .ok_or_else(|| Error::InvalidConfig("no async runtime available".into()))?;
         if let Some(obfs) = &self.state.obfs {
             let udp = UdpSocket::bind(addr).await?;
+            configure_udp_socket(&udp, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
             let local = udp.local_addr()?;
             let wrapped = Arc::new(XPlusUdpSocket::new(udp, obfs.clone()));
             let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -234,6 +245,7 @@ impl HysteriaServer {
             Ok((endpoint, local))
         } else {
             let std_sock = std::net::UdpSocket::bind(addr)?;
+            configure_std_udp_socket(&std_sock, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
             std_sock.set_nonblocking(true)?;
             let local = std_sock.local_addr()?;
             let endpoint = quinn::Endpoint::new(
@@ -374,6 +386,7 @@ async fn handle_connection(
         user.clone(),
         state.connect_timeout.or(state.handshake_timeout),
         state.udp_idle_timeout,
+        Arc::clone(&state.udp_drops),
     );
 
     // Background datagram reader
@@ -381,7 +394,7 @@ async fn handle_connection(
     let dg_mgr = Arc::clone(&udp_mgr);
     let dg_task = tokio::spawn(async move {
         while let Ok(datagram) = dg_conn.read_datagram().await {
-            dg_mgr.handle_datagram(&datagram);
+            dg_mgr.handle_datagram(&datagram).await;
         }
     });
 
