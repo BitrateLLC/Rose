@@ -25,6 +25,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // one per server
 enum SecurityMode {
     Plain,
     #[cfg(feature = "tls")]
@@ -208,15 +209,15 @@ impl WsServer {
             }
         };
 
-        if let Some(expected_host) = &self.host {
-            if !host_matches(&req.host, expected_host) {
-                let _ = with_optional_timeout(
-                    self.handshake_timeout,
-                    write_http_error(&mut io, 404, "Not Found"),
-                )
-                .await;
-                return Err(Error::HostMismatch);
-            }
+        if let Some(expected_host) = &self.host
+            && !host_matches(&req.host, expected_host)
+        {
+            let _ = with_optional_timeout(
+                self.handshake_timeout,
+                write_http_error(&mut io, 404, "Not Found"),
+            )
+            .await;
+            return Err(Error::HostMismatch);
         }
         if req.path != self.path {
             let _ = with_optional_timeout(
@@ -260,11 +261,11 @@ impl WsServer {
 
         let mut early_data = Bytes::new();
         let mut echo_protocol: Option<String> = None;
-        if let Some(proto) = req.ws_protocol {
-            if let Some(decoded) = decode_early_data(&proto) {
-                early_data = decoded;
-                echo_protocol = Some(proto);
-            }
+        if let Some(proto) = req.ws_protocol
+            && let Some(decoded) = decode_early_data(&proto)
+        {
+            early_data = decoded;
+            echo_protocol = Some(proto);
         }
 
         let accept = compute_ws_accept(&ws_key);

@@ -132,6 +132,7 @@ impl AeadCipher {
 
 /// AES-128 / AES-256 ECB single-block cipher for SS-2022 EIH and UDP headers.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one per key; boxing would add a pointer chase on every block
 pub(crate) enum AesBlockCipher {
     Aes128(Aes128),
     Aes256(Aes256),
@@ -199,10 +200,10 @@ pub(crate) fn increment_nonce_le(nonce: &mut [u8; NONCE_LEN]) {
 
 /// Parses a Shadowsocks 2022 PSK (Base64 standard or exact-length raw string).
 pub(crate) fn parse_ss2022_key(key: &str, expected_len: usize) -> Result<Vec<u8>> {
-    if let Ok(decoded) = decode_base64_standard(key.trim()) {
-        if decoded.len() == expected_len {
-            return Ok(decoded);
-        }
+    if let Ok(decoded) = decode_base64_standard(key.trim())
+        && decoded.len() == expected_len
+    {
+        return Ok(decoded);
     }
     if key.len() == expected_len {
         return Ok(key.as_bytes().to_vec());
@@ -318,7 +319,7 @@ pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
 
     let (mut a0, mut b0, mut c0, mut d0) =
         (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes([
@@ -379,7 +380,7 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
         0xC3D2E1F0u32,
     );
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

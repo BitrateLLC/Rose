@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
@@ -36,6 +36,76 @@ pub(crate) struct SessionConfig<D> {
     pub dial_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
     pub max_streams: usize,
+}
+
+/// Tracks the last time the writer task successfully flushed bytes to the client so
+/// the session idle timeout measures inactivity in BOTH directions. Without this, a
+/// long download-only stream (client sends no uplink frames) was torn down after
+/// `idle_timeout` even though data was flowing to the client.
+struct WriteActivity {
+    base: Instant,
+    last_write_ms: AtomicU64,
+}
+
+impl WriteActivity {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            last_write_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_write_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn last_write(&self) -> Instant {
+        self.base + Duration::from_millis(self.last_write_ms.load(Ordering::Relaxed))
+    }
+}
+
+enum ReadOutcome {
+    Frame(Result<Option<Frame>>),
+    WriterClosed,
+    Idle,
+}
+
+/// Reads the next client frame while enforcing a bidirectional idle timeout.
+///
+/// The in-flight `read_frame` future is kept alive across idle re-checks (it is not
+/// cancel-safe), so extending the deadline due to downlink activity never loses a
+/// partially read frame.
+async fn read_frame_with_idle<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    ctrl_tx: &mpsc::Sender<Frame>,
+    idle_timeout: Option<Duration>,
+    activity: &WriteActivity,
+) -> ReadOutcome {
+    let read_fut = read_frame(reader);
+    tokio::pin!(read_fut);
+    let Some(idle) = idle_timeout else {
+        return tokio::select! {
+            biased;
+            _ = ctrl_tx.closed() => ReadOutcome::WriterClosed,
+            res = &mut read_fut => ReadOutcome::Frame(res),
+        };
+    };
+    let read_started = Instant::now();
+    loop {
+        let deadline = read_started.max(activity.last_write()) + idle;
+        if Instant::now() >= deadline {
+            return ReadOutcome::Idle;
+        }
+        tokio::select! {
+            biased;
+            _ = ctrl_tx.closed() => return ReadOutcome::WriterClosed,
+            res = &mut read_fut => return ReadOutcome::Frame(res),
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                // Re-evaluate: the writer may have flushed downlink data meanwhile.
+            }
+        }
+    }
 }
 
 struct StreamEntry {
@@ -120,6 +190,8 @@ where
     // does not emit deterministic 29-byte frame-header records. Each flush is bounded by
     // `write_timeout` so a stalled peer receive window cannot pin the session indefinitely.
     let write_timeout = config.idle_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT);
+    let activity = Arc::new(WriteActivity::new());
+    let writer_activity = Arc::clone(&activity);
     let mut writer_handle = tokio::spawn(async move {
         let mut wire_buf = BytesMut::with_capacity(WRITER_BATCH_MAX_BYTES);
         let mut ctrl_open = true;
@@ -170,6 +242,7 @@ where
             if !matches!(write_res, Ok(Ok(()))) {
                 return;
             }
+            writer_activity.touch();
         }
         let _ = tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
     });
@@ -182,10 +255,10 @@ where
     let reap_done = |streams: &mut HashMap<u32, StreamEntry>,
                      done_rx: &mut mpsc::UnboundedReceiver<(u32, u64)>| {
         while let Ok((finished_id, generation)) = done_rx.try_recv() {
-            if let Some(entry) = streams.get(&finished_id) {
-                if entry.generation == generation {
-                    streams.remove(&finished_id);
-                }
+            if let Some(entry) = streams.get(&finished_id)
+                && entry.generation == generation
+            {
+                streams.remove(&finished_id);
             }
         }
     };
@@ -196,21 +269,13 @@ where
             break;
         }
 
-        let next_frame = match config.idle_timeout {
-            Some(dur) => tokio::select! {
-                biased;
-                _ = ctrl_tx.closed() => break,
-                res = tokio::time::timeout(dur, read_frame(&mut reader)) => match res {
-                    Ok(res) => res,
-                    Err(_) => break,
-                },
-            },
-            None => tokio::select! {
-                biased;
-                _ = ctrl_tx.closed() => break,
-                res = read_frame(&mut reader) => res,
-            },
-        };
+        let next_frame =
+            match read_frame_with_idle(&mut reader, &ctrl_tx, config.idle_timeout, &activity)
+                .await
+            {
+                ReadOutcome::Frame(res) => res,
+                ReadOutcome::WriterClosed | ReadOutcome::Idle => break,
+            };
 
         let frame = match next_frame {
             Ok(Some(frame)) => frame,
@@ -333,32 +398,32 @@ where
                 // so slow destinations never trigger silent truncation + clean EOF. If the
                 // destination remains wedged past the backpressure timeout, explicitly abort
                 // the stream instead of sending a clean TCP FIN.
-                if let Some(entry) = streams.get_mut(&frame.stream_id) {
-                    if let Some(tx) = entry.tx.clone() {
-                        match tx.try_send(frame.data) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                entry.tx = None;
-                            }
-                            Err(mpsc::error::TrySendError::Full(data)) => {
-                                let bp_timeout = config
-                                    .dial_timeout
-                                    .unwrap_or(STREAM_BACKPRESSURE_TIMEOUT)
-                                    .min(STREAM_BACKPRESSURE_TIMEOUT);
-                                let wait_res = tokio::select! {
-                                    biased;
-                                    _ = ctrl_tx.closed() => break,
-                                    res = tokio::time::timeout(bp_timeout, tx.send(data)) => res,
-                                };
-                                match wait_res {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(_)) => {
-                                        entry.tx = None;
-                                    }
-                                    Err(_) => {
-                                        entry.aborted.store(true, Ordering::Release);
-                                        entry.tx = None;
-                                    }
+                if let Some(entry) = streams.get_mut(&frame.stream_id)
+                    && let Some(tx) = entry.tx.clone()
+                {
+                    match tx.try_send(frame.data) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            entry.tx = None;
+                        }
+                        Err(mpsc::error::TrySendError::Full(data)) => {
+                            let bp_timeout = config
+                                .dial_timeout
+                                .unwrap_or(STREAM_BACKPRESSURE_TIMEOUT)
+                                .min(STREAM_BACKPRESSURE_TIMEOUT);
+                            let wait_res = tokio::select! {
+                                biased;
+                                _ = ctrl_tx.closed() => break,
+                                res = tokio::time::timeout(bp_timeout, tx.send(data)) => res,
+                            };
+                            match wait_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    entry.tx = None;
+                                }
+                                Err(_) => {
+                                    entry.aborted.store(true, Ordering::Release);
+                                    entry.tx = None;
                                 }
                             }
                         }
@@ -528,5 +593,97 @@ async fn handle_stream<D: Dialer>(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use rose_core::DefaultDialer;
+    use tokio::net::TcpListener;
+
+    /// A download-only stream (client never sends another frame after SYN) must keep
+    /// running past `idle_timeout` while the server keeps flushing data downstream.
+    #[tokio::test]
+    async fn download_only_stream_survives_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            for _ in 0..12 {
+                sock.write_all(b"x").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server);
+        let config = SessionConfig {
+            dialer: Arc::new(DefaultDialer::new(Some(Duration::from_secs(2)))),
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            user_name: None,
+            padding_scheme: PaddingScheme::default(),
+            dial_timeout: Some(Duration::from_secs(2)),
+            idle_timeout: Some(Duration::from_millis(300)),
+            max_streams: 8,
+        };
+        let session = tokio::spawn(run_session(server_r, server_w, config));
+
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let std::net::IpAddr::V4(ip) = target.ip() else {
+            unreachable!()
+        };
+        let mut addr = vec![0x01];
+        addr.extend_from_slice(&ip.octets());
+        addr.extend_from_slice(&target.port().to_be_bytes());
+        let mut wire = BytesMut::new();
+        encode_frame_into(&Frame::new(CMD_SYN, 1, Bytes::from(addr)), &mut wire).unwrap();
+        client_w.write_all(&wire).await.unwrap();
+
+        let mut received = 0usize;
+        let mut got_fin = false;
+        let started = Instant::now();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_r))
+                .await
+                .expect("session stalled")
+        {
+            match frame.cmd {
+                CMD_PSH => received += frame.data.len(),
+                CMD_FIN => {
+                    got_fin = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(started.elapsed() > Duration::from_millis(900));
+        assert_eq!(received, 12, "download was cut off by the idle timeout");
+        assert!(got_fin);
+        drop(client_w);
+        let _ = session.await;
+    }
+
+    /// A fully idle session (no traffic either way) is still closed after `idle_timeout`.
+    #[tokio::test]
+    async fn fully_idle_session_is_closed() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (server_r, server_w) = tokio::io::split(server);
+        let config = SessionConfig {
+            dialer: Arc::new(DefaultDialer::new(None)),
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            user_name: None,
+            padding_scheme: PaddingScheme::default(),
+            dial_timeout: None,
+            idle_timeout: Some(Duration::from_millis(200)),
+            max_streams: 8,
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_session(server_r, server_w, config),
+        )
+        .await;
+        assert!(res.is_ok(), "idle session was not closed");
+        drop(client);
     }
 }

@@ -139,7 +139,7 @@ impl UdpState {
                     continue;
                 };
                 if let Ok(sent) = socket.send_to(&payload, target_addr).await {
-                    dialer.record_udp(&ctx, sent as u64, 0);
+                    rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, sent as u64, 0)).await;
                     break;
                 }
             }
@@ -319,7 +319,7 @@ impl UdpState {
                     Err(_) => break,
                 };
                 *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                dialer.record_udp(&ctx, 0, n as u64);
+                rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, 0, n as u64)).await;
                 let src_dest = Destination::from(normalize_addr(src_addr));
                 let pkt_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
                 let payload = &buf[..n];
@@ -364,10 +364,10 @@ impl UdpState {
 
     fn remove_session_if_gen(&self, assoc_id: u16, generation: u64) {
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&assoc_id).is_some_and(|s| s.generation == generation) {
-            if let Some(session) = map.remove(&assoc_id) {
-                let _ = session.shutdown.send(true);
-            }
+        if map.get(&assoc_id).is_some_and(|s| s.generation == generation)
+            && let Some(session) = map.remove(&assoc_id)
+        {
+            let _ = session.shutdown.send(true);
         }
     }
 
@@ -440,10 +440,9 @@ fn send_datagram_reply(
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let dest = if idx == 0 { Some(src_dest) } else { None };
         if let Ok(frame) = encode_packet_frame(assoc_id, pkt_id, frag_total, idx as u8, dest, chunk)
+            && conn.send_datagram(frame).is_err()
         {
-            if conn.send_datagram(frame).is_err() {
-                break;
-            }
+            break;
         }
     }
 }

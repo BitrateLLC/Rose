@@ -168,7 +168,6 @@ impl<IO: AsyncRead + Unpin> AsyncRead for TlsObfsStream<IO> {
                         Poll::Ready(Ok(())) => {
                             let n = limited.filled().len();
                             let init = limited.initialized().len();
-                            drop(limited);
                             // SAFETY: `limited` initialized `init` additional bytes inside `buf`'s
                             // unfilled region, and filled the first `n` (`n <= init`) of them.
                             unsafe { buf.assume_init(init) };
@@ -202,7 +201,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for TlsObfsStream<IO> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {
@@ -226,14 +225,14 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for TlsObfsStream<IO> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)

@@ -283,3 +283,88 @@ async fn reality_imitate_dest_probes_real_tls_dest_without_leaking_auth_tag() {
     srv_task.await.unwrap();
     dest_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn dest_probe_learns_encrypted_record_count_and_skips_idle_wait() {
+    fn record(ty: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![ty, 0x03, 0x03];
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+    fn dest_flight(app_records: usize) -> Vec<u8> {
+        // Minimal ServerHello: type, len(3), legacy_version, random, sid_len=0, cipher 0x1301, comp.
+        let mut sh = vec![0x02, 0x00, 0x00, 42, 0x03, 0x03];
+        sh.extend_from_slice(&[0x11; 32]);
+        sh.extend_from_slice(&[0x00, 0x13, 0x01, 0x00, 0x00, 0x00]);
+        let mut out = record(RECORD_HANDSHAKE, &sh);
+        out.extend_from_slice(&record(RECORD_CHANGE_CIPHER_SPEC, &[0x01]));
+        for i in 0..app_records {
+            out.extend_from_slice(&record(RECORD_APPLICATION_DATA, &vec![0x42; 100 + i]));
+        }
+        out
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest = Endpoint::from(listener.local_addr().unwrap());
+    let dest_task = tokio::spawn(async move {
+        // 1st probe: 3 encrypted records, then silence (probe must learn "3" via idle gap).
+        // 2nd probe: 4 records in one burst; a learned count stops reading after 3.
+        for app_records in [3usize, 4] {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(&dest_flight(app_records)).await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(conn);
+            });
+        }
+    });
+
+    // Sanitizable ClientHello: record header + handshake with a 32-byte session_id at offset 39.
+    let session_id = vec![0x77u8; 32];
+    let mut hs = vec![0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
+    hs.extend_from_slice(&[0x33; 32]);
+    hs.push(32);
+    hs.extend_from_slice(&session_id);
+    hs.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+    let body_len = hs.len() - 4;
+    hs[3] = body_len as u8;
+    let mut raw = vec![0x16, 0x03, 0x01];
+    raw.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    raw.extend_from_slice(&hs);
+    let client_hello = ParsedClientHello {
+        raw_wire_bytes: raw,
+        handshake_bytes: hs,
+        random: [0x33; 32],
+        session_id,
+        session_id_offset: 39,
+        cipher_suites: vec![0x1301],
+        sni: Some("probe-cache.example".into()),
+        alpn: vec!["h2".into()],
+        signature_algorithms: vec![],
+        supported_groups: vec![],
+        supports_tls13: true,
+        key_shares: vec![],
+    };
+    let key = dest_record_count_key(&dest, &client_hello);
+    assert_eq!(cached_dest_record_count(&key), None);
+
+    let first = probe_dest_handshake(&client_hello, &dest, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(first.encrypted_hs_record_lens, vec![100, 101, 102]);
+    assert_eq!(first.send_ccs, Some(true));
+    assert_eq!(cached_dest_record_count(&key), Some(3));
+
+    let second = probe_dest_handshake(&client_hello, &dest, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.encrypted_hs_record_lens,
+        vec![100, 101, 102],
+        "learned count must end probing without waiting for an idle gap"
+    );
+    dest_task.await.unwrap();
+}

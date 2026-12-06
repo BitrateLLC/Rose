@@ -23,8 +23,6 @@ use quinn::crypto::{
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{ConnectError, ConnectionId, Side, TransportError, TransportErrorCode};
 use rand_core::OsRng;
-use rsa::pss::BlindedSigningKey;
-use rsa::signature::SignatureEncoding;
 use rustls::crypto::cipher::{
     make_tls13_aad, AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter,
     MessageEncrypter, Nonce as RustlsNonce, OutboundOpaqueMessage, OutboundPlainMessage,
@@ -1327,6 +1325,20 @@ fn p384_ecdsa_verify_digest(public_key: &[u8], digest: &[u8], signature: &[u8]) 
     (x_affine % &n) == r
 }
 
+/// Parses a PKCS#1 `RSAPublicKey`, accepting moduli of 2048..=8192 bits (the same
+/// range webpki/ring enforce). `RsaPublicKey::from_pkcs1_der` alone caps keys at
+/// 4096 bits (rejecting legitimate 8192-bit CA/leaf keys) and has no lower bound.
+fn parse_rsa_public_key_2048_8192(der: &[u8]) -> Option<rsa::RsaPublicKey> {
+    use rsa::pkcs1::der::Decode;
+    let parsed = rsa::pkcs1::RsaPublicKey::from_der(der).ok()?;
+    let n = rsa::BigUint::from_bytes_be(parsed.modulus.as_bytes());
+    let e = rsa::BigUint::from_bytes_be(parsed.public_exponent.as_bytes());
+    if !(2048..=8192).contains(&n.bits()) {
+        return None;
+    }
+    rsa::RsaPublicKey::new_with_max_size(n, e, 8192).ok()
+}
+
 #[derive(Debug)]
 enum PureRsaAlg {
     Pkcs1Sha256,
@@ -1344,12 +1356,10 @@ impl rustls_pki_types::SignatureVerificationAlgorithm for PureRsaAlg {
         message: &[u8],
         signature: &[u8],
     ) -> std::result::Result<(), rustls_pki_types::InvalidSignature> {
-        use rsa::pkcs1::DecodeRsaPublicKey;
         use rsa::signature::Verifier;
-        use rsa::RsaPublicKey;
 
-        let pk = RsaPublicKey::from_pkcs1_der(public_key)
-            .map_err(|_| rustls_pki_types::InvalidSignature)?;
+        let pk = parse_rsa_public_key_2048_8192(public_key)
+            .ok_or(rustls_pki_types::InvalidSignature)?;
         match self {
             Self::Pkcs1Sha256 => {
                 let vk = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pk);
@@ -1514,7 +1524,7 @@ enum RoseSigner {
     Ed25519(ed25519_dalek::SigningKey),
     EcdsaP256(p256::ecdsa::SigningKey),
     Rsa {
-        key: rsa::RsaPrivateKey,
+        key: Arc<rsa::RsaPrivateKey>,
         scheme: SignatureScheme,
     },
 }
@@ -1533,21 +1543,20 @@ impl RustlsSigner for RoseSigner {
                 let sig: p256::ecdsa::DerSignature = key.sign_with_rng(&mut OsRng, message);
                 Ok(sig.as_bytes().to_vec())
             }
-            RoseSigner::Rsa { key, scheme } => match *scheme {
-                SignatureScheme::RSA_PSS_SHA256 => {
-                    let s = BlindedSigningKey::<Sha256>::new(key.clone());
-                    Ok(s.sign_with_rng(&mut OsRng, message).to_bytes().to_vec())
-                }
-                SignatureScheme::RSA_PSS_SHA384 => {
-                    let s = BlindedSigningKey::<Sha384>::new(key.clone());
-                    Ok(s.sign_with_rng(&mut OsRng, message).to_bytes().to_vec())
-                }
-                SignatureScheme::RSA_PSS_SHA512 => {
-                    let s = BlindedSigningKey::<Sha512>::new(key.clone());
-                    Ok(s.sign_with_rng(&mut OsRng, message).to_bytes().to_vec())
-                }
-                _ => Err(RustlsError::General("unsupported RSA signature scheme".into())),
-            },
+            RoseSigner::Rsa { key, scheme } => {
+                let tls_scheme = match *scheme {
+                    SignatureScheme::RSA_PSS_SHA256 => crate::tls::SIG_RSA_PSS_RSAE_SHA256,
+                    SignatureScheme::RSA_PSS_SHA384 => crate::tls::SIG_RSA_PSS_RSAE_SHA384,
+                    SignatureScheme::RSA_PSS_SHA512 => crate::tls::SIG_RSA_PSS_RSAE_SHA512,
+                    _ => {
+                        return Err(RustlsError::General(
+                            "unsupported RSA signature scheme".into(),
+                        ));
+                    }
+                };
+                crate::tls::rsa_pss_sign(key, tls_scheme, message)
+                    .map_err(|e| RustlsError::General(e.to_string()))
+            }
         }
     }
 
@@ -1760,6 +1769,9 @@ impl Tls13AeadAlgorithm for PureTls13Aead {
     }
 }
 
+// One instance per traffic key; boxing the cipher state would only add a pointer
+// chase on every packet.
+#[allow(clippy::large_enum_variant)]
 enum PureTls13RecordCrypto {
     Aes128 { cipher: Aes128Gcm, iv: Iv },
     Aes256 { cipher: Aes256Gcm, iv: Iv },
@@ -1942,6 +1954,9 @@ impl QuicAlgorithm for PureQuicAlg {
     }
 }
 
+// One instance per traffic key; boxing the cipher state would only add a pointer
+// chase on every packet.
+#[allow(clippy::large_enum_variant)]
 enum PureQuicPacketKey {
     Aes128 { cipher: Aes128Gcm, iv: Iv },
     Aes256 { cipher: Aes256Gcm, iv: Iv },
@@ -2052,6 +2067,9 @@ impl RustlsPacketKey for PureQuicPacketKey {
     }
 }
 
+// One instance per traffic key; boxing the cipher state would only add a pointer
+// chase on every packet.
+#[allow(clippy::large_enum_variant)]
 enum PureHeaderKey {
     Aes128(Aes128),
     Aes256(Aes256),
@@ -2627,5 +2645,34 @@ mod tests {
                 .iter()
                 .any(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP384_SHA384)
         );
+    }
+}
+
+#[cfg(test)]
+mod rsa_size_tests {
+    use super::parse_rsa_public_key_2048_8192;
+    use rsa::pkcs1::der::{asn1::UintRef, Encode};
+
+    fn der_for_modulus_bits(bits: usize) -> Vec<u8> {
+        // n = 2^(bits-1) + 1 (odd, exact bit length); primality is irrelevant here.
+        let mut n = vec![0u8; bits.div_ceil(8)];
+        n[0] = 1u8 << ((bits - 1) % 8);
+        *n.last_mut().unwrap() |= 1;
+        let e = [0x01, 0x00, 0x01];
+        rsa::pkcs1::RsaPublicKey {
+            modulus: UintRef::new(&n).unwrap(),
+            public_exponent: UintRef::new(&e).unwrap(),
+        }
+        .to_der()
+        .unwrap()
+    }
+
+    #[test]
+    fn rsa_public_key_size_bounds() {
+        assert!(parse_rsa_public_key_2048_8192(&der_for_modulus_bits(1024)).is_none());
+        assert!(parse_rsa_public_key_2048_8192(&der_for_modulus_bits(2048)).is_some());
+        assert!(parse_rsa_public_key_2048_8192(&der_for_modulus_bits(4096)).is_some());
+        assert!(parse_rsa_public_key_2048_8192(&der_for_modulus_bits(8192)).is_some());
+        assert!(parse_rsa_public_key_2048_8192(&der_for_modulus_bits(8200)).is_none());
     }
 }

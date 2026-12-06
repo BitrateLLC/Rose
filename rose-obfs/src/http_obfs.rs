@@ -168,7 +168,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for HttpObfsStream<IO> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {
@@ -190,14 +190,14 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for HttpObfsStream<IO> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)
@@ -225,7 +225,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());

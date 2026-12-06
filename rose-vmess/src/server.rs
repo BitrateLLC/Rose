@@ -214,7 +214,16 @@ impl VmessServer {
                 ),
                 None => None,
             };
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // Transient accept errors (ECONNABORTED, EMFILE, ENOBUFS, ...) must
+                    // not terminate the listener; back off briefly and keep serving.
+                    drop(permit);
+                    tokio::time::sleep(rose_core::ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;

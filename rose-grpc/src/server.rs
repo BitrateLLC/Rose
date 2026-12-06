@@ -37,6 +37,7 @@ const DEFAULT_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 256;
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // one per server
 enum SecurityMode {
     Plain,
     #[cfg(feature = "tls")]
@@ -370,11 +371,9 @@ impl GrpcServer {
             .headers()
             .get("grpc-encoding")
             .and_then(|v| v.to_str().ok())
-        {
-            if !enc.trim().eq_ignore_ascii_case("identity") {
+            && !enc.trim().eq_ignore_ascii_case("identity") {
                 return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
             }
-        }
 
         if let Some(expected_auth) = &self.authority {
             let req_auth = req
@@ -430,18 +429,15 @@ impl GrpcServer {
 /// (`"/prefix/tun|tunMulti"` -> `"/prefix/tun"`, `"/prefix/tunMulti"`).
 fn resolve_grpc_paths(service_name: &str, tun_name: &str, tun_multi_name: &str) -> (String, String) {
     let trimmed = service_name.trim();
-    if let Some(rest) = trimmed.strip_prefix('/') {
-        if let Some((prefix, pair)) = rest.rsplit_once('/') {
-            if let Some((custom_tun, custom_multi)) = pair.split_once('|') {
-                if !prefix.is_empty() && !custom_tun.is_empty() && !custom_multi.is_empty() {
+    if let Some(rest) = trimmed.strip_prefix('/')
+        && let Some((prefix, pair)) = rest.rsplit_once('/')
+            && let Some((custom_tun, custom_multi)) = pair.split_once('|')
+                && !prefix.is_empty() && !custom_tun.is_empty() && !custom_multi.is_empty() {
                     return (
                         format!("/{prefix}/{custom_tun}"),
                         format!("/{prefix}/{custom_multi}"),
                     );
                 }
-            }
-        }
-    }
     let service = trimmed.trim_matches('/');
     let tun = tun_name.trim_matches('/');
     let tun_multi = tun_multi_name.trim_matches('/');

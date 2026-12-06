@@ -25,6 +25,7 @@ const MAX_HEADER_BYTES: usize = 12 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // one per server
 enum SecurityMode {
     Plain,
     #[cfg(feature = "tls")]
@@ -34,6 +35,7 @@ enum SecurityMode {
 }
 
 /// Unified underlying transport stream (plain TCP or TLS/REALITY).
+#[allow(clippy::large_enum_variant)] // one per connection; boxing the TLS stream would add a pointer chase on every I/O
 pub enum TransportStream {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
@@ -252,15 +254,15 @@ impl HttpUpgradeServer {
             }
         };
 
-        if let Some(expected_host) = &self.host {
-            if !host_matches(&req.host, expected_host) {
-                let _ = with_optional_timeout(
-                    self.handshake_timeout,
-                    write_http_error(&mut io, 404, "Not Found"),
-                )
-                .await;
-                return Err(Error::HostMismatch);
-            }
+        if let Some(expected_host) = &self.host
+            && !host_matches(&req.host, expected_host)
+        {
+            let _ = with_optional_timeout(
+                self.handshake_timeout,
+                write_http_error(&mut io, 404, "Not Found"),
+            )
+            .await;
+            return Err(Error::HostMismatch);
         }
         if req.path != self.path {
             let _ = with_optional_timeout(

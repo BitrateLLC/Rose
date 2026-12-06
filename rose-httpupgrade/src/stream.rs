@@ -98,7 +98,7 @@ pub(crate) fn sha1(input: &[u8]) -> [u8; 20] {
     let mut h3: u32 = 0x10325476;
     let mut h4: u32 = 0xc3d2e1f0;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

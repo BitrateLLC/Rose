@@ -309,7 +309,7 @@ impl Profile {
     ) -> usize {
         let mut padding = if seq < self.pad_count
             || (payload_len > 0 && payload_len <= self.small_limit)
-            || seq % self.pad_interval == 0
+            || seq.is_multiple_of(self.pad_interval)
         {
             pick_i(
                 prf(&self.ns, LABEL_PAYLOAD_PAD, seq, payload_len as u32),
@@ -328,7 +328,7 @@ impl Profile {
             .min(MAX_EXTRA_PADDING);
         if salt_block_len > 0 {
             let threshold_input = payload_len + if payload_len == 0 { 0x27 } else { 0x37 };
-            let threshold = ((threshold_input * 25 + 0x4a) / 75).max(0xc0);
+            let threshold = (threshold_input * 25).div_ceil(75).max(0xc0);
             let overhead = salt_prefix_len + prefix_len + padding;
             if overhead < threshold {
                 let target = (threshold - salt_prefix_len - prefix_len)

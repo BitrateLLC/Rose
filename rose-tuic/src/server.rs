@@ -457,17 +457,17 @@ impl<D: Dialer + 'static> TuicServer<D> {
                 if dgram.len() < 2 || dgram[0] != TUIC_VERSION {
                     return;
                 }
-                if dgram[1] == CMD_PACKET {
-                    if let Ok(frag) = decode_packet_body(&dgram[2..]) {
-                        udp_dg.handle_fragment(
-                            &conn_dg,
-                            &server_dg.dialer,
-                            peer_addr,
-                            user_name,
-                            UdpRelayMode::NativeDatagram,
-                            frag,
-                        );
-                    }
+                if dgram[1] == CMD_PACKET
+                    && let Ok(frag) = decode_packet_body(&dgram[2..])
+                {
+                    udp_dg.handle_fragment(
+                        &conn_dg,
+                        &server_dg.dialer,
+                        peer_addr,
+                        user_name,
+                        UdpRelayMode::NativeDatagram,
+                        frag,
+                    );
                 }
             };
 

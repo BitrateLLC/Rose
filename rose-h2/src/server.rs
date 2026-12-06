@@ -449,10 +449,10 @@ where
         return plain_response(StatusCode::NOT_FOUND);
     }
 
-    if let Some(expected_method) = &state.method {
-        if req.method() != expected_method {
-            return plain_response(StatusCode::NOT_FOUND);
-        }
+    if let Some(expected_method) = &state.method
+        && req.method() != expected_method
+    {
+        return plain_response(StatusCode::NOT_FOUND);
     }
 
     let effective_peer = peer.map(|p| {

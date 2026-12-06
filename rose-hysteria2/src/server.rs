@@ -417,15 +417,14 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         let uni_task = tokio::spawn(async move {
             while let Ok(mut recv) = conn_uni.accept_uni().await {
                 tokio::spawn(async move {
-                    if let Ok(stream_type) = read_varint(&mut recv).await {
-                        if matches!(
+                    if let Ok(stream_type) = read_varint(&mut recv).await
+                        && matches!(
                             stream_type,
                             H3_STREAM_CONTROL | H3_STREAM_QPACK_ENCODER | H3_STREAM_QPACK_DECODER
                         ) {
                             let mut discard = [0u8; 512];
                             while let Ok(Some(_)) = recv.read(&mut discard).await {}
                         }
-                    }
                 });
             }
         });
@@ -564,9 +563,8 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             && method == "POST"
             && path == "/auth"
             && authority.eq_ignore_ascii_case("hysteria")
-        {
-            if let Some(presented) = auth_header {
-                if let Some(user_name) = self.authenticate(presented)
+            && let Some(presented) = auth_header
+                && let Some(user_name) = self.authenticate(presented)
                     && auth_claimed
                         .compare_exchange(
                             false,
@@ -614,8 +612,6 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
                     let _ = send.finish();
                     return;
                 }
-            }
-        }
 
         // Serve masquerade response for any non-auth or failed-auth HTTP/3 request
         let hdr_refs: Vec<(&str, &str)> = self

@@ -33,7 +33,7 @@ pub use error::{BoxError, Error, Result};
 pub use registry::Registry;
 pub use rose_core::{Address, BoxFuture, DefaultDialer, Destination, Dialer, Endpoint, SessionContext};
 pub use router::{
-    AnyRule, CidrRule, DialHook, DomainStrategy, DomainSuffixRule, ExactHostRule, HookedDialer,
+    AllOfRule, AnyRule, CidrRule, DialHook, DomainStrategy, DomainSuffixRule, ExactHostRule, HookedDialer,
     PortRule, RouteAction, RouteRule, RouterDialer, UserRule,
 };
 pub use runtime::{ComposedInbound, Runtime, RuntimeHandle};

@@ -86,3 +86,181 @@ async fn rejects_invalid_xudp_frames() {
         Err(Error::UnsupportedXudpNetwork(0x09))
     ));
 }
+
+/// Dialer whose connects to port 9 never complete (black-holed destination).
+struct BlackholeDialer;
+
+impl Dialer for BlackholeDialer {
+    fn connect_tcp<'a>(
+        &'a self,
+        _context: &'a SessionContext,
+        destination: &'a crate::Endpoint,
+    ) -> crate::BoxFuture<'a, Result<tokio::net::TcpStream>> {
+        Box::pin(async move {
+            if destination.port == 9 {
+                std::future::pending::<()>().await;
+            }
+            Ok(tokio::net::TcpStream::connect((destination.host.as_str(), destination.port)).await?)
+        })
+    }
+}
+
+fn tcp_new(sid: u16, port: u16, payload: &[u8]) -> Frame {
+    Frame {
+        session_id: sid,
+        status: SessionStatus::New,
+        option: if payload.is_empty() { 0 } else { OPTION_DATA },
+        network: Some(Network::Tcp),
+        destination: Some(Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), port)),
+        global_id: None,
+        payload: payload.to_vec(),
+    }
+}
+
+async fn spawn_echo_server() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut r, mut w) = sock.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+/// A black-holed TCP sub-stream dial must not stall sibling sub-streams, and a
+/// sub-stream gracefully ended while still dialing must still be relayed.
+#[tokio::test]
+async fn slow_tcp_dial_does_not_block_sibling_substreams() {
+    let echo_port = spawn_echo_server().await;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let relay = tokio::spawn(async move {
+        let ctx = SessionContext::default();
+        relay_mux(&ctx, &BlackholeDialer, server_r, server_w, MuxOptions::default()).await
+    });
+
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    write_frame(&mut client_w, &tcp_new(1, 9, b"")).await.unwrap();
+    write_frame(&mut client_w, &tcp_new(2, echo_port, b"hello")).await.unwrap();
+    write_frame(&mut client_w, &tcp_new(3, echo_port, b"ping")).await.unwrap();
+    write_frame(
+        &mut client_w,
+        &Frame {
+            session_id: 3,
+            status: SessionStatus::End,
+            option: 0,
+            network: None,
+            destination: None,
+            global_id: None,
+            payload: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut got_hello = false;
+    let mut got_ping = false;
+    let mut sid3_ended = false;
+    while !(got_hello && got_ping && sid3_ended) {
+        let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut client_r))
+            .await
+            .expect("sibling sub-streams stalled behind a black-holed dial")
+            .unwrap()
+            .unwrap();
+        match (frame.session_id, frame.status) {
+            (2, SessionStatus::Keep) => {
+                assert_eq!(frame.payload, b"hello");
+                got_hello = true;
+            }
+            (3, SessionStatus::Keep) => {
+                assert_eq!(frame.payload, b"ping");
+                got_ping = true;
+            }
+            (3, SessionStatus::End) => sid3_ended = true,
+            (1, _) => panic!("black-holed sub-stream unexpectedly produced a frame"),
+            _ => {}
+        }
+    }
+    relay.abort();
+}
+
+fn udp_new(sid: u16, gid: [u8; GLOBAL_ID_LEN], port: u16, payload: &[u8]) -> Frame {
+    Frame {
+        session_id: sid,
+        status: SessionStatus::New,
+        option: OPTION_DATA,
+        network: Some(Network::Udp),
+        destination: Some(Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), port)),
+        global_id: Some(gid),
+        payload: payload.to_vec(),
+    }
+}
+
+fn binding_active(registry: &XudpRegistry, gid: [u8; GLOBAL_ID_LEN]) -> Option<bool> {
+    let flows = registry.flows.lock().unwrap();
+    flows
+        .get(&(None, gid, false))
+        .map(|flow| flow.binding.lock().unwrap().is_some())
+}
+
+/// Re-using a session id with a different GlobalID must release the old binding
+/// immediately instead of pinning it until the whole mux connection closes.
+#[tokio::test]
+async fn reused_session_id_releases_old_global_id() {
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], from).await;
+        }
+    });
+
+    let registry = Arc::new(XudpRegistry::new());
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let relay_registry = Arc::clone(&registry);
+    let relay = tokio::spawn(async move {
+        let ctx = SessionContext::default();
+        let dialer = crate::DefaultDialer::new(None);
+        relay_mux(
+            &ctx,
+            &dialer,
+            server_r,
+            server_w,
+            MuxOptions {
+                allow_tcp: true,
+                registry: Some(relay_registry),
+            },
+        )
+        .await
+    });
+
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let gid_a = [1u8; GLOBAL_ID_LEN];
+    let gid_b = [2u8; GLOBAL_ID_LEN];
+    for (gid, payload) in [(gid_a, b"a"), (gid_b, b"b")] {
+        write_frame(&mut client_w, &udp_new(1, gid, echo_port, payload)).await.unwrap();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut client_r))
+                .await
+                .expect("no UDP reply")
+                .unwrap()
+                .unwrap();
+            if frame.status == SessionStatus::Keep && frame.payload == payload {
+                break;
+            }
+        }
+    }
+
+    assert_eq!(binding_active(&registry, gid_a), Some(false), "old GlobalID still bound");
+    assert_eq!(binding_active(&registry, gid_b), Some(true));
+    relay.abort();
+}

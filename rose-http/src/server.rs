@@ -375,11 +375,11 @@ impl<IO: AsyncRead + Unpin> AsyncRead for VersionSniffTimeoutIo<IO> {
                 if this.deadline.is_some() {
                     if this.first_request_seen.load(Ordering::Acquire) {
                         this.deadline = None;
-                    } else if let Some(sleep) = this.deadline.as_mut() {
-                        if sleep.as_mut().poll(cx).is_ready() {
-                            this.deadline = None;
-                            return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
-                        }
+                    } else if let Some(sleep) = this.deadline.as_mut()
+                        && sleep.as_mut().poll(cx).is_ready()
+                    {
+                        this.deadline = None;
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
                     }
                 }
                 Poll::Pending
@@ -514,10 +514,10 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
         if let Ok(s) = val.to_str() {
             for tok in s.split(',') {
                 let name = tok.trim();
-                if !name.is_empty() {
-                    if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
-                        nominated.push(hn);
-                    }
+                if !name.is_empty()
+                    && let Ok(hn) = HeaderName::from_bytes(name.as_bytes())
+                {
+                    nominated.push(hn);
                 }
             }
         }

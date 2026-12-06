@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,7 +65,9 @@ impl fmt::Debug for AnyTlsUser {
     }
 }
 
+// One per server; the size difference between variants is irrelevant here.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum SecurityMode {
     Plain,
     Tls(TlsConfig),
@@ -82,6 +85,9 @@ pub struct ServerConfig {
     pub dial_timeout: Option<Duration>,
     pub session_idle_timeout: Option<Duration>,
     pub max_streams_per_session: usize,
+    /// Maximum concurrent connections accepted by [`AnyTlsServer::serve_listener`]
+    /// (`None` = unlimited).
+    pub max_connections: Option<usize>,
 }
 
 impl ServerConfig {
@@ -95,7 +101,13 @@ impl ServerConfig {
             dial_timeout: Some(DEFAULT_DIAL_TIMEOUT),
             session_idle_timeout: Some(DEFAULT_SESSION_IDLE_TIMEOUT),
             max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
+            max_connections: None,
         }
+    }
+
+    pub fn with_max_connections(mut self, max_connections: Option<usize>) -> Self {
+        self.max_connections = max_connections;
+        self
     }
 
     pub fn with_tls(mut self, tls: TlsConfig) -> Self {
@@ -162,6 +174,7 @@ pub struct AnyTlsServer<D: Dialer = DefaultDialer> {
     dial_timeout: Option<Duration>,
     session_idle_timeout: Option<Duration>,
     max_streams_per_session: usize,
+    limiter: Option<Arc<Semaphore>>,
     dialer: Arc<D>,
 }
 
@@ -176,6 +189,7 @@ impl<D: Dialer> Clone for AnyTlsServer<D> {
             dial_timeout: self.dial_timeout,
             session_idle_timeout: self.session_idle_timeout,
             max_streams_per_session: self.max_streams_per_session,
+            limiter: self.limiter.clone(),
             dialer: Arc::clone(&self.dialer),
         }
     }
@@ -205,6 +219,9 @@ impl<D: Dialer + 'static> AnyTlsServer<D> {
             dial_timeout: config.dial_timeout,
             session_idle_timeout: config.session_idle_timeout,
             max_streams_per_session: config.max_streams_per_session.max(1),
+            limiter: config
+                .max_connections
+                .map(|limit| Arc::new(Semaphore::new(limit.max(1)))),
             dialer: Arc::new(dialer),
         })
     }
@@ -237,15 +254,26 @@ impl<D: Dialer + 'static> AnyTlsServer<D> {
     /// Serves incoming AnyTLS connections on an existing [`TcpListener`].
     pub async fn serve_listener(&self, listener: TcpListener) -> Result<()> {
         loop {
+            let permit = match &self.limiter {
+                Some(sem) => Some(
+                    Arc::clone(sem)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| std::io::Error::other("connection limiter closed"))?,
+                ),
+                None => None,
+            };
             let (stream, _) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(permit);
+                    tokio::time::sleep(rose_core::ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
             let server = self.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = server.serve_connection(stream).await;
             });
         }

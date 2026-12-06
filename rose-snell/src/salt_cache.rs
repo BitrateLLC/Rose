@@ -31,7 +31,7 @@ impl SaltReplayBloom {
         let bits_per_entry = -false_positive_rate.ln() / (ln2 * ln2);
         let bit_count = (expected_entries as f64 * bits_per_entry) as u32;
         let hash_count = (bits_per_entry * ln2).ceil() as usize;
-        let byte_len = ((bit_count as usize) + 7) / 8;
+        let byte_len = (bit_count as usize).div_ceil(8);
         Self {
             bits: vec![0u8; byte_len],
             bit_count,

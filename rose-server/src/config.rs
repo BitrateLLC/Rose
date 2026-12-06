@@ -16,7 +16,8 @@ use rose_runtime::transports::{
     ShadowTlsTransport, WsTransport, XhttpTransport,
 };
 use rose_runtime::{
-    CidrRule, ComposedInbound, DomainStrategy, DomainSuffixRule, ExactHostRule, Inbound, PortRule,
+    AllOfRule, CidrRule, ComposedInbound, DomainStrategy, DomainSuffixRule, ExactHostRule, Inbound,
+    PortRule,
     RouterDialer, Runtime, ShutdownSignal, StreamProtocol, StreamTransport, TcpTransport, UserRule,
 };
 use std::collections::BTreeMap;
@@ -116,22 +117,25 @@ fn parse_routing(val: &JsonValue, path: &str) -> ConfigResult<Arc<dyn Dialer>> {
                     "{rpath}.action: unsupported action '{action}' (supported: 'reject')"
                 ));
             }
+            // All matchers in one rule object are combined with logical AND
+            // (Xray-compatible), e.g. `{cidr: 10.0.0.0/8, port: 22}` rejects only 10/8:22.
+            let mut all_of = AllOfRule::new();
             let mut matched_any = false;
             if let Some(cidr) = opt_str(robj, "cidr", &rpath)? {
                 let rule = CidrRule::parse(cidr).map_err(|e| format!("{rpath}.cidr: {e}"))?;
-                router = router.reject(rule);
+                all_of.push(rule);
                 matched_any = true;
             }
             if let Some(suffix) = opt_str(robj, "domain_suffix", &rpath)? {
-                router = router.reject(DomainSuffixRule::new(suffix));
+                all_of.push(DomainSuffixRule::new(suffix));
                 matched_any = true;
             }
             if let Some(host) = opt_str(robj, "host", &rpath)? {
-                router = router.reject(ExactHostRule::new(host));
+                all_of.push(ExactHostRule::new(host));
                 matched_any = true;
             }
             if let Some(port) = opt_u16(robj, "port", &rpath)? {
-                router = router.reject(PortRule::exact(port));
+                all_of.push(PortRule::exact(port));
                 matched_any = true;
             }
             if let Some(range_val) = robj.get("port_range") {
@@ -141,11 +145,11 @@ fn parse_routing(val: &JsonValue, path: &str) -> ConfigResult<Arc<dyn Dialer>> {
                 }
                 let start = expect_u16(&arr[0], &format!("{rpath}.port_range[0]"))?;
                 let end = expect_u16(&arr[1], &format!("{rpath}.port_range[1]"))?;
-                router = router.reject(PortRule::range(start, end));
+                all_of.push(PortRule::range(start, end));
                 matched_any = true;
             }
             if let Some(user) = opt_str(robj, "user", &rpath)? {
-                router = router.reject(UserRule::new(user));
+                all_of.push(UserRule::new(user));
                 matched_any = true;
             }
             if !matched_any {
@@ -153,6 +157,7 @@ fn parse_routing(val: &JsonValue, path: &str) -> ConfigResult<Arc<dyn Dialer>> {
                     "{rpath}: specify at least one matcher (cidr, domain_suffix, host, port, port_range, user)"
                 ));
             }
+            router = router.reject(all_of);
         }
     }
 
@@ -500,12 +505,12 @@ fn build_inbounds(
             }
         }
         "snell-v6" => {
-            if let Some(v) = opt_u64(obj, "version", path)? {
-                if v != 6 {
-                    return Err(format!(
-                        "{path}.version: snell-v6 only supports version 6, got {v}"
-                    ));
-                }
+            if let Some(v) = opt_u64(obj, "version", path)?
+                && v != 6
+            {
+                return Err(format!(
+                    "{path}.version: snell-v6 only supports version 6, got {v}"
+                ));
             }
             let psk = req_str(obj, "psk", path)?;
             let mut cfg = rose_snell::V6ServerConfig::new(listen.clone(), psk.as_bytes());
@@ -706,6 +711,7 @@ fn build_transport(
 
     let obj = expect_object(val, path)?;
     let kind = opt_str(obj, "type", path)?.unwrap_or("tcp").to_ascii_lowercase();
+    warn_if_client_ip_trust_open(obj, path);
     validate_transport_keys(obj, &kind, path)?;
 
     match kind.as_str() {
@@ -1474,7 +1480,7 @@ fn reject_unknown_keys(
     path: &str,
 ) -> ConfigResult<()> {
     for key in obj.keys() {
-        if !allowed.iter().any(|a| *a == key.as_str()) {
+        if !allowed.contains(&key.as_str()) {
             return Err(format!("{path}.{key}: unknown configuration field"));
         }
     }
@@ -1597,6 +1603,34 @@ fn warn_if_public_open_proxy(tag: &str, proto: &str, listen_host: &str) {
     if !is_loopback_listen(listen_host) {
         eprintln!(
             "[rose] WARNING: inbound '{tag}' ({proto}) has no users configured and binds non-loopback address {listen_host} (open proxy risk)"
+        );
+    }
+}
+
+/// Warns when a transport derives the client IP from PROXY protocol or forwarding
+/// headers while accepting them from *any* peer (empty `trusted_proxies`). Any
+/// directly connecting client could then spoof its source IP (bypassing per-user
+/// device limits and polluting online-IP reports). Kept as a warning (not an
+/// error) so existing CDN deployments keep working.
+fn warn_if_client_ip_trust_open(obj: &BTreeMap<String, JsonValue>, path: &str) {
+    let pp = opt_bool(obj, "accept_proxy_protocol", path)
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let xff = opt_string_vec(obj, "trusted_x_forwarded_for", path)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()));
+    let restricted = opt_string_vec(obj, "trusted_proxies", path)
+        .ok()
+        .flatten()
+        .is_some_and(|v| !v.is_empty());
+    if (pp || xff) && !restricted {
+        eprintln!(
+            "[WARN] {path}: {} accepted from any peer because 'trusted_proxies' is empty; \
+             clients can spoof their source IP (device limits / online IPs). \
+             Set 'trusted_proxies' to your load balancer / CDN ranges.",
+            if pp { "PROXY protocol" } else { "trusted_x_forwarded_for" }
         );
     }
 }

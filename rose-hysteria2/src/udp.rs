@@ -391,7 +391,7 @@ impl UdpState {
             };
             match socket.try_send_to(payload, target_addr) {
                 Ok(sent) => {
-                    dialer.record_udp(ctx, sent as u64, 0);
+                    rose_core::wait_udp_rate_limit(dialer.record_udp(ctx, sent as u64, 0)).await;
                     break;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -401,7 +401,7 @@ impl UdpState {
                     )
                     .await
                     {
-                        dialer.record_udp(ctx, sent as u64, 0);
+                        rose_core::wait_udp_rate_limit(dialer.record_udp(ctx, sent as u64, 0)).await;
                         break;
                     }
                 }
@@ -609,7 +609,7 @@ impl UdpState {
                     Err(_) => break,
                 };
                 last_active_ms.store(state.elapsed_ms(), Ordering::Relaxed);
-                dialer.record_udp(&ctx, 0, n as u64);
+                rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, 0, n as u64)).await;
                 let addr_str = normalize_addr(src_addr).to_string();
                 let packet_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
                 state.send_fragmented_reply(&conn, session_id, packet_id, &addr_str, &buf[..n]);
@@ -708,10 +708,9 @@ impl UdpState {
         if map
             .get(&session_id)
             .is_some_and(|s| s.generation == generation)
+            && let Some(session) = map.remove(&session_id)
         {
-            if let Some(session) = map.remove(&session_id) {
-                let _ = session.shutdown.send(true);
-            }
+            let _ = session.shutdown.send(true);
         }
     }
 

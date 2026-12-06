@@ -644,10 +644,10 @@ where
                         frame = body.frame() => {
                             match frame {
                                 Some(Ok(frame)) => {
-                                    if let Ok(data) = frame.into_data() {
-                                        if !data.is_empty() && stream_writer.push(Ok(data)).await.is_err() {
-                                            break;
-                                        }
+                                    if let Ok(data) = frame.into_data()
+                                        && !data.is_empty() && stream_writer.push(Ok(data)).await.is_err()
+                                    {
+                                        break;
                                     }
                                 }
                                 Some(Err(error)) => {
@@ -730,10 +730,10 @@ where
 
         let mut body_payload = Vec::new();
         if matches!(data_placement, Placement::Auto | Placement::Body) {
-            if let Some(exact) = req.body().size_hint().exact() {
-                if exact as usize > max_each_post {
-                    return empty_response(StatusCode::PAYLOAD_TOO_LARGE, resp_headers);
-                }
+            if let Some(exact) = req.body().size_hint().exact()
+                && exact as usize > max_each_post
+            {
+                return empty_response(StatusCode::PAYLOAD_TOO_LARGE, resp_headers);
             }
             let mut incoming = req.into_body();
             let read_body = async {
@@ -817,10 +817,10 @@ where
             );
         }
 
-        if let Some(session) = &current_session {
-            if !session.try_claim_downlink() {
-                return empty_response(StatusCode::CONFLICT, resp_headers);
-            }
+        if let Some(session) = &current_session
+            && !session.try_claim_downlink()
+        {
+            return empty_response(StatusCode::CONFLICT, resp_headers);
         }
 
         let (mut up_tx, up_rx) = tokio::io::duplex(DUPLEX_BUF_SIZE);
@@ -859,10 +859,10 @@ where
                 while let Some(frame) = incoming.frame().await {
                     match frame {
                         Ok(frame) => {
-                            if let Ok(data) = frame.into_data() {
-                                if !data.is_empty() && up_tx.write_all(&data).await.is_err() {
-                                    break;
-                                }
+                            if let Ok(data) = frame.into_data()
+                                && !data.is_empty() && up_tx.write_all(&data).await.is_err()
+                            {
+                                break;
                             }
                         }
                         Err(_) => break,

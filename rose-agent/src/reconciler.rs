@@ -2,7 +2,7 @@
 //! performs zero-downtime `update_users`, flushes final traffic on node teardown,
 //! and atomically persists `snapshot.json` in the configured directory.
 
-use crate::builder::{build_node, build_router, UserUpdater};
+use crate::builder::{build_node, build_router, extract_user_names, UserUpdater};
 use crate::error::{Error, Result};
 use crate::json::{self, JsonValue};
 use crate::protocol::{DesiredState, NodeSpec};
@@ -160,24 +160,28 @@ impl Reconciler {
 
             if !need_recreate {
                 // Structural config identical -> zero-downtime in-place user update!
-                if let Some(active) = self.nodes.get_mut(node_id) {
-                    if let Some(updater) = &active.updater {
-                        match updater(&spec.users) {
-                            Ok(()) => active.error = None,
-                            Err(err) => active.error = Some(err.to_string()),
-                        }
+                if let Some(active) = self.nodes.get_mut(node_id)
+                    && let Some(updater) = &active.updater
+                {
+                    match updater(&spec.users) {
+                        Ok(()) => active.error = None,
+                        Err(err) => active.error = Some(err.to_string()),
                     }
                 }
+                self.sync_draining_users(*node_id, &spec.users);
                 continue;
             }
 
-            if self.nodes.contains_key(node_id) {
-                if let Some(delta) = self.stop_and_remove_node(*node_id).await {
-                    flushed.push(delta);
-                }
+            if self.nodes.contains_key(node_id)
+                && let Some(delta) = self.stop_and_remove_node(*node_id).await
+            {
+                flushed.push(delta);
             }
 
             self.spawn_node(spec).await;
+            // Sessions still draining on replaced instance(s) of this node must also
+            // lose users the new user list dropped.
+            self.sync_draining_users(*node_id, &spec.users);
         }
 
         self.desired = DesiredState {
@@ -203,6 +207,7 @@ impl Reconciler {
             updater(&users)?;
             active.error = None;
         }
+        self.sync_draining_users(node_id, &users);
         // Update stored desired state + snapshot so restarts keep the latest users.
         for spec in &mut self.desired.nodes {
             if spec.node_id == node_id {
@@ -322,6 +327,23 @@ impl Reconciler {
         orphaned
     }
 
+    /// Applies `users` (the node's current panel user list) to metrics of previous
+    /// instances of `node_id` that still have open sessions, so users removed from the
+    /// list are revoked there too instead of keeping their pre-rebuild connections.
+    fn sync_draining_users(&self, node_id: u64, users: &[JsonValue]) {
+        let draining = self
+            .draining_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !draining.iter().any(|m| m.node_id == node_id) {
+            return;
+        }
+        let names = extract_user_names(users);
+        for metrics in draining.iter().filter(|m| m.node_id == node_id) {
+            metrics.sync_users(names.clone());
+        }
+    }
+
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
@@ -332,7 +354,7 @@ impl Reconciler {
             Ok(built) => {
                 let mut spawned_tags = Vec::new();
                 let mut spawn_err: Option<String> = None;
-                for (tag, inbound) in built.inbound_tags.iter().zip(built.inbounds.into_iter()) {
+                for (tag, inbound) in built.inbound_tags.iter().zip(built.inbounds) {
                     match self.runtime.spawn_arc_inbound(inbound).await {
                         Ok(()) => spawned_tags.push(tag.clone()),
                         Err(err) => {

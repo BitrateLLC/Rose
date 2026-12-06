@@ -443,10 +443,10 @@ fn find_file_recursive(dir: &Path, target_name: &str, max_depth: usize) -> Optio
         if p.is_file() && p.file_name().is_some_and(|n| n == target_name) {
             return Some(p);
         }
-        if max_depth > 0 && p.is_dir() {
-            if let Some(found) = find_file_recursive(&p, target_name, max_depth - 1) {
-                return Some(found);
-            }
+        if max_depth > 0 && p.is_dir()
+            && let Some(found) = find_file_recursive(&p, target_name, max_depth - 1)
+        {
+            return Some(found);
         }
     }
     None
@@ -746,15 +746,15 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
             if std::fs::create_dir_all(&state_dir).is_ok() {
                 let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o750));
                 apply_owner(&state_dir, Some((orig_uid, orig_gid)));
-                if legacy_snapshot.exists() && !new_snapshot.exists() {
-                    if std::fs::copy(&legacy_snapshot, &new_snapshot).is_ok() {
-                        let _ = std::fs::set_permissions(
-                            &new_snapshot,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                        apply_owner(&new_snapshot, Some((orig_uid, orig_gid)));
-                        legacy_snapshot_copied = true;
-                    }
+                if legacy_snapshot.exists() && !new_snapshot.exists()
+                    && std::fs::copy(&legacy_snapshot, &new_snapshot).is_ok()
+                {
+                    let _ = std::fs::set_permissions(
+                        &new_snapshot,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                    apply_owner(&new_snapshot, Some((orig_uid, orig_gid)));
+                    legacy_snapshot_copied = true;
                 }
                 if let Ok(raw_agent) = std::fs::read_to_string(&agent_file) {
                     let old_pat = format!("\"{}\"", legacy_snapshot.display());

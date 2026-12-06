@@ -21,7 +21,7 @@ pub(crate) const MAX_HEADERS_FRAME_LEN: usize = 64 * 1024;
 pub(crate) const MAX_SETTINGS_FRAME_LEN: usize = 16 * 1024;
 
 pub(crate) fn is_grease(v: u64) -> bool {
-    v >= 0x21 && (v - 0x21) % 0x1f == 0
+    v >= 0x21 && (v - 0x21).is_multiple_of(0x1f)
 }
 
 pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) -> Result<()> {

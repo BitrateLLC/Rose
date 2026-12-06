@@ -141,6 +141,9 @@ impl AsyncWrite for XhttpWriteHalf {
 /// drop cleanup hook so session state is released immediately on disconnect.
 pub(crate) struct DuplexBody {
     reader: DuplexStream,
+    /// Reusable read buffer: only the bytes handed out are re-zeroed, and polls that
+    /// return `Pending` allocate nothing.
+    buf: BytesMut,
     on_drop: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -151,6 +154,7 @@ impl DuplexBody {
     ) -> Self {
         Self {
             reader,
+            buf: BytesMut::new(),
             on_drop: Some(Box::new(on_drop)),
         }
     }
@@ -158,6 +162,7 @@ impl DuplexBody {
     pub(crate) fn plain(reader: DuplexStream) -> Self {
         Self {
             reader,
+            buf: BytesMut::new(),
             on_drop: None,
         }
     }
@@ -179,17 +184,19 @@ impl Body for DuplexBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        let mut buf = BytesMut::zeroed(STREAM_BODY_CHUNK_SIZE);
-        let mut read_buf = ReadBuf::new(&mut buf);
-        match Pin::new(&mut self.reader).poll_read(cx, &mut read_buf) {
+        let this = &mut *self;
+        if this.buf.len() < STREAM_BODY_CHUNK_SIZE {
+            this.buf.resize(STREAM_BODY_CHUNK_SIZE, 0);
+        }
+        let mut read_buf = ReadBuf::new(&mut this.buf[..STREAM_BODY_CHUNK_SIZE]);
+        match Pin::new(&mut this.reader).poll_read(cx, &mut read_buf) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
                 let n = read_buf.filled().len();
                 if n == 0 {
                     Poll::Ready(None)
                 } else {
-                    buf.truncate(n);
-                    Poll::Ready(Some(Ok(Frame::data(buf.freeze()))))
+                    Poll::Ready(Some(Ok(Frame::data(this.buf.split_to(n).freeze()))))
                 }
             }
             Poll::Ready(Err(_)) => Poll::Ready(None),

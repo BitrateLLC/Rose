@@ -15,6 +15,7 @@ const MAX_V2_DATA_CHUNK: usize = 16384;
 const MAX_V3_DATA_CHUNK: usize = 16384 - 4;
 const MAX_CONSECUTIVE_CCS: usize = 4;
 
+#[allow(clippy::large_enum_variant)] // one per connection; boxing would add a pointer chase on every frame
 pub(crate) enum FrameMode {
     /// ShadowTLS v1: raw plaintext TCP passthrough after TLS 1.2 handshake completes.
     V1Raw,
@@ -279,7 +280,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsWriter<W> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain(cx)? {
+        if this.poll_drain(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {
@@ -319,7 +320,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsWriter<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain(cx)? {
+        if this.poll_drain(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -327,7 +328,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsWriter<W> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain(cx)? {
+        if this.poll_drain(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)

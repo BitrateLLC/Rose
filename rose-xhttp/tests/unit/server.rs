@@ -1,3 +1,6 @@
+// Tests start from `ServerConfig::default()` and tweak only the fields under test.
+#![allow(clippy::field_reassign_with_default)]
+
 use super::*;
 use crate::config::RangeConfig;
 use crate::xpadding::{generate_padding, PaddingMethod};

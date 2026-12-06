@@ -87,8 +87,11 @@ pub fn encode_h3_request(
     out.freeze()
 }
 
+/// `(status, headers, body)` of a decoded HTTP/3 response.
+pub type H3Response = (u16, Vec<(String, String)>, Vec<u8>);
+
 /// Decodes an HTTP/3 response stream (`HEADERS` + optional `DATA`) for client/test verification.
-pub fn decode_h3_response(mut buf: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+pub fn decode_h3_response(mut buf: &[u8]) -> Result<H3Response> {
     let mut status = 0u16;
     let mut headers = Vec::new();
     let mut body = Vec::new();

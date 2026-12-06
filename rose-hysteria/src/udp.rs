@@ -218,14 +218,12 @@ impl FragmentCache {
             self.reap_expired_in_place(now);
         }
 
-        if let Some(existing) = self.entries.get(&key) {
-            if existing.frag_count != msg.frag_count
-                || now.saturating_duration_since(existing.created) >= FRAGMENT_TTL
-            {
-                if let Some(old) = self.entries.remove(&key) {
-                    self.total_bytes = self.total_bytes.saturating_sub(old.total_bytes);
-                }
-            }
+        if let Some(existing) = self.entries.get(&key)
+            && (existing.frag_count != msg.frag_count
+                || now.saturating_duration_since(existing.created) >= FRAGMENT_TTL)
+            && let Some(old) = self.entries.remove(&key)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.total_bytes);
         }
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_FRAGMENTS {
             return FragmentPush::Dropped;
@@ -507,10 +505,10 @@ impl UdpManager {
         let mut cache = self.dns_cache.write().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= MAX_DNS_CACHE_ENTRIES && !cache.contains_key(&key) {
             cache.retain(|_, v| now < v.expires_at);
-            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                if let Some(evict_key) = cache.keys().next().cloned() {
-                    cache.remove(&evict_key);
-                }
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES
+                && let Some(evict_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&evict_key);
             }
         }
         cache.insert(
@@ -582,14 +580,14 @@ impl UdpManager {
             };
             match sock.try_send_to(payload, target) {
                 Ok(sent) => {
-                    self.dialer.record_udp(ctx, sent as u64, 0);
+                    rose_core::wait_udp_rate_limit(self.dialer.record_udp(ctx, sent as u64, 0)).await;
                     return;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     if let Ok(Ok(sent)) =
                         tokio::time::timeout(UDP_SEND_TIMEOUT, sock.send_to(payload, target)).await
                     {
-                        self.dialer.record_udp(ctx, sent as u64, 0);
+                        rose_core::wait_udp_rate_limit(self.dialer.record_udp(ctx, sent as u64, 0)).await;
                         return;
                     }
                 }
@@ -687,7 +685,7 @@ impl UdpManager {
                     }
                     let canonical = SocketAddr::new(src.ip().to_canonical(), src.port());
                     last_active_ms.store(self.elapsed_ms(), Ordering::Relaxed);
-                    self.dialer.record_udp(&ctx, 0, n as u64);
+                    rose_core::wait_udp_rate_limit(self.dialer.record_udp(&ctx, 0, n as u64)).await;
                     let host = canonical.ip().to_string();
                     self.send_datagram_back(session_id, &host, canonical.port(), &buf[..n]);
                 }
@@ -795,10 +793,10 @@ impl UdpManager {
                 frag_count: total_frags as u8,
                 data: chunk.to_vec(),
             };
-            if let Some(raw) = encode_udp_message(&msg) {
-                if !self.send_quinn_datagram(Bytes::from(raw)) {
-                    break;
-                }
+            if let Some(raw) = encode_udp_message(&msg)
+                && !self.send_quinn_datagram(Bytes::from(raw))
+            {
+                break;
             }
         }
     }

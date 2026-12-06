@@ -9,8 +9,6 @@ use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::RandomizedSigner;
 use rand_core::OsRng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pss::BlindedSigningKey;
-use rsa::signature::SignatureEncoding;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::io;
 use std::pin::Pin;
@@ -65,9 +63,9 @@ pub const GROUP_SECP256R1: u16 = 0x0017;
 pub const GROUP_X25519: u16 = 0x001d;
 
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
-const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
-const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
-const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
+pub(crate) const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub(crate) const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+pub(crate) const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
 const SIG_ED25519: u16 = 0x0807;
 
 const MAX_PLAINTEXT_RECORD: usize = 16_384;
@@ -217,12 +215,41 @@ impl Transcript {
     }
 }
 
+/// RSA-PSS (blinded, salt length = digest length) signature over `message`,
+/// borrowing the private key instead of cloning it for every handshake.
+pub(crate) fn rsa_pss_sign(key: &rsa::RsaPrivateKey, scheme: u16, message: &[u8]) -> Result<Vec<u8>> {
+    let mut rng = OsRng;
+    let signed = match scheme {
+        SIG_RSA_PSS_RSAE_SHA256 => key.sign_with_rng(
+            &mut rng,
+            rsa::Pss::new_blinded::<Sha256>(),
+            &Sha256::digest(message),
+        ),
+        SIG_RSA_PSS_RSAE_SHA384 => key.sign_with_rng(
+            &mut rng,
+            rsa::Pss::new_blinded::<Sha384>(),
+            &Sha384::digest(message),
+        ),
+        SIG_RSA_PSS_RSAE_SHA512 => key.sign_with_rng(
+            &mut rng,
+            rsa::Pss::new_blinded::<Sha512>(),
+            &Sha512::digest(message),
+        ),
+        _ => {
+            return Err(Error::TlsHandshake(format!(
+                "unsupported RSA-PSS signature scheme 0x{scheme:04x}"
+            )));
+        }
+    };
+    signed.map_err(|e| Error::TlsHandshake(format!("RSA-PSS signing failed: {e}")))
+}
+
 /// Supported server signing keys for TLS 1.3 `CertificateVerify`.
 #[derive(Clone)]
 pub enum ServerSigningKey {
     Ed25519(ed25519_dalek::SigningKey),
     EcdsaP256(p256::ecdsa::SigningKey),
-    Rsa(rsa::RsaPrivateKey),
+    Rsa(Arc<rsa::RsaPrivateKey>),
 }
 
 impl std::fmt::Debug for ServerSigningKey {
@@ -249,10 +276,10 @@ impl ServerSigningKey {
             return Ok(Self::EcdsaP256(p256::ecdsa::SigningKey::from(secret)));
         }
         if let Ok(key) = rsa::RsaPrivateKey::from_pkcs8_pem(pem) {
-            return Ok(Self::Rsa(key));
+            return Ok(Self::Rsa(Arc::new(key)));
         }
         if let Ok(key) = rsa::RsaPrivateKey::from_pkcs1_pem(pem) {
-            return Ok(Self::Rsa(key));
+            return Ok(Self::Rsa(Arc::new(key)));
         }
         Err(Error::InvalidTlsConfig(
             "unsupported or malformed private key PEM (expected Ed25519, ECDSA P-256, or RSA)"
@@ -305,22 +332,7 @@ impl ServerSigningKey {
                         "client does not support RSA-PSS signature schemes".to_owned(),
                     ));
                 };
-                let mut rng = OsRng;
-                let sig = match scheme {
-                    SIG_RSA_PSS_RSAE_SHA256 => {
-                        let signer = BlindedSigningKey::<Sha256>::new(key.clone());
-                        signer.sign_with_rng(&mut rng, &content).to_vec()
-                    }
-                    SIG_RSA_PSS_RSAE_SHA384 => {
-                        let signer = BlindedSigningKey::<Sha384>::new(key.clone());
-                        signer.sign_with_rng(&mut rng, &content).to_vec()
-                    }
-                    SIG_RSA_PSS_RSAE_SHA512 => {
-                        let signer = BlindedSigningKey::<Sha512>::new(key.clone());
-                        signer.sign_with_rng(&mut rng, &content).to_vec()
-                    }
-                    _ => unreachable!(),
-                };
+                let sig = rsa_pss_sign(key, scheme, &content)?;
                 Ok((scheme, sig))
             }
         }
@@ -332,12 +344,15 @@ impl ServerSigningKey {
             Self::EcdsaP256(key) => p256::PublicKey::from_public_key_der(spki_der)
                 .is_ok_and(|pk| pk == p256::PublicKey::from(key.verifying_key())),
             Self::Rsa(key) => rsa::RsaPublicKey::from_public_key_der(spki_der)
-                .is_ok_and(|pk| pk == rsa::RsaPublicKey::from(key)),
+                .is_ok_and(|pk| pk == rsa::RsaPublicKey::from(key.as_ref())),
         }
     }
 }
 
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+/// `(tag, full_tlv, value, rest)` of one DER TLV element.
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
     let &tag = input.first()?;
     let &len_byte = input.get(1)?;
     let (header_len, len) = if len_byte < 0x80 {
@@ -626,11 +641,11 @@ pub async fn read_client_hello<R: AsyncRead + Unpin>(
             expected_handshake_len = Some(total);
         }
 
-        if let Some(total) = expected_handshake_len {
-            if handshake_bytes.len() >= total {
-                handshake_bytes.truncate(total);
-                break;
-            }
+        if let Some(total) = expected_handshake_len
+            && handshake_bytes.len() >= total
+        {
+            handshake_bytes.truncate(total);
+            break;
         }
     }
 
@@ -667,11 +682,11 @@ fn parse_client_hello_handshake(
     }
     let cs_len = u16::from_be_bytes([b[offset], b[offset + 1]]) as usize;
     offset += 2;
-    if cs_len == 0 || cs_len % 2 != 0 || offset + cs_len > b.len() {
+    if cs_len == 0 || !cs_len.is_multiple_of(2) || offset + cs_len > b.len() {
         return Err(raw_wire_bytes);
     }
     let mut cipher_suites = Vec::with_capacity(cs_len / 2);
-    for chunk in b[offset..offset + cs_len].chunks_exact(2) {
+    for chunk in b[offset..offset + cs_len].as_chunks::<2>().0 {
         cipher_suites.push(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
     offset += cs_len;
@@ -725,10 +740,10 @@ fn parse_client_hello_handshake(
                             let name_type = ext[p];
                             let name_len = u16::from_be_bytes([ext[p + 1], ext[p + 2]]) as usize;
                             p += 3;
-                            if p + name_len <= end && name_type == 0x00 {
-                                if let Ok(name) = std::str::from_utf8(&ext[p..p + name_len]) {
-                                    sni = Some(name.to_owned());
-                                }
+                            if p + name_len <= end && name_type == 0x00
+                                && let Ok(name) = std::str::from_utf8(&ext[p..p + name_len])
+                            {
+                                sni = Some(name.to_owned());
                             }
                             p += name_len;
                         }
@@ -737,8 +752,8 @@ fn parse_client_hello_handshake(
                 EXT_SUPPORTED_GROUPS => {
                     if ext.len() >= 2 {
                         let len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-                        if 2 + len <= ext.len() && len % 2 == 0 {
-                            for chunk in ext[2..2 + len].chunks_exact(2) {
+                        if 2 + len <= ext.len() && len.is_multiple_of(2) {
+                            for chunk in ext[2..2 + len].as_chunks::<2>().0 {
                                 supported_groups.push(u16::from_be_bytes([chunk[0], chunk[1]]));
                             }
                         }
@@ -747,8 +762,8 @@ fn parse_client_hello_handshake(
                 EXT_SIGNATURE_ALGORITHMS => {
                     if ext.len() >= 2 {
                         let len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-                        if 2 + len <= ext.len() && len % 2 == 0 {
-                            for chunk in ext[2..2 + len].chunks_exact(2) {
+                        if 2 + len <= ext.len() && len.is_multiple_of(2) {
+                            for chunk in ext[2..2 + len].as_chunks::<2>().0 {
                                 signature_algorithms.push(u16::from_be_bytes([chunk[0], chunk[1]]));
                             }
                         }
@@ -762,10 +777,10 @@ fn parse_client_hello_handshake(
                         while p < end {
                             let plen = ext[p] as usize;
                             p += 1;
-                            if p + plen <= end {
-                                if let Ok(proto) = std::str::from_utf8(&ext[p..p + plen]) {
-                                    alpn.push(proto.to_owned());
-                                }
+                            if p + plen <= end
+                                && let Ok(proto) = std::str::from_utf8(&ext[p..p + plen])
+                            {
+                                alpn.push(proto.to_owned());
                             }
                             p += plen;
                         }
@@ -774,8 +789,8 @@ fn parse_client_hello_handshake(
                 EXT_SUPPORTED_VERSIONS => {
                     if !ext.is_empty() {
                         let len = ext[0] as usize;
-                        if 1 + len <= ext.len() && len % 2 == 0 {
-                            for chunk in ext[1..1 + len].chunks_exact(2) {
+                        if len < ext.len() && len.is_multiple_of(2) {
+                            for chunk in ext[1..1 + len].as_chunks::<2>().0 {
                                 if u16::from_be_bytes([chunk[0], chunk[1]]) == TLS_VERSION_1_3 {
                                     supports_tls13 = true;
                                 }
@@ -783,8 +798,8 @@ fn parse_client_hello_handshake(
                         }
                     }
                 }
-                EXT_KEY_SHARE => {
-                    if ext.len() >= 2 {
+                EXT_KEY_SHARE
+                    if ext.len() >= 2 => {
                         let len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
                         let mut p = 2;
                         let end = (2 + len).min(ext.len());
@@ -798,7 +813,6 @@ fn parse_client_hello_handshake(
                             p += klen;
                         }
                     }
-                }
                 _ => {}
             }
         }
@@ -1040,10 +1054,22 @@ async fn complete_tls13_server_handshake_inner(
                 stream.flush().await?;
 
                 let ch2 = read_client_hello_after_hrr(&mut stream).await?;
-                if !ch2.supports_tls13 || !ch2.cipher_suites.contains(&suite.id()) {
+                // RFC 8446 §4.1.2: ClientHello2 must repeat ClientHello1 apart from
+                // key_share/cookie/early_data/padding; in particular the SNI that was
+                // already checked against `server_names` must not change.
+                let same_sni = match (&ch2.sni, &initial_client_hello.sni) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_sni
+                    || ch2.session_id != initial_client_hello.session_id
+                    || !ch2.supports_tls13
+                    || !ch2.cipher_suites.contains(&suite.id())
+                {
                     let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 47]).await;
                     return Err(Error::TlsHandshake(
-                        "ClientHello2 did not preserve negotiated TLS 1.3 suite".to_owned(),
+                        "ClientHello2 changed SNI/session_id or dropped the negotiated TLS 1.3 suite".to_owned(),
                     ));
                 }
                 transcript.update(&msg_hash);
@@ -1618,12 +1644,7 @@ fn select_cipher_suite(
 }
 
 fn select_hrr_group(supported_groups: &[u16]) -> Option<u16> {
-    for &preferred in &[GROUP_X25519, GROUP_SECP256R1] {
-        if supported_groups.contains(&preferred) {
-            return Some(preferred);
-        }
-    }
-    None
+    [GROUP_X25519, GROUP_SECP256R1].iter().find(|&&preferred| supported_groups.contains(&preferred)).copied()
 }
 
 fn build_hello_retry_request(session_id: &[u8], cipher_suite: u16, selected_group: u16) -> Vec<u8> {
@@ -1689,7 +1710,10 @@ fn emit_mimic_handshake_records(
     Ok(())
 }
 
-fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<Option<(u16, Vec<u8>, Vec<u8>)>> {
+/// `(group, server_key_share, shared_secret)` of a negotiated key exchange.
+type NegotiatedKeyShare = (u16, Vec<u8>, Vec<u8>);
+
+fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<Option<NegotiatedKeyShare>> {
     if let Some(res) = negotiate_key_share_for_group(client_hello, GROUP_X25519)? {
         return Ok(Some(res));
     }
@@ -1699,7 +1723,7 @@ fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<Option<(u16, 
 fn negotiate_key_share_for_group(
     client_hello: &ParsedClientHello,
     group: u16,
-) -> Result<Option<(u16, Vec<u8>, Vec<u8>)>> {
+) -> Result<Option<NegotiatedKeyShare>> {
     if group == GROUP_X25519 {
         let Some(peer_pub) = client_hello.x25519_key_share() else {
             return Ok(None);
@@ -2242,15 +2266,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for TlsReader<R> {
                     this.record_state = ReadRecordState::Header { buf: [0; 5], pos: 0 };
 
                     match header_copy[0] {
-                        RECORD_CHANGE_CIPHER_SPEC => continue,
-                        RECORD_ALERT => {
+                        // RFC 8446 §5: after the handshake every record (including
+                        // alerts) is protected; a plaintext CCS or alert is an
+                        // `unexpected_message`. Accepting a plaintext close_notify
+                        // would let an on-path attacker forge a clean EOF.
+                        RECORD_CHANGE_CIPHER_SPEC | RECORD_ALERT => {
                             this.eof = true;
-                            if body_taken.len() >= 2 && body_taken[1] == 0 {
-                                return Poll::Ready(Ok(()));
-                            }
                             return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                format!("TLS alert: {body_taken:?}"),
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "unexpected plaintext TLS record 0x{:02x} after handshake",
+                                    header_copy[0]
+                                ),
                             )));
                         }
                         RECORD_APPLICATION_DATA => {
@@ -2383,7 +2410,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
             return Poll::Ready(Ok(0));
         }
 
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
 
@@ -2403,11 +2430,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         this.maybe_enqueue_key_update()?;
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -2415,7 +2442,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         if !this.direct
@@ -2428,7 +2455,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
                 .encrypt_record(RECORD_ALERT, &[1, 0], &mut this.pending)
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -2468,15 +2495,15 @@ pub fn encode_base64_url_nopad(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
-    let mut chunks = data.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = data.as_chunks::<3>();
+    for chunk in chunks {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
         out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
         out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
         out.push(ALPHABET[(n & 0x3f) as usize] as char);
     }
-    match chunks.remainder() {
+    match remainder {
         [a] => {
             let n = (*a as u32) << 16;
             out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);

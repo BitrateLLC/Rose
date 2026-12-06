@@ -77,7 +77,7 @@ async fn send_to_addresses(
             continue;
         };
         if let Ok(sent) = socket.send_to(payload, address).await {
-            dialer.record_udp(context, sent as u64, 0);
+            rose_core::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
             break;
         }
     }
@@ -221,14 +221,14 @@ where
                     res = async { v4.as_ref().expect("v4 socket bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
                         if let Ok((len, _)) = &res {
                             download_activity.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            download_dialer.record_udp(context, 0, *len as u64);
+                            rose_core::wait_udp_rate_limit(download_dialer.record_udp(context, 0, *len as u64)).await;
                         }
                         handle_recv(res, &v4_buf, max_record, &mut record, &mut writer).await?;
                     }
                     res = async { v6.as_ref().expect("v6 socket bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
                         if let Ok((len, _)) = &res {
                             download_activity.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            download_dialer.record_udp(context, 0, *len as u64);
+                            rose_core::wait_udp_rate_limit(download_dialer.record_udp(context, 0, *len as u64)).await;
                         }
                         handle_recv(res, &v6_buf, max_record, &mut record, &mut writer).await?;
                     }
@@ -341,10 +341,10 @@ fn take<const N: usize>(input: &[u8]) -> Result<([u8; N], &[u8])> {
 }
 
 fn canonical_address(address: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(v6) = address {
-        if let Some(ip) = v6.ip().to_ipv4_mapped() {
-            return SocketAddr::new(ip.into(), v6.port());
-        }
+    if let SocketAddr::V6(v6) = address
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ip.into(), v6.port());
     }
     address
 }

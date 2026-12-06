@@ -392,7 +392,11 @@ pub fn parse_trusted_proxies(specs: &[String]) -> std::result::Result<Vec<Truste
     specs.iter().map(|s| TrustedProxyNet::parse(s)).collect()
 }
 
-/// Returns `true` if `ip` matches any entry in `proxies` (or if `proxies` is empty).
+/// Returns `true` if `ip` matches any entry in `proxies`.
+///
+/// **An empty list trusts every peer** (Xray-compatible). Configure explicit
+/// ranges in production: otherwise any client can spoof its source IP via PROXY
+/// protocol / forwarding headers. Config loaders warn about this at startup.
 pub fn is_trusted_proxy_ip(proxies: &[TrustedProxyNet], ip: IpAddr) -> bool {
     proxies.is_empty() || proxies.iter().any(|net| net.matches(ip))
 }

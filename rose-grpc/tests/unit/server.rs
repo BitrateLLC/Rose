@@ -39,10 +39,10 @@ async fn read_all_grpc_payloads(mut body: Incoming) -> (Vec<u8>, Option<String>)
         if let Some(data) = frame.data_ref() {
             raw.extend_from_slice(data);
         }
-        if let Some(trailers) = frame.trailers_ref() {
-            if let Some(v) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
-                status = Some(v.to_string());
-            }
+        if let Some(trailers) = frame.trailers_ref()
+            && let Some(v) = trailers.get("grpc-status").and_then(|v| v.to_str().ok())
+        {
+            status = Some(v.to_string());
         }
     }
     let mut out = Vec::new();

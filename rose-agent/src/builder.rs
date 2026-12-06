@@ -22,10 +22,11 @@ use rose_runtime::transports::{
     ShadowTlsTransport, WsTransport, XhttpTransport,
 };
 use rose_runtime::{
-    CidrRule, ComposedInbound, DomainStrategy, DomainSuffixRule, ExactHostRule, Inbound, PortRule,
+    AllOfRule, CidrRule, ComposedInbound, DomainStrategy, DomainSuffixRule, ExactHostRule, Inbound,
+    PortRule,
     RouterDialer, ShutdownSignal, StreamProtocol, StreamTransport, TcpTransport, UserRule,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,23 +98,26 @@ pub fn build_router(val: &JsonValue) -> Result<RouterDialer> {
                     "{rpath}.action: unsupported action '{action}'"
                 )));
             }
+            // All matchers in one rule object are combined with logical AND
+            // (Xray-compatible), e.g. `{cidr: 10.0.0.0/8, port: 22}` rejects only 10/8:22.
+            let mut all_of = AllOfRule::new();
             let mut matched_any = false;
             if let Some(cidr) = opt_str(robj, "cidr", &rpath)? {
                 let rule =
                     CidrRule::parse(cidr).map_err(|e| Error::Config(format!("{rpath}.cidr: {e}")))?;
-                router = router.reject(rule);
+                all_of.push(rule);
                 matched_any = true;
             }
             if let Some(suffix) = opt_str(robj, "domain_suffix", &rpath)? {
-                router = router.reject(DomainSuffixRule::new(suffix));
+                all_of.push(DomainSuffixRule::new(suffix));
                 matched_any = true;
             }
             if let Some(host) = opt_str(robj, "host", &rpath)? {
-                router = router.reject(ExactHostRule::new(host));
+                all_of.push(ExactHostRule::new(host));
                 matched_any = true;
             }
             if let Some(port) = opt_u16(robj, "port", &rpath)? {
-                router = router.reject(PortRule::exact(port));
+                all_of.push(PortRule::exact(port));
                 matched_any = true;
             }
             if let Some(range_val) = robj.get("port_range") {
@@ -123,11 +127,11 @@ pub fn build_router(val: &JsonValue) -> Result<RouterDialer> {
                 }
                 let start = expect_u16(&arr[0], &format!("{rpath}.port_range[0]"))?;
                 let end = expect_u16(&arr[1], &format!("{rpath}.port_range[1]"))?;
-                router = router.reject(PortRule::range(start, end));
+                all_of.push(PortRule::range(start, end));
                 matched_any = true;
             }
             if let Some(user) = opt_str(robj, "user", &rpath)? {
-                router = router.reject(UserRule::new(user));
+                all_of.push(UserRule::new(user));
                 matched_any = true;
             }
             if !matched_any {
@@ -135,6 +139,7 @@ pub fn build_router(val: &JsonValue) -> Result<RouterDialer> {
                     "{rpath}: specify at least one matcher"
                 )));
             }
+            router = router.reject(all_of);
         }
     }
 
@@ -153,7 +158,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
     let listen = Endpoint::new(listen_host, listen_port);
 
     let metrics = Arc::new(NodeMetrics::new(spec.node_id, tag.clone()));
-    metrics.update_policies(extract_user_policies(&spec.users)?);
+    apply_users_to_metrics(&metrics, &spec.users)?;
     let dialer: Arc<dyn Dialer> = Arc::new(NodeAccountingDialer::new(
         base_dialer,
         Arc::clone(&metrics),
@@ -210,7 +215,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 updater_srv
                     .update_users(parsed)
                     .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                updater_metrics.update_policies(extract_user_policies(users_json)?);
+                apply_users_to_metrics(&updater_metrics, users_json)?;
                 Ok(())
             });
             return Ok(BuiltNode {
@@ -261,7 +266,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 updater_srv
                     .update_users(parsed)
                     .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                updater_metrics.update_policies(extract_user_policies(users_json)?);
+                apply_users_to_metrics(&updater_metrics, users_json)?;
                 Ok(())
             });
             return Ok(BuiltNode {
@@ -295,7 +300,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 updater_srv
                     .update_users(parsed)
                     .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                updater_metrics.update_policies(extract_user_policies(users_json)?);
+                apply_users_to_metrics(&updater_metrics, users_json)?;
                 Ok(())
             });
             return Ok(BuiltNode {
@@ -333,7 +338,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 updater_srv
                     .update_users(parsed)
                     .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                updater_metrics.update_policies(extract_user_policies(users_json)?);
+                apply_users_to_metrics(&updater_metrics, users_json)?;
                 Ok(())
             });
             return Ok(BuiltNode {
@@ -401,7 +406,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 updater_srv
                     .update_users(parsed)
                     .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                updater_metrics.update_policies(extract_user_policies(users_json)?);
+                apply_users_to_metrics(&updater_metrics, users_json)?;
                 Ok(())
             });
             return Ok(BuiltNode {
@@ -437,7 +442,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(VlessProtocol::new(server)), Some(updater))
@@ -459,7 +464,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(VmessProtocol::new(server)), Some(updater))
@@ -508,7 +513,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(TrojanProtocol::new(server)), Some(updater))
@@ -544,7 +549,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(ShadowsocksProtocol::new(server)), Some(updater))
@@ -586,7 +591,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                             updater_srv
                                 .update_users(parsed)
                                 .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                            updater_metrics.update_policies(extract_user_policies(users_json)?);
+                            apply_users_to_metrics(&updater_metrics, users_json)?;
                             Ok(())
                         });
                         (Arc::new(SnellProtocol::new(server)), Some(updater))
@@ -634,7 +639,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                             updater_srv
                                 .update_users(parsed)
                                 .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                            updater_metrics.update_policies(extract_user_policies(users_json)?);
+                            apply_users_to_metrics(&updater_metrics, users_json)?;
                             Ok(())
                         });
                         (Arc::new(SnellV6Protocol::new(server)), Some(updater))
@@ -694,7 +699,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(SnellV6Protocol::new(server)), Some(updater))
@@ -725,7 +730,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(SocksProtocol::new(server)), Some(updater))
@@ -756,7 +761,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(HttpProtocol::new(server)), Some(updater))
@@ -787,7 +792,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(MixedProtocol::new(server)), Some(updater))
@@ -833,7 +838,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(AnyTlsProtocol::new(server)), Some(updater))
@@ -860,7 +865,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                     updater_srv
                         .update_users(parsed)
                         .map_err(|e| Error::Config(format!("{updater_path}: {e}")))?;
-                    updater_metrics.update_policies(extract_user_policies(users_json)?);
+                    apply_users_to_metrics(&updater_metrics, users_json)?;
                     Ok(())
                 });
                 (Arc::new(NaiveProtocol::new(server)), Some(updater))
@@ -950,6 +955,7 @@ fn build_transport(
 
     let obj = expect_object(val, path)?;
     let kind = opt_str(obj, "type", path)?.unwrap_or("tcp").to_ascii_lowercase();
+    warn_if_client_ip_trust_open(obj, path);
     match kind.as_str() {
         "tcp" => {
             let mut tcp = TcpTransport::bind(listen);
@@ -1281,6 +1287,31 @@ fn build_transport(
             "{path}.type: unsupported transport '{other}'"
         ))),
     }
+}
+
+/// Pushes a panel user list into [`NodeMetrics`]: per-user policies plus the set of
+/// listed names, so users removed from the list get their live sessions revoked.
+fn apply_users_to_metrics(metrics: &NodeMetrics, users: &[JsonValue]) -> Result<()> {
+    metrics.update_policies(extract_user_policies(users)?);
+    metrics.sync_users(extract_user_names(users));
+    Ok(())
+}
+
+/// Collects every name a session context may carry for the listed users
+/// (`name` and `username`, since protocols differ in which one they report).
+pub(crate) fn extract_user_names(users: &[JsonValue]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for item in users {
+        let Some(obj) = item.as_object() else { continue };
+        for key in ["name", "username"] {
+            if let Some(name) = obj.get(key).and_then(JsonValue::as_str)
+                && !name.is_empty()
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    names
 }
 
 fn extract_user_policies(users: &[JsonValue]) -> Result<HashMap<String, UserPolicy>> {
@@ -1653,4 +1684,32 @@ fn is_loopback_listen(host: &str) -> bool {
         return true;
     }
     trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Warns when a transport derives the client IP from PROXY protocol or forwarding
+/// headers while accepting them from *any* peer (empty `trusted_proxies`). Any
+/// directly connecting client could then spoof its source IP (bypassing per-user
+/// device limits and polluting online-IP reports). Kept as a warning (not an
+/// error) so existing CDN deployments keep working.
+fn warn_if_client_ip_trust_open(obj: &BTreeMap<String, JsonValue>, path: &str) {
+    let pp = opt_bool(obj, "accept_proxy_protocol", path)
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let xff = opt_string_vec(obj, "trusted_x_forwarded_for", path)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()));
+    let restricted = opt_string_vec(obj, "trusted_proxies", path)
+        .ok()
+        .flatten()
+        .is_some_and(|v| !v.is_empty());
+    if (pp || xff) && !restricted {
+        eprintln!(
+            "[WARN] {path}: {} accepted from any peer because 'trusted_proxies' is empty; \
+             clients can spoof their source IP (device limits / online IPs). \
+             Set 'trusted_proxies' to your load balancer / CDN ranges.",
+            if pp { "PROXY protocol" } else { "trusted_x_forwarded_for" }
+        );
+    }
 }

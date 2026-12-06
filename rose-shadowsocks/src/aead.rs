@@ -336,7 +336,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         this.ensure_initialized()?;
@@ -364,7 +364,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -372,7 +372,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -399,6 +399,9 @@ pub(crate) fn decode_udp_packet(
     Ok((dest, rest.to_vec()))
 }
 
+/// `(destination, payload, matched user name, matched user master key)`.
+pub(crate) type DecodedClassicPacket = (Destination, Vec<u8>, Option<String>, Vec<u8>);
+
 /// Decodes one classic Shadowsocks AEAD UDP packet (`salt + AEAD(SOCKS5_Addr + payload)`)
 /// using an optional cached per-peer key hint followed by trial decryption across `candidates`.
 pub(crate) fn decode_udp_packet_multi(
@@ -406,7 +409,7 @@ pub(crate) fn decode_udp_packet_multi(
     candidates: &[ClassicAeadUser],
     hint: Option<&ClassicAeadUser>,
     packet: &[u8],
-) -> Result<(Destination, Vec<u8>, Option<String>, Vec<u8>)> {
+) -> Result<DecodedClassicPacket> {
     let salt_len = method.salt_len();
     if packet.len() <= salt_len + AEAD_TAG_LEN {
         return Err(Error::InvalidPacket);

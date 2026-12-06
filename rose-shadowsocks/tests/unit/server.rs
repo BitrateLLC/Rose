@@ -76,6 +76,7 @@ async fn spawn_udp_echo(prefix: &'static [u8]) -> (SocketAddr, tokio::task::Join
     (addr, handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ss2022_tcp_request(
     method: Method,
     master_psk: &[u8],

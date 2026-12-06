@@ -31,7 +31,7 @@ async fn parses_vless_tcp_udp_and_mux_requests() {
     addons.push((2 << 3) | 2);
     addons.push(seed.len() as u8);
     addons.extend_from_slice(seed);
-    addons.push((3 << 3) | 0);
+    addons.push(3 << 3);
     addons.push(42);
 
     let mut mux_raw = Vec::new();

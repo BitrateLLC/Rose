@@ -24,8 +24,57 @@ mod tests;
 
 const DEFAULT_DEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Upper / lower bounds for the idle gap that ends `dest` handshake probing once
+/// encrypted records stop arriving. The actual gap adapts to the measured TCP
+/// connect RTT to `dest` (records beyond the initial congestion window arrive
+/// about one RTT later), so nearby `dest`s no longer add a fixed 80ms to every
+/// authenticated handshake.
 const DEST_PROBE_POST_RECORD_IDLE: Duration = Duration::from_millis(80);
+const DEST_PROBE_POST_RECORD_IDLE_MIN: Duration = Duration::from_millis(15);
 const DEST_PROBE_MAX_RECORDS: usize = 8;
+/// How long a learned per-(dest, SNI, ALPN) encrypted handshake record count is
+/// trusted before the next probe re-learns it with the idle-gap method.
+const DEST_RECORD_COUNT_TTL: Duration = Duration::from_secs(600);
+const DEST_RECORD_COUNT_MAX_ENTRIES: usize = 1024;
+
+/// Learned number of encrypted handshake records `dest` sends after ServerHello,
+/// keyed by `dest SNI ALPN`. Mirrors Xray REALITY's `GlobalPostHandshakeRecordsLens`:
+/// once known, probing stops as soon as that many records arrived instead of
+/// waiting for an idle gap on every authenticated handshake.
+static DEST_RECORD_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (usize, Instant)>>,
+> = std::sync::OnceLock::new();
+
+fn dest_record_count_key(dest: &Endpoint, client_hello: &ParsedClientHello) -> String {
+    format!(
+        "{}:{} {} {}",
+        dest.host,
+        dest.port,
+        client_hello.sni.as_deref().unwrap_or(""),
+        client_hello.alpn.join(",")
+    )
+}
+
+fn cached_dest_record_count(key: &str) -> Option<usize> {
+    let map = DEST_RECORD_COUNTS.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(key)
+        .filter(|(_, learned)| learned.elapsed() < DEST_RECORD_COUNT_TTL)
+        .map(|(count, _)| *count)
+}
+
+fn store_dest_record_count(key: String, count: usize) {
+    let mut map = DEST_RECORD_COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= DEST_RECORD_COUNT_MAX_ENTRIES && !map.contains_key(&key) {
+        map.retain(|_, (_, learned)| learned.elapsed() < DEST_RECORD_COUNT_TTL);
+        if map.len() >= DEST_RECORD_COUNT_MAX_ENTRIES {
+            return;
+        }
+    }
+    map.insert(key, (count, Instant::now()));
+}
 
 /// Configuration for XTLS/REALITY inbound termination.
 #[derive(Clone, Debug)]
@@ -169,13 +218,13 @@ impl RealityConfig {
 
 pub fn parse_short_id(hex_str: &str) -> Result<[u8; 8]> {
     let bytes = hex_str.as_bytes();
-    if bytes.len() % 2 != 0 || bytes.len() > 16 {
+    if !bytes.len().is_multiple_of(2) || bytes.len() > 16 {
         return Err(Error::InvalidRealityConfig(format!(
             "invalid short_id {hex_str:?}: expected even hex length <= 16"
         )));
     }
     let mut out = [0u8; 8];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_val(pair[0]).ok_or_else(|| {
             Error::InvalidRealityConfig(format!("invalid hex in short_id {hex_str:?}"))
         })?;
@@ -215,6 +264,9 @@ pub fn parse_client_ver(ver: &str) -> Result<[u8; 3]> {
 }
 
 /// Outcome of a REALITY server handshake.
+// Returned once per connection and immediately consumed; boxing `TlsStream` would
+// change the public API for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 pub enum HandshakeOutcome {
     Authenticated(TlsStream),
     FallbackHandled,
@@ -376,9 +428,7 @@ pub(crate) fn verify_client_hello(
     let mut short_id = [0u8; 8];
     short_id.copy_from_slice(&plaintext[8..16]);
     if !config
-        .effective_short_ids()
-        .iter()
-        .any(|allowed| *allowed == short_id)
+        .effective_short_ids().contains(&short_id)
     {
         return None;
     }
@@ -501,6 +551,7 @@ async fn probe_dest_handshake(
     sanitized[wire_sid_start..sid_end].copy_from_slice(&fake_sid);
 
     let rem = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    let connect_started = Instant::now();
     let mut target = with_optional_timeout(
         rem(),
         TcpStream::connect((dest.host.as_str(), dest.port)),
@@ -508,6 +559,7 @@ async fn probe_dest_handshake(
     .await
     .ok()?;
     configure_tcp_stream(&target);
+    let post_record_idle = probe_post_record_idle(connect_started.elapsed());
     with_optional_timeout(rem(), target.write_all(&sanitized))
         .await
         .ok()?;
@@ -515,19 +567,28 @@ async fn probe_dest_handshake(
 
     let mut mimic = HandshakeMimic::default();
     let mut saw_server_hello = false;
+    let count_key = dest_record_count_key(dest, client_hello);
+    let expected_records = cached_dest_record_count(&count_key);
+    let mut ended_by_idle_gap = false;
 
     for _ in 0..DEST_PROBE_MAX_RECORDS {
-        let read_timeout = if !mimic.encrypted_hs_record_lens.is_empty() {
-            Some(DEST_PROBE_POST_RECORD_IDLE)
+        if expected_records.is_some_and(|n| mimic.encrypted_hs_record_lens.len() >= n) {
+            break;
+        }
+        let waiting_for_idle_gap = !mimic.encrypted_hs_record_lens.is_empty();
+        let read_timeout = if waiting_for_idle_gap {
+            Some(post_record_idle)
         } else {
             rem().map(|d| d.min(Duration::from_secs(3)))
         };
         let mut hdr = [0u8; 5];
-        if with_optional_timeout(read_timeout, target.read_exact(&mut hdr))
-            .await
-            .is_err()
-        {
-            break;
+        match with_optional_timeout(read_timeout, target.read_exact(&mut hdr)).await {
+            Ok(_) => {}
+            Err(e) => {
+                ended_by_idle_gap =
+                    waiting_for_idle_gap && e.kind() == std::io::ErrorKind::TimedOut;
+                break;
+            }
         }
         let rec_type = hdr[0];
         let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
@@ -573,11 +634,22 @@ async fn probe_dest_handshake(
         }
     }
 
+    if ended_by_idle_gap && saw_server_hello {
+        store_dest_record_count(count_key, mimic.encrypted_hs_record_lens.len());
+    }
+
     if saw_server_hello {
         Some(mimic)
     } else {
         None
     }
+}
+
+/// Idle gap after the last observed encrypted record: ~1.5x the connect RTT plus
+/// scheduling slack, clamped to `[15ms, 80ms]`.
+fn probe_post_record_idle(connect_rtt: Duration) -> Duration {
+    (connect_rtt.saturating_mul(3) / 2 + Duration::from_millis(5))
+        .clamp(DEST_PROBE_POST_RECORD_IDLE_MIN, DEST_PROBE_POST_RECORD_IDLE)
 }
 
 async fn fallback_splice(

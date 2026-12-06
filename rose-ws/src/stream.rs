@@ -179,10 +179,10 @@ impl AsyncWrite for WsWriter {
         self.pending_flush = None;
         // Drop data_tx so writer drains remaining data frames before processing Close.
         self.data_tx.take();
-        if self.pending_close.is_none() {
-            if let Some(ctrl) = self.ctrl_tx.take() {
-                self.pending_close = Some(Box::pin(async move { ctrl.send(CtrlMsg::Close).await }));
-            }
+        if self.pending_close.is_none()
+            && let Some(ctrl) = self.ctrl_tx.take()
+        {
+            self.pending_close = Some(Box::pin(async move { ctrl.send(CtrlMsg::Close).await }));
         }
         if let Some(fut) = self.pending_close.as_mut() {
             match fut.as_mut().poll(cx) {
@@ -239,7 +239,7 @@ impl WsStream {
                 };
 
                 match header.opcode {
-                    0x0 | 0x1 | 0x2 => {
+                    0x0..=0x2 => {
                         if header.opcode == 0x0 {
                             if !in_fragmented {
                                 let _ = in_tx
@@ -298,7 +298,7 @@ impl WsStream {
                             break;
                         }
                     }
-                    0x8 | 0x9 | 0xa => {
+                    0x8..=0xa => {
                         // Control frames are guaranteed <= 125 bytes and fin == true.
                         let mut payload = BytesMut::zeroed(header.payload_len);
                         if header.payload_len > 0 {
@@ -319,15 +319,14 @@ impl WsStream {
                                 let _ = reader_ctrl_tx.send(CtrlMsg::Close).await;
                                 break;
                             }
-                            0x9 => {
+                            0x9
                                 if reader_ctrl_tx
                                     .send(CtrlMsg::Pong(payload.freeze()))
                                     .await
                                     .is_err()
-                                {
+                                => {
                                     break;
                                 }
-                            }
                             _ => {}
                         }
                     }
@@ -694,7 +693,7 @@ fn sha1(input: &[u8]) -> [u8; 20] {
     let mut h3: u32 = 0x10325476;
     let mut h4: u32 = 0xc3d2e1f0;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

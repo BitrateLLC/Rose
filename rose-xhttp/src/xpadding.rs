@@ -148,27 +148,27 @@ pub(crate) fn extract_x_padding<B>(req: &Request<B>, config: &ServerConfig) -> (
     let key = &config.x_padding_key;
     let header = &config.x_padding_header;
 
-    if !key.is_empty() {
-        if let Some(value) = cookie_value(req.headers(), key).filter(|v| !v.is_empty()) {
-            return (value, "cookie");
+    if !key.is_empty()
+        && let Some(value) = cookie_value(req.headers(), key).filter(|v| !v.is_empty())
+    {
+        return (value, "cookie");
+    }
+
+    if !header.is_empty()
+        && let Some(header_val) = header_str(req.headers(), header).filter(|v| !v.is_empty())
+    {
+        if config.x_padding_placement == Placement::Header {
+            return (header_val, "header");
+        }
+        if let Some(value) = extract_query_from_url_str(&header_val, key) {
+            return (value, "queryInHeader");
         }
     }
 
-    if !header.is_empty() {
-        if let Some(header_val) = header_str(req.headers(), header).filter(|v| !v.is_empty()) {
-            if config.x_padding_placement == Placement::Header {
-                return (header_val, "header");
-            }
-            if let Some(value) = extract_query_from_url_str(&header_val, key) {
-                return (value, "queryInHeader");
-            }
-        }
-    }
-
-    if !key.is_empty() {
-        if let Some(value) = query_param(req.uri(), key).filter(|v| !v.is_empty()) {
-            return (value, "query");
-        }
+    if !key.is_empty()
+        && let Some(value) = query_param(req.uri(), key).filter(|v| !v.is_empty())
+    {
+        return (value, "query");
     }
 
     (String::new(), "none")
@@ -233,14 +233,13 @@ pub(crate) fn apply_x_padding_to_response(headers: &mut HeaderMap, config: &Serv
                 headers.insert(name, val);
             }
         }
-        Placement::Cookie => {
-            if !key.is_empty() {
+        Placement::Cookie
+            if !key.is_empty() => {
                 let cookie = format!("{key}={padding_value}; Path=/");
                 if let Ok(val) = HeaderValue::from_str(&cookie) {
                     headers.append(http::header::SET_COOKIE, val);
                 }
             }
-        }
         _ => {}
     }
 }

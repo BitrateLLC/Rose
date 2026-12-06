@@ -22,6 +22,7 @@ mod reality_tests;
 
 /// Inbound transport security mode for [`VlessServer`].
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one per server
 pub enum SecurityMode {
     /// Raw TCP without outer TLS (for local testing or externally wrapped transports).
     None,
@@ -230,7 +231,16 @@ impl VlessServer {
                 ),
                 None => None,
             };
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // Transient accept errors (ECONNABORTED, EMFILE, ENOBUFS, ...) must
+                    // not terminate the listener; back off briefly and keep serving.
+                    drop(permit);
+                    tokio::time::sleep(rose_core::ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;

@@ -1,5 +1,5 @@
 use rose_runtime::{
-    AnyRule, BoxFuture, BoxedStream, CidrRule, ComposedInbound, DefaultDialer, Dialer,
+    AllOfRule, AnyRule, BoxFuture, BoxedStream, CidrRule, ComposedInbound, DefaultDialer, Dialer,
     DomainSuffixRule, Endpoint, Error, ExactHostRule, HookedDialer, LayeredProtocol, PortRule,
     Registry, RouteAction, RouteRule, RouterDialer, Runtime, SessionContext, StreamMeta,
     StreamProtocol, StreamUpgrade, TcpTransport, UpgradeOutcome, UserRule,
@@ -681,4 +681,69 @@ async fn tcp_transport_parses_proxy_protocol_v1_and_v2() {
     assert_eq!(r2, "198.51.100.77:44444:PONG");
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn all_of_rule_requires_every_matcher() {
+    let ctx = SessionContext::default();
+    let rule = AllOfRule::new()
+        .with(CidrRule::parse("10.0.0.0/8").unwrap())
+        .with(PortRule::exact(22));
+    assert!(rule.matches(&ctx, &Endpoint::new("10.1.2.3", 22)));
+    assert!(!rule.matches(&ctx, &Endpoint::new("10.1.2.3", 80)));
+    assert!(!rule.matches(&ctx, &Endpoint::new("192.0.2.1", 22)));
+    assert!(rule.needs_ip());
+    assert!(!AllOfRule::new().matches(&ctx, &Endpoint::new("x", 1)));
+
+    // Combined rule only rejects the intersection.
+    let router = RouterDialer::new(Arc::new(DefaultDialer::new(None))).reject(rule);
+    let denied = router
+        .resolve_udp(&ctx, &Endpoint::new("10.1.2.3", 22))
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, rose_core::Error::PolicyDenied(_)));
+    assert!(router.resolve_udp(&ctx, &Endpoint::new("10.1.2.3", 80)).await.is_ok());
+    assert!(router.resolve_udp(&ctx, &Endpoint::new("192.0.2.1", 22)).await.is_ok());
+
+    // Domain + port AND rule evaluated after DNS (localhost -> loopback).
+    let router = RouterDialer::new(Arc::new(DefaultDialer::new(None)))
+        .reject(
+            AllOfRule::new()
+                .with(CidrRule::parse("127.0.0.0/8").unwrap())
+                .with(PortRule::exact(9)),
+        )
+        .reject(
+            AllOfRule::new()
+                .with(CidrRule::parse("::1/128").unwrap())
+                .with(PortRule::exact(9)),
+        );
+    assert!(router.resolve_udp(&ctx, &Endpoint::new("localhost", 9)).await.is_err());
+    assert!(router.resolve_udp(&ctx, &Endpoint::new("localhost", 10)).await.is_ok());
+}
+
+#[tokio::test]
+async fn ip_reject_rules_cannot_be_bypassed_by_non_ip_dial_rule() {
+    let direct: Arc<dyn Dialer> = Arc::new(DefaultDialer::new(None));
+    let ctx = SessionContext {
+        peer: None,
+        user: Some("alice".into()),
+    };
+    // A user-based Dial rule placed before IP reject rules must not reach loopback.
+    let router = RouterDialer::new(Arc::clone(&direct))
+        .route(UserRule::new("alice"), Arc::clone(&direct))
+        .reject(CidrRule::parse("127.0.0.0/8").unwrap())
+        .reject(CidrRule::parse("::1/128").unwrap());
+    let denied = router
+        .resolve_udp(&ctx, &Endpoint::new("localhost", 53))
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, rose_core::Error::PolicyDenied(_)));
+}
+
+#[test]
+fn nat64_and_mapped_ipv6_match_ipv4_cidr() {
+    let rule = CidrRule::parse("127.0.0.0/8").unwrap();
+    assert!(rule.contains("64:ff9b::7f00:1".parse::<IpAddr>().unwrap()));
+    assert!(rule.contains("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(!rule.contains("64:ff9b::808:808".parse::<IpAddr>().unwrap()));
 }

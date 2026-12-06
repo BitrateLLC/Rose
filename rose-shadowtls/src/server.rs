@@ -76,6 +76,7 @@ impl ShadowTlsUser {
 }
 
 /// Result of [`ShadowTlsServer::accept_stream`].
+#[allow(clippy::large_enum_variant)] // returned once per connection and consumed immediately
 pub enum AcceptOutcome<IO = TcpStream> {
     /// Client authenticated as a genuine ShadowTLS session; carry inner protocol over this stream.
     Authenticated(ShadowTlsStream<IO>),
@@ -230,10 +231,10 @@ impl ShadowTlsServer {
         let v3_users = match config.version {
             ShadowTlsVersion::V3 => {
                 let mut users = config.users;
-                if users.is_empty() {
-                    if let Some(p) = config.password.filter(|s| !s.is_empty()) {
-                        users.push(ShadowTlsUser::new("default", p));
-                    }
+                if users.is_empty()
+                    && let Some(p) = config.password.filter(|s| !s.is_empty())
+                {
+                    users.push(ShadowTlsUser::new("default", p));
                 }
                 if users.is_empty() || users.iter().any(|u| u.password.is_empty()) {
                     return Err(Error::InvalidConfig(
@@ -369,10 +370,10 @@ impl ShadowTlsServer {
                         .map_err(Error::from)
                 })
                 .await
+                    && with_deadline(deadline, async
                 {
-                    if with_deadline(deadline, async {
-                        hs_conn.write_all(&raw_prefix).await.map_err(Error::from)
-                    })
+                    hs_conn.write_all(&raw_prefix).await.map_err(Error::from)
+                })
                     .await
                     .is_ok()
                     {
@@ -385,7 +386,6 @@ impl ShadowTlsServer {
                         )
                         .await;
                     }
-                }
                 return Ok(AcceptOutcome::FallbackHandled);
             }
             Err(e) => return Err(e),
@@ -404,21 +404,21 @@ impl ShadowTlsServer {
         // Step 2: For v3, authenticate ClientHello SessionID BEFORE choosing handshake target
         let v3_matched = if self.state.version == ShadowTlsVersion::V3 {
             let mut matched: Option<ShadowTlsUser> = None;
-            if let Some(ch) = &parsed_ch {
-                if let (Some(sid), Some(sid_off)) = (ch.session_id, ch.session_id_offset) {
-                    for u in &self.state.v3_users {
-                        if verify_v3_client_hello(&ch_assembled, sid_off, u.password.as_bytes()) {
-                            let fresh = self
-                                .state
-                                .replay
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .check_and_insert(sid);
-                            if fresh {
-                                matched = Some(u.clone());
-                            }
-                            break;
+            if let Some(ch) = &parsed_ch
+                && let (Some(sid), Some(sid_off)) = (ch.session_id, ch.session_id_offset)
+            {
+                for u in &self.state.v3_users {
+                    if verify_v3_client_hello(&ch_assembled, sid_off, u.password.as_bytes()) {
+                        let fresh = self
+                            .state
+                            .replay
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .check_and_insert(sid);
+                        if fresh {
+                            matched = Some(u.clone());
                         }
+                        break;
                     }
                 }
             }
@@ -509,26 +509,26 @@ impl ShadowTlsServer {
     }
 
     fn select_handshake_target(&self, sni: Option<&str>, authed: bool) -> (Destination, bool) {
-        if self.state.version != ShadowTlsVersion::V1 {
-            if let Some(name) = sni {
-                let lower = name.to_ascii_lowercase();
-                if let Some(target) = self.state.handshake_for_server_name.get(&lower) {
-                    return (target.destination.clone(), false);
-                }
-                let use_wildcard = match self.state.wildcard_sni {
-                    WildcardSni::Off => false,
-                    WildcardSni::Authed => authed,
-                    WildcardSni::All => true,
-                };
-                if use_wildcard && is_valid_sni_domain(&lower) {
-                    return (
-                        Destination::new(
-                            Address::Domain(lower),
-                            self.state.handshake.destination.port,
-                        ),
-                        true,
-                    );
-                }
+        if self.state.version != ShadowTlsVersion::V1
+            && let Some(name) = sni
+        {
+            let lower = name.to_ascii_lowercase();
+            if let Some(target) = self.state.handshake_for_server_name.get(&lower) {
+                return (target.destination.clone(), false);
+            }
+            let use_wildcard = match self.state.wildcard_sni {
+                WildcardSni::Off => false,
+                WildcardSni::Authed => authed,
+                WildcardSni::All => true,
+            };
+            if use_wildcard && is_valid_sni_domain(&lower) {
+                return (
+                    Destination::new(
+                        Address::Domain(lower),
+                        self.state.handshake.destination.port,
+                    ),
+                    true,
+                );
             }
         }
         (self.state.handshake.destination.clone(), false)

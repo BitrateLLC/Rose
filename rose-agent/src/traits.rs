@@ -107,8 +107,13 @@ impl Dialer for DynamicRouterDialer {
         Box::pin(async move { router.connect_tcp_metered(context, destination).await })
     }
 
-    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
-        self.current().record_udp(context, up_bytes, down_bytes);
+    fn record_udp(
+        &self,
+        context: &SessionContext,
+        up_bytes: u64,
+        down_bytes: u64,
+    ) -> std::time::Duration {
+        self.current().record_udp(context, up_bytes, down_bytes)
     }
 
     fn resolve_udp<'a>(

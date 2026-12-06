@@ -684,7 +684,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ChunkWriter<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         let chunk = if this.chunked {
@@ -700,7 +700,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ChunkWriter<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -708,13 +708,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ChunkWriter<W> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         if !this.finished {
             this.enqueue_finish()
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            if let Poll::Pending = this.poll_drain_pending(cx)? {
+            if this.poll_drain_pending(cx)?.is_pending() {
                 return Poll::Pending;
             }
         }

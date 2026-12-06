@@ -95,10 +95,10 @@ pub(crate) fn error_reply(error: &Error) -> (u8, &'static str) {
     let Error::Io(io_err) = error else {
         return (0xff, "Unknown error");
     };
-    if let Some(raw) = io_err.raw_os_error() {
-        if let Some(mapped) = map_raw_os_error(raw) {
-            return mapped;
-        }
+    if let Some(raw) = io_err.raw_os_error()
+        && let Some(mapped) = map_raw_os_error(raw)
+    {
+        return mapped;
     }
     match io_err.kind() {
         io::ErrorKind::ConnectionReset => (0x04, "connection reset by peer"),

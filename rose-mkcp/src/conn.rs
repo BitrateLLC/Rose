@@ -38,21 +38,18 @@ pub struct MkcpReader {
     eof: bool,
 }
 
+/// In-flight `Sender::reserve_owned` future parked across `poll_write` calls.
+type ReserveFuture = Pin<
+    Box<
+        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<Bytes>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
+>;
+
 pub struct MkcpWriter {
     tx: Option<mpsc::Sender<Bytes>>,
     max_write_chunk: usize,
-    reserve: Option<
-        Pin<
-            Box<
-                dyn Future<
-                        Output = std::result::Result<
-                            mpsc::OwnedPermit<Bytes>,
-                            mpsc::error::SendError<()>,
-                        >,
-                    > + Send,
-            >,
-        >,
-    >,
+    reserve: Option<ReserveFuture>,
 }
 
 impl MkcpStream {
@@ -282,14 +279,20 @@ where
                                 );
                                 let offset = number.wrapping_sub(rcv_nxt);
                                 if offset < cur_wnd {
-                                    let accepted = if rcv_buf.contains_key(&number) {
-                                        true
-                                    } else if rcv_buffered_bytes.saturating_add(payload.len()) <= max_rcv_bytes {
-                                        rcv_buffered_bytes += payload.len();
-                                        rcv_buf.insert(number, payload);
-                                        true
-                                    } else {
-                                        false
+                                    let accepted = match rcv_buf.entry(number) {
+                                        std::collections::btree_map::Entry::Occupied(_) => true,
+                                        std::collections::btree_map::Entry::Vacant(slot) => {
+                                            // Only store after the byte-budget check.
+                                            if rcv_buffered_bytes.saturating_add(payload.len())
+                                                <= max_rcv_bytes
+                                            {
+                                                rcv_buffered_bytes += payload.len();
+                                                slot.insert(payload);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
                                     };
                                     // ONLY ACK segments actually stored in rcv_buf (never ACK dropped segments!)
                                     if accepted
@@ -605,22 +608,22 @@ where
                     // Zero-Window Probe (ZWP): if outbound Data is stalled behind a zero remote window,
                     // periodically send a Ping to elicit a fresh window-update Ack (prevents deadlock if
                     // a single window-reopen Ack was lost or reordered).
-                    if let Some(front) = snd_queue.front() {
-                        if front.number.wrapping_sub(rmt_wnd) < 0x7fff_ffff {
-                            let zwp_interval = Duration::from_millis((rto as u64).clamp(100, 1000));
-                            if now.saturating_duration_since(last_zwp) >= zwp_interval {
-                                last_zwp = now;
-                                pkt_buf.clear();
-                                Segment::Ping {
-                                    conv,
-                                    opt: 0,
-                                    sending_next: snd_una,
-                                    receiving_next: rcv_nxt,
-                                    peer_rto: rto,
-                                }
-                                .encode(&mut pkt_buf);
-                                send_packet(peer, pkt_buf.clone()).await;
+                    if let Some(front) = snd_queue.front()
+                        && front.number.wrapping_sub(rmt_wnd) < 0x7fff_ffff
+                    {
+                        let zwp_interval = Duration::from_millis((rto as u64).clamp(100, 1000));
+                        if now.saturating_duration_since(last_zwp) >= zwp_interval {
+                            last_zwp = now;
+                            pkt_buf.clear();
+                            Segment::Ping {
+                                conv,
+                                opt: 0,
+                                sending_next: snd_una,
+                                receiving_next: rcv_nxt,
+                                peer_rto: rto,
                             }
+                            .encode(&mut pkt_buf);
+                            send_packet(peer, pkt_buf.clone()).await;
                         }
                     }
 

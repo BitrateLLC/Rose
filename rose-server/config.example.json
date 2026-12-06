@@ -10,10 +10,14 @@
       { "cidr": "169.254.0.0/16", "action": "reject" },
       { "cidr": "172.16.0.0/12", "action": "reject" },
       { "cidr": "192.168.0.0/16", "action": "reject" },
+      { "cidr": "198.18.0.0/15", "action": "reject" },
+      { "cidr": "224.0.0.0/4", "action": "reject" },
+      { "cidr": "240.0.0.0/4", "action": "reject" },
       { "cidr": "::/128", "action": "reject" },
       { "cidr": "::1/128", "action": "reject" },
       { "cidr": "fc00::/7", "action": "reject" },
       { "cidr": "fe80::/10", "action": "reject" },
+      { "cidr": "ff00::/8", "action": "reject" },
       { "port": 25, "action": "reject" }
     ]
   },

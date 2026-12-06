@@ -324,13 +324,28 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
 
         let chunk = &buf[..buf.len().min(MAX_CHUNK_PAYLOAD)];
 
-        if this.cipher.is_none() {
+        if let Some(cipher) = this.cipher.as_ref() {
+            let mut len_buf = (chunk.len() as u16).to_be_bytes().to_vec();
+            cipher
+                .encrypt_in_place(&this.nonce, &mut len_buf)
+                .map_err(|_| io::Error::other("SS-2022 length encrypt failed"))?;
+            increment_nonce_le(&mut this.nonce);
+
+            let mut body_buf = chunk.to_vec();
+            cipher
+                .encrypt_in_place(&this.nonce, &mut body_buf)
+                .map_err(|_| io::Error::other("SS-2022 payload encrypt failed"))?;
+            increment_nonce_le(&mut this.nonce);
+
+            this.pending.extend_from_slice(&len_buf);
+            this.pending.extend_from_slice(&body_buf);
+        } else {
             let mut server_salt = vec![0u8; this.method.salt_len()];
             getrandom::fill(&mut server_salt)
                 .map_err(|_| io::Error::other("random generation failed"))?;
@@ -360,22 +375,6 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
             this.pending.extend_from_slice(&fixed);
             this.pending.extend_from_slice(&first_payload);
             this.cipher = Some(cipher);
-        } else {
-            let cipher = this.cipher.as_ref().expect("initialized");
-            let mut len_buf = (chunk.len() as u16).to_be_bytes().to_vec();
-            cipher
-                .encrypt_in_place(&this.nonce, &mut len_buf)
-                .map_err(|_| io::Error::other("SS-2022 length encrypt failed"))?;
-            increment_nonce_le(&mut this.nonce);
-
-            let mut body_buf = chunk.to_vec();
-            cipher
-                .encrypt_in_place(&this.nonce, &mut body_buf)
-                .map_err(|_| io::Error::other("SS-2022 payload encrypt failed"))?;
-            increment_nonce_le(&mut this.nonce);
-
-            this.pending.extend_from_slice(&len_buf);
-            this.pending.extend_from_slice(&body_buf);
         }
 
         let _ = this.poll_drain_pending(cx)?;
@@ -384,7 +383,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -392,7 +391,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)

@@ -716,15 +716,15 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         };
         for part in raw.split(';') {
             let trimmed = part.trim();
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == name {
-                    let v = v.trim();
-                    let unquoted = v
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .unwrap_or(v);
-                    return Some(unquoted.to_owned());
-                }
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                let v = v.trim();
+                let unquoted = v
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(v);
+                return Some(unquoted.to_owned());
             }
         }
     }

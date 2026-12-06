@@ -399,7 +399,7 @@ pub(crate) fn spawn_grpc_stream(
                 Err(err) => {
                     reader_status.store(13, Ordering::Relaxed); // INTERNAL
                     let _ = in_tx
-                        .send(Err(io::Error::new(io::ErrorKind::Other, err.to_string())))
+                        .send(Err(io::Error::other(err.to_string())))
                         .await;
                     return;
                 }
@@ -408,11 +408,8 @@ pub(crate) fn spawn_grpc_stream(
     });
 
     // Reserve protobuf tag + varint headroom so outbound frames never exceed max_message_size.
-    let max_chunk_size = max_message_size
-        .saturating_sub(16)
-        .min(MAX_OUTBOUND_CHUNK)
-        .max(1);
-    let max_batch_bytes = max_message_size.min(MAX_OUTBOUND_MULTI_BYTES).max(1);
+    let max_chunk_size = max_message_size.saturating_sub(16).clamp(1, MAX_OUTBOUND_CHUNK);
+    let max_batch_bytes = max_message_size.clamp(1, MAX_OUTBOUND_MULTI_BYTES);
 
     let stream = GrpcStream {
         reader: GrpcReader {

@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -44,6 +44,52 @@ pub trait TrafficHook: Send + Sync {
     /// Called exactly once when the logical session closes (both halves dropped
     /// or outbound dial fails).
     fn on_close(&self) {}
+
+    /// Returns `true` once the session's user has been revoked (for example removed
+    /// or disabled by the control plane). Metered streams then fail their next read
+    /// or write with `ConnectionAborted`, tearing down already-established relays.
+    fn is_revoked(&self) -> bool {
+        false
+    }
+
+    /// Registers the waker of a metered stream half that is about to return
+    /// `Pending` (`read` selects the read or write half). Implementations that can
+    /// revoke sessions wake it on revocation so idle relays are torn down at once
+    /// instead of on their next I/O.
+    fn register_revoke_waker(&self, _read: bool, _waker: &Waker) {}
+}
+
+/// Parks a metered stream half: registers its waker for revocation, then re-checks
+/// the flag so a revocation racing with registration is never missed.
+fn park_until_revoked<T>(
+    guard: Option<&Arc<SessionGuard>>,
+    read: bool,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<T>> {
+    if let Some(guard) = guard {
+        guard.hook.register_revoke_waker(read, cx.waker());
+        if let Some(err) = revoked_error(Some(guard)) {
+            return Poll::Ready(Err(err));
+        }
+    }
+    Poll::Pending
+}
+
+/// Waits out a per-user UDP rate-limit delay returned by [`Dialer::record_udp`].
+pub async fn wait_udp_rate_limit(delay: Duration) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Error returned by metered streams whose [`TrafficHook`] reports revocation.
+fn revoked_error(guard: Option<&Arc<SessionGuard>>) -> Option<io::Error> {
+    guard.filter(|g| g.hook.is_revoked()).map(|_| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "session revoked: user was removed",
+        )
+    })
 }
 
 struct SessionGuard {
@@ -157,11 +203,17 @@ impl AsyncRead for MeteredTcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if let Some(err) = revoked_error(this.guard.as_ref()) {
+            return Poll::Ready(Err(err));
+        }
         if poll_rate_limit_gate(&mut this.read_sleep, this.guard.as_ref(), false, cx).is_pending() {
-            return Poll::Pending;
+            return park_until_revoked(this.guard.as_ref(), true, cx);
         }
         let before = buf.filled().len();
         let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if res.is_pending() {
+            return park_until_revoked(this.guard.as_ref(), true, cx);
+        }
         if let Poll::Ready(Ok(())) = &res {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0
@@ -185,10 +237,16 @@ impl AsyncWrite for MeteredTcpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if let Some(err) = revoked_error(this.guard.as_ref()) {
+            return Poll::Ready(Err(err));
+        }
         if poll_rate_limit_gate(&mut this.write_sleep, this.guard.as_ref(), true, cx).is_pending() {
-            return Poll::Pending;
+            return park_until_revoked(this.guard.as_ref(), false, cx);
         }
         let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if res.is_pending() {
+            return park_until_revoked(this.guard.as_ref(), false, cx);
+        }
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
             && let Some(guard) = &this.guard
@@ -225,11 +283,17 @@ impl AsyncRead for MeteredReadHalf {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if let Some(err) = revoked_error(this.guard.as_ref()) {
+            return Poll::Ready(Err(err));
+        }
         if poll_rate_limit_gate(&mut this.sleep, this.guard.as_ref(), false, cx).is_pending() {
-            return Poll::Pending;
+            return park_until_revoked(this.guard.as_ref(), true, cx);
         }
         let before = buf.filled().len();
         let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if res.is_pending() {
+            return park_until_revoked(this.guard.as_ref(), true, cx);
+        }
         if let Poll::Ready(Ok(())) = &res {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0
@@ -260,10 +324,16 @@ impl AsyncWrite for MeteredWriteHalf {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if let Some(err) = revoked_error(this.guard.as_ref()) {
+            return Poll::Ready(Err(err));
+        }
         if poll_rate_limit_gate(&mut this.sleep, this.guard.as_ref(), true, cx).is_pending() {
-            return Poll::Pending;
+            return park_until_revoked(this.guard.as_ref(), false, cx);
         }
         let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if res.is_pending() {
+            return park_until_revoked(this.guard.as_ref(), false, cx);
+        }
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
             && let Some(guard) = &this.guard
@@ -323,7 +393,15 @@ pub trait Dialer: Send + Sync {
     }
 
     /// Records UDP uplink/downlink byte counts for `context` (default: no-op).
-    fn record_udp(&self, _context: &SessionContext, _up_bytes: u64, _down_bytes: u64) {}
+    /// Records relayed UDP bytes for `context`.
+    ///
+    /// Returns how long the caller should pause before relaying further datagrams for
+    /// this session (per-user bandwidth limiting); `Duration::ZERO` when unlimited.
+    /// Callers apply it with [`wait_udp_rate_limit`], which delays (rather than drops)
+    /// traffic the same way per-user limiters around Xray-core do.
+    fn record_udp(&self, _context: &SessionContext, _up_bytes: u64, _down_bytes: u64) -> Duration {
+        Duration::ZERO
+    }
 
     fn resolve_udp<'a>(
         &'a self,
@@ -372,7 +450,7 @@ impl<T: Dialer + ?Sized> Dialer for Arc<T> {
         (**self).connect_tcp_metered(context, destination)
     }
 
-    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
+    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) -> Duration {
         (**self).record_udp(context, up_bytes, down_bytes)
     }
 
@@ -388,13 +466,20 @@ impl<T: Dialer + ?Sized> Dialer for Arc<T> {
 /// Default [`Dialer`] backed by `tokio::net::TcpStream` and `tokio::net::lookup_host`.
 pub struct DefaultDialer {
     connect_timeout: Option<Duration>,
+    dns_cache: crate::dns::DnsCache,
 }
 
 impl DefaultDialer {
     pub fn new(connect_timeout: Option<Duration>) -> Self {
-        Self { connect_timeout }
+        Self {
+            connect_timeout,
+            dns_cache: crate::dns::DnsCache::default(),
+        }
     }
 }
+
+/// Upper bound on a single UDP destination lookup through [`DefaultDialer`].
+const DEFAULT_UDP_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Dialer for DefaultDialer {
     fn connect_tcp<'a>(
@@ -414,6 +499,23 @@ impl Dialer for DefaultDialer {
             };
             crate::tcp::configure_tcp_stream(&stream);
             Ok(stream)
+        })
+    }
+
+    /// Cached (TTL + single-flight) resolution so per-datagram UDP relays do not
+    /// hit `getaddrinfo` for every packet sent to a domain destination.
+    fn resolve_udp<'a>(
+        &'a self,
+        _context: &'a SessionContext,
+        destination: &'a Endpoint,
+    ) -> BoxFuture<'a, Result<Vec<SocketAddr>>> {
+        Box::pin(async move {
+            let timeout = self
+                .connect_timeout
+                .map_or(DEFAULT_UDP_DNS_TIMEOUT, |t| t.min(DEFAULT_UDP_DNS_TIMEOUT));
+            self.dns_cache
+                .lookup(&destination.host, destination.port, Some(timeout))
+                .await
         })
     }
 }

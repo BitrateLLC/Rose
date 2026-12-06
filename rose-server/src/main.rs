@@ -634,15 +634,15 @@ mod tests {
     fn parses_standalone_run_and_check_modes() {
         assert!(matches!(
             parse_args(args(&["rose", "run", "-c", "config.json"])),
-            Ok(Command::RunStandalone(p)) if p == PathBuf::from("config.json")
+            Ok(Command::RunStandalone(p)) if p == *"config.json"
         ));
         assert!(matches!(
             parse_args(args(&["rose", "run", "-m", "standalone", "-c", "config.json"])),
-            Ok(Command::RunStandalone(p)) if p == PathBuf::from("config.json")
+            Ok(Command::RunStandalone(p)) if p == *"config.json"
         ));
         assert!(matches!(
             parse_args(args(&["rose", "check", "--mode=standalone", "-c", "config.json"])),
-            Ok(Command::CheckStandalone(p)) if p == PathBuf::from("config.json")
+            Ok(Command::CheckStandalone(p)) if p == *"config.json"
         ));
         assert!(parse_args(args(&["rose", "run", "-m", "bogus", "-c", "config.json"])).is_err());
     }

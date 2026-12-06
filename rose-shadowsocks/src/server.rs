@@ -93,9 +93,12 @@ impl ServerConfig {
     }
 }
 
+/// SS-2022 users keyed by identity hash: `(user name, user PSK)`.
+type Ss2022UserMap = HashMap<[u8; AES_BLOCK_LEN], (Option<String>, Vec<u8>)>;
+
 pub(crate) struct Ss2022UserStore {
     method: Method,
-    inner: RwLock<HashMap<[u8; AES_BLOCK_LEN], (Option<String>, Vec<u8>)>>,
+    inner: RwLock<Ss2022UserMap>,
 }
 
 impl Ss2022UserStore {
@@ -129,7 +132,7 @@ impl Ss2022UserStore {
 fn build_ss2022_user_map(
     method: Method,
     users: Vec<ShadowsocksUser>,
-) -> Result<HashMap<[u8; AES_BLOCK_LEN], (Option<String>, Vec<u8>)>> {
+) -> Result<Ss2022UserMap> {
     let mut map = HashMap::with_capacity(users.len());
     for user in users {
         let psk = parse_ss2022_key(&user.password, method.key_len())?;
@@ -272,7 +275,13 @@ impl ShadowsocksServer {
                 users,
                 classic_users,
                 behavior_seed,
-                salt_filter: SaltReplayFilter::new(),
+                // Classic AEAD has no timestamp: use a capacity-bounded filter so
+                // delayed replays (minutes later) are still rejected.
+                salt_filter: if method.is_2022() {
+                    SaltReplayFilter::new()
+                } else {
+                    SaltReplayFilter::new_classic()
+                },
                 dialer,
                 handshake_timeout: config.handshake_timeout,
                 udp_session_timeout: config.udp_session_timeout,
@@ -326,7 +335,16 @@ impl ShadowsocksServer {
                 ),
                 None => None,
             };
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // Transient accept errors (ECONNABORTED, EMFILE, ENOBUFS, ...) must
+                    // not terminate the listener; back off briefly and keep serving.
+                    drop(permit);
+                    tokio::time::sleep(rose_core::ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
             let server = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -985,7 +1003,7 @@ async fn send_via_udp_nat<F>(
                         break;
                     }
                     session_clone.touch();
-                    dialer_clone.record_udp(&ctx_clone, 0, n as u64);
+                    rose_core::wait_udp_rate_limit(dialer_clone.record_udp(&ctx_clone, 0, n as u64)).await;
                     if let Ok(encoded) = encoder_clone(canonical_address(src), &rbuf[..n]) {
                         let _ = inbound_clone
                             .send_to(&encoded, session_clone.client_addr())
@@ -1013,7 +1031,7 @@ async fn send_via_udp_nat<F>(
             return;
         }
         if let Ok(sent) = socket.send_to(payload, address).await {
-            dialer.record_udp(&context, sent as u64, 0);
+            rose_core::wait_udp_rate_limit(dialer.record_udp(&context, sent as u64, 0)).await;
             break;
         }
     }
@@ -1041,10 +1059,10 @@ where
 }
 
 fn canonical_address(address: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(v6) = address {
-        if let Some(ip) = v6.ip().to_ipv4_mapped() {
-            return SocketAddr::new(ip.into(), v6.port());
-        }
+    if let SocketAddr::V6(v6) = address
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ip.into(), v6.port());
     }
     address
 }

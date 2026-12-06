@@ -268,12 +268,12 @@ fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
                 if s_u32 > e_u32 {
                     return Err(Error::Capsule("invalid ipv4 route range: start > end".into()));
                 }
-                if let Some(&(ps, pe, pp)) = seen_v4.last() {
-                    if (s_u32, e_u32, proto) <= (ps, pe, pp) {
-                        return Err(Error::Capsule(
-                            "unsorted or duplicate ipv4 route range".into(),
-                        ));
-                    }
+                if let Some(&(ps, pe, pp)) = seen_v4.last()
+                    && (s_u32, e_u32, proto) <= (ps, pe, pp)
+                {
+                    return Err(Error::Capsule(
+                        "unsorted or duplicate ipv4 route range".into(),
+                    ));
                 }
                 for &(ps, pe, pp) in &seen_v4 {
                     let overlaps = s_u32 <= pe && ps <= e_u32;
@@ -306,12 +306,12 @@ fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
                 if s_u128 > e_u128 {
                     return Err(Error::Capsule("invalid ipv6 route range: start > end".into()));
                 }
-                if let Some(&(ps, pe, pp)) = seen_v6.last() {
-                    if (s_u128, e_u128, proto) <= (ps, pe, pp) {
-                        return Err(Error::Capsule(
-                            "unsorted or duplicate ipv6 route range".into(),
-                        ));
-                    }
+                if let Some(&(ps, pe, pp)) = seen_v6.last()
+                    && (s_u128, e_u128, proto) <= (ps, pe, pp)
+                {
+                    return Err(Error::Capsule(
+                        "unsorted or duplicate ipv6 route range".into(),
+                    ));
                 }
                 for &(ps, pe, pp) in &seen_v6 {
                     let overlaps = s_u128 <= pe && ps <= e_u128;

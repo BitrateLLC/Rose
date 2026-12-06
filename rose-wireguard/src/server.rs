@@ -306,17 +306,17 @@ impl DeviceInner {
             .map(|(&idx, _)| idx)
             .collect();
         for idx in expired {
-            if let Some(sess) = self.sessions.remove(&idx) {
-                if let Some(pr) = self.peers.get_mut(&sess.peer_public) {
-                    if pr.current_index == Some(idx) {
-                        pr.current_index = None;
-                    }
-                    if pr.previous_index == Some(idx) {
-                        pr.previous_index = None;
-                    }
-                    if pr.next_index == Some(idx) {
-                        pr.next_index = None;
-                    }
+            if let Some(sess) = self.sessions.remove(&idx)
+                && let Some(pr) = self.peers.get_mut(&sess.peer_public)
+            {
+                if pr.current_index == Some(idx) {
+                    pr.current_index = None;
+                }
+                if pr.previous_index == Some(idx) {
+                    pr.previous_index = None;
+                }
+                if pr.next_index == Some(idx) {
+                    pr.next_index = None;
                 }
             }
         }
@@ -535,15 +535,14 @@ impl WireGuardServer {
                         }
                         let mut out = Vec::new();
                         for (ep, local_idx) in candidates {
-                            if let Some(sess) = inner.sessions.get_mut(&local_idx) {
-                                if sess.created.elapsed() < REJECT_AFTER_TIME
+                            if let Some(sess) = inner.sessions.get_mut(&local_idx)
+                                && sess.created.elapsed() < REJECT_AFTER_TIME
                                     && sess.send_counter < REJECT_AFTER_MESSAGES
                                 {
                                     let counter = sess.send_counter;
                                     sess.send_counter += 1;
                                     out.push((ep, sess.peer_index, counter, sess.send_key));
                                 }
-                            }
                         }
                         out
                     };
@@ -758,10 +757,10 @@ impl WireGuardServer {
                                 }
                             };
 
-                            if let Some((pk, info, pkt)) = delivered {
-                                if let Some(tx) = peer_senders.get(&pk) {
-                                    let _ = tx.try_send((info, pkt));
-                                }
+                            if let Some((pk, info, pkt)) = delivered
+                                && let Some(tx) = peer_senders.get(&pk)
+                            {
+                                let _ = tx.try_send((info, pkt));
                             }
                         }
                         _ => continue,

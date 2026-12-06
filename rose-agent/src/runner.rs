@@ -265,13 +265,11 @@ impl AgentRunner {
         // signal `provider_shutdown_tx` immediately so offline shutdown exits without waiting.
         drop(outbound_tx);
         let mut provider_task = provider_task;
-        if !has_connected {
-            let _ = provider_shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(1), provider_task).await;
-        } else if tokio::time::timeout(Duration::from_millis(1500), &mut provider_task)
-            .await
-            .is_err()
-        {
+        let drained = has_connected
+            && tokio::time::timeout(Duration::from_millis(1500), &mut provider_task)
+                .await
+                .is_ok();
+        if !drained {
             let _ = provider_shutdown_tx.send(true);
             let _ = tokio::time::timeout(Duration::from_secs(1), provider_task).await;
         }

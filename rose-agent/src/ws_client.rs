@@ -82,6 +82,25 @@ impl WsPanelProvider {
         if config.token.trim().is_empty() {
             return Err(Error::Config("token must not be empty".into()));
         }
+        // These values are interpolated verbatim into the HTTP upgrade request; reject
+        // anything that could inject extra header lines or break the request line.
+        for (field, value) in [
+            ("token", config.token.as_str()),
+            ("machine_id", config.machine_id.as_str()),
+        ] {
+            if value.chars().any(char::is_control) {
+                return Err(Error::Config(format!("{field} must not contain control characters")));
+            }
+        }
+        if parsed
+            .path_and_query
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(Error::Config(
+                "panel URL path must not contain whitespace or control characters".into(),
+            ));
+        }
         if parsed.use_tls && !config.insecure_skip_verify {
             if let Some(ca_path) = config.ca_cert_path.as_deref() {
                 // Validate explicit custom CA bundle eagerly (so `rose check -m agent` catches bad PEMs).
@@ -189,6 +208,11 @@ impl ControlPlane for WsPanelProvider {
                 }
 
                 let mut ping_ticker = tokio::time::interval(self.config.ping_interval);
+                // `Delay` (not the default `Burst`): if this loop was blocked for several
+                // intervals (e.g. `events_tx.send` backpressure while the reconciler applies a
+                // large state), missed ticks must not fire back-to-back, which would send a
+                // Ping and immediately declare its Pong missing.
+                ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ping_ticker.tick().await; // skip immediate tick
                 let mut awaiting_pong = false;
 
@@ -248,7 +272,8 @@ impl ControlPlane for WsPanelProvider {
                         read_res = conn.read_more_into_buffer() => {
                             match read_res {
                                 Ok(0) | Err(_) => break,
-                                Ok(_) => {}
+                                // Any inbound bytes prove the connection is alive.
+                                Ok(_) => awaiting_pong = false,
                             }
                         }
                     }
@@ -575,7 +600,18 @@ impl WsConnection {
             }
             let fin = (slice[0] & 0x80) != 0;
             let opcode = slice[0] & 0x0f;
-            let masked = (slice[1] & 0x80) != 0;
+            // RFC 6455 §5.2: no extension is negotiated, so RSV1-3 must be zero.
+            if slice[0] & 0x70 != 0 {
+                return Err(Error::WebSocket("reserved bits set without a negotiated extension".into()));
+            }
+            // RFC 6455 §5.1: a client MUST close the connection on a masked server frame.
+            if slice[1] & 0x80 != 0 {
+                return Err(Error::WebSocket("server sent a masked frame".into()));
+            }
+            // RFC 6455 §5.5: control frames must not be fragmented and carry <= 125 bytes.
+            if opcode & 0x08 != 0 && (!fin || (slice[1] & 0x7f) > 125) {
+                return Err(Error::WebSocket("invalid (fragmented or oversized) control frame".into()));
+            }
             let mut offset = 2usize;
             let mut len = (slice[1] & 0x7f) as u64;
             if len == 126 {
@@ -605,37 +641,17 @@ impl WsConnection {
             {
                 return Err(Error::WebSocket("frame exceeds 16 MiB limit".into()));
             }
-            let mask = if masked {
-                if slice.len() < offset + 4 {
-                    return Ok(None);
-                }
-                let m = [
-                    slice[offset],
-                    slice[offset + 1],
-                    slice[offset + 2],
-                    slice[offset + 3],
-                ];
-                offset += 4;
-                Some(m)
-            } else {
-                None
-            };
             let payload_len = len as usize;
             if slice.len() < offset + payload_len {
                 return Ok(None);
             }
 
             // Complete frame available -> commit consumption of `offset + payload_len`.
-            let mut payload = slice[offset..offset + payload_len].to_vec();
+            let payload = slice[offset..offset + payload_len].to_vec();
             self.read_pos += offset + payload_len;
             if self.read_pos == self.read_buf.len() {
                 self.read_buf.clear();
                 self.read_pos = 0;
-            }
-            if let Some(m) = mask {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i & 3];
-                }
             }
 
             match opcode {
@@ -823,9 +839,9 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..80 {

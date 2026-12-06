@@ -7,6 +7,7 @@
 //! helpers.
 
 pub mod address;
+pub mod dns;
 pub mod drain;
 pub mod error;
 pub mod packetaddr;
@@ -25,11 +26,12 @@ pub mod uuid;
 pub mod xudp;
 
 pub use address::{Address, Destination, Endpoint};
+pub use dns::DnsCache;
 pub use drain::BehaviorSeedDrainer;
 pub use error::{Error, Result};
 pub use policy::{
-    with_optional_timeout, BoxFuture, DefaultDialer, Dialer, MeteredReadHalf, MeteredTcpStream,
-    MeteredWriteHalf, SessionContext, TrafficHook,
+    wait_udp_rate_limit, with_optional_timeout, BoxFuture, DefaultDialer, Dialer, MeteredReadHalf,
+    MeteredTcpStream, MeteredWriteHalf, SessionContext, TrafficHook,
 };
 pub use proxy_protocol::{
     extract_trusted_xff, extract_trusted_xff_multi, extract_trusted_xff_with_proxies,
@@ -41,7 +43,7 @@ pub use reality::{parse_short_id, RealityConfig};
 pub use replay::GenerationalReplayFilter;
 pub use tcp::{
     configure_tcp_stream, relay_bidirectional_with_timeouts, relay_tcp_with_timeouts,
-    set_zero_linger, RelayTimeouts,
+    set_zero_linger, RelayTimeouts, ACCEPT_ERROR_BACKOFF,
 };
 #[cfg(feature = "tls")]
 pub use tls::{ServerSigningKey, TlsConfig};

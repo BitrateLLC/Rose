@@ -50,20 +50,17 @@ pub struct H2Reader {
     eof: bool,
 }
 
+/// In-flight `Sender::reserve_owned` future parked across `poll_write` calls.
+type ReserveFuture = Pin<
+    Box<
+        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<Bytes>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
+>;
+
 pub struct H2Writer {
     tx: Option<mpsc::Sender<Bytes>>,
-    reserve: Option<
-        Pin<
-            Box<
-                dyn Future<
-                        Output = std::result::Result<
-                            mpsc::OwnedPermit<Bytes>,
-                            mpsc::error::SendError<()>,
-                        >,
-                    > + Send,
-            >,
-        >,
-    >,
+    reserve: Option<ReserveFuture>,
 }
 
 impl H2Stream {

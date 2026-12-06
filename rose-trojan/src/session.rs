@@ -287,7 +287,7 @@ where
                     created
                 };
                 if let Ok(sent) = socket.send_to(&payload, address).await {
-                    dialer.record_udp(context, sent as u64, 0);
+                    rose_core::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
                     break;
                 }
             }
@@ -345,14 +345,14 @@ where
                 res = async { v4.as_ref().expect("v4 bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     if let Ok((len, _)) = &res {
-                        dialer.record_udp(context, 0, *len as u64);
+                        rose_core::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
                     handle_udp_recv(res, &v4_buf, &mut writer).await?;
                 }
                 res = async { v6.as_ref().expect("v6 bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     if let Ok((len, _)) = &res {
-                        dialer.record_udp(context, 0, *len as u64);
+                        rose_core::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
                     handle_udp_recv(res, &v6_buf, &mut writer).await?;
                 }
@@ -404,10 +404,10 @@ async fn handle_udp_recv<W: AsyncWrite + Unpin>(
 }
 
 fn canonical_address(address: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(v6) = address {
-        if let Some(ip) = v6.ip().to_ipv4_mapped() {
-            return SocketAddr::new(ip.into(), v6.port());
-        }
+    if let SocketAddr::V6(v6) = address
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ip.into(), v6.port());
     }
     address
 }

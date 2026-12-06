@@ -243,10 +243,10 @@ impl ServerState {
             let Some((user, pass)) = creds.split_once(':') else {
                 continue;
             };
-            if let Some(expected) = guard.get(user) {
-                if constant_time_eq(expected.as_bytes(), pass.as_bytes()) {
-                    return Ok(Some(user.to_string()));
-                }
+            if let Some(expected) = guard.get(user)
+                && constant_time_eq(expected.as_bytes(), pass.as_bytes())
+            {
+                return Ok(Some(user.to_string()));
             }
         }
         Err(())
@@ -835,11 +835,11 @@ async fn handle_connect_udp(
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
-        if let Ok(sock) = UdpSocket::bind(bind_addr).await {
-            if sock.connect(target).await.is_ok() {
-                connected = Some((Arc::new(sock), target));
-                break;
-            }
+        if let Ok(sock) = UdpSocket::bind(bind_addr).await
+            && sock.connect(target).await.is_ok()
+        {
+            connected = Some((Arc::new(sock), target));
+            break;
         }
     }
     let Some((udp_sock, _target_addr)) = connected else {
@@ -885,7 +885,7 @@ async fn handle_connect_udp(
             match tokio::time::timeout(poll_step, up_sock.recv(&mut buf)).await {
                 Ok(Ok(n)) => {
                     *up_last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                    up_dialer.record_udp(&up_ctx, 0, n as u64);
+                    rose_core::wait_udp_rate_limit(up_dialer.record_udp(&up_ctx, 0, n as u64)).await;
                     if up_dg_flag.load(Ordering::Relaxed) {
                         // When SETTINGS_H3_DATAGRAM is negotiated, drop oversized UDP packets
                         // rather than degrading to reliable HTTP/3 DATA Capsules (avoids HoL blocking).
@@ -950,7 +950,7 @@ async fn handle_connect_udp(
                 let Some(payload) = maybe_dg else { break 'outer };
                 *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 if let Ok(sent) = udp_sock.send(&payload).await {
-                    state.dialer.record_udp(&ctx, sent as u64, 0);
+                    rose_core::wait_udp_rate_limit(state.dialer.record_udp(&ctx, sent as u64, 0)).await;
                 }
             }
             maybe_frame = data_rx.recv() => {
@@ -967,7 +967,7 @@ async fn handle_connect_udp(
                                     if let Capsule::Datagram { context_id: 0, payload } = cap {
                                         *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                                         if let Ok(sent) = udp_sock.send(&payload).await {
-                                            state.dialer.record_udp(&ctx, sent as u64, 0);
+                                            rose_core::wait_udp_rate_limit(state.dialer.record_udp(&ctx, sent as u64, 0)).await;
                                         }
                                     }
                                 }
@@ -1030,35 +1030,35 @@ async fn handle_connect_ip(
     let mut assigned_caps = Vec::new();
     let mut routes_caps = Vec::new();
 
-    if let Some(pool) = &state.ipv4_pool {
-        if let Ok(ip) = pool.allocate() {
-            lease.ips.push(ip);
-            assigned_caps.push(AssignedAddress {
-                request_id: 0,
-                ip,
-                prefix_len: 32,
-            });
-            routes_caps.push(IpRoute {
-                start_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                end_ip: IpAddr::V4(Ipv4Addr::BROADCAST),
-                ip_protocol: 0,
-            });
-        }
+    if let Some(pool) = &state.ipv4_pool
+        && let Ok(ip) = pool.allocate()
+    {
+        lease.ips.push(ip);
+        assigned_caps.push(AssignedAddress {
+            request_id: 0,
+            ip,
+            prefix_len: 32,
+        });
+        routes_caps.push(IpRoute {
+            start_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            end_ip: IpAddr::V4(Ipv4Addr::BROADCAST),
+            ip_protocol: 0,
+        });
     }
-    if let Some(pool) = &state.ipv6_pool {
-        if let Ok(ip) = pool.allocate() {
-            lease.ips.push(ip);
-            assigned_caps.push(AssignedAddress {
-                request_id: 0,
-                ip,
-                prefix_len: 128,
-            });
-            routes_caps.push(IpRoute {
-                start_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                end_ip: IpAddr::V6(Ipv6Addr::from(u128::MAX)),
-                ip_protocol: 0,
-            });
-        }
+    if let Some(pool) = &state.ipv6_pool
+        && let Ok(ip) = pool.allocate()
+    {
+        lease.ips.push(ip);
+        assigned_caps.push(AssignedAddress {
+            request_id: 0,
+            ip,
+            prefix_len: 128,
+        });
+        routes_caps.push(IpRoute {
+            start_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            end_ip: IpAddr::V6(Ipv6Addr::from(u128::MAX)),
+            ip_protocol: 0,
+        });
     }
     if lease.ips.is_empty() {
         let resp = encode_response_headers(503, &[]);
@@ -1158,16 +1158,16 @@ async fn handle_connect_ip(
                                             for req in reqs {
                                                 let is_v4 = req.ip.is_ipv4();
                                                 let already = if is_v4 { &mut used_v4 } else { &mut used_v6 };
-                                                if !*already {
-                                                    if let Some(&ip) = assigned_ips.iter().find(|ip| ip.is_ipv4() == is_v4) {
-                                                        *already = true;
-                                                        replies.push(AssignedAddress {
-                                                            request_id: req.request_id,
-                                                            ip,
-                                                            prefix_len: if is_v4 { 32 } else { 128 },
-                                                        });
-                                                        continue;
-                                                    }
+                                                if !*already
+                                                    && let Some(&ip) = assigned_ips.iter().find(|ip| ip.is_ipv4() == is_v4)
+                                                {
+                                                    *already = true;
+                                                    replies.push(AssignedAddress {
+                                                        request_id: req.request_id,
+                                                        ip,
+                                                        prefix_len: if is_v4 { 32 } else { 128 },
+                                                    });
+                                                    continue;
                                                 }
                                                 replies.push(AssignedAddress {
                                                     request_id: req.request_id,

@@ -123,13 +123,13 @@ impl DokodemoServer {
         if config.override_port == Some(0) {
             return Err(Error::InvalidPort);
         }
-        if let Some(Address::Domain(d)) = &config.override_address {
-            if !is_valid_host_domain(d) {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid override_address domain",
-                )));
-            }
+        if let Some(Address::Domain(d)) = &config.override_address
+            && !is_valid_host_domain(d)
+        {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid override_address domain",
+            )));
         }
         if config.udp_idle_timeout.is_zero() {
             return Err(Error::Io(io::Error::new(
@@ -141,13 +141,13 @@ impl DokodemoServer {
             if dest.port == 0 {
                 return Err(Error::InvalidPort);
             }
-            if let Address::Domain(d) = &dest.address {
-                if !is_valid_host_domain(d) {
-                    return Err(Error::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid port_map domain",
-                    )));
-                }
+            if let Address::Domain(d) = &dest.address
+                && !is_valid_host_domain(d)
+            {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid port_map domain",
+                )));
             }
         }
         let dialer: Arc<dyn Dialer> = config
@@ -265,10 +265,10 @@ impl DokodemoServer {
         local: Option<SocketAddr>,
         sni: Option<&str>,
     ) -> Result<Destination> {
-        if let Some(local_addr) = local {
-            if let Some(mapped) = self.state.port_map.get(&local_addr.port()) {
-                return Ok(mapped.clone());
-            }
+        if let Some(local_addr) = local
+            && let Some(mapped) = self.state.port_map.get(&local_addr.port())
+        {
+            return Ok(mapped.clone());
         }
 
         let port = self
@@ -278,10 +278,10 @@ impl DokodemoServer {
             .filter(|&p| p != 0)
             .ok_or(Error::NoDestination)?;
 
-        if let Some(host) = sni {
-            if is_valid_host_domain(host) {
-                return Ok(Destination::new(Address::Domain(host.to_string()), port));
-            }
+        if let Some(host) = sni
+            && is_valid_host_domain(host)
+        {
+            return Ok(Destination::new(Address::Domain(host.to_string()), port));
         }
 
         if let Some(addr) = &self.state.override_address {
@@ -538,22 +538,22 @@ async fn run_udp_nat_session(
                     let Some(pkt) = maybe_pkt else { break };
                     last_active = Instant::now();
                     if let Ok(sent) = out_sock.send(&pkt).await {
-                        state.dialer.record_udp(&ctx, sent as u64, 0);
+                        rose_core::wait_udp_rate_limit(state.dialer.record_udp(&ctx, sent as u64, 0)).await;
                     }
                 }
                 recv_res = out_sock.recv(&mut rbuf) => {
                     match recv_res {
                         Ok(n) => {
                             last_active = Instant::now();
-                            state.dialer.record_udp(&ctx, 0, n as u64);
+                            rose_core::wait_udp_rate_limit(state.dialer.record_udp(&ctx, 0, n as u64)).await;
                             {
                                 let mut t = sessions
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if let Some(e) = t.entries.get_mut(&client_key) {
-                                    if e.generation == generation {
-                                        e.last_active = last_active;
-                                    }
+                                if let Some(e) = t.entries.get_mut(&client_key)
+                                    && e.generation == generation
+                                {
+                                    e.last_active = last_active;
                                 }
                             }
                             let _ = inbound_sock.send_to(&rbuf[..n], reply_addr).await;
@@ -585,9 +585,10 @@ async fn run_udp_nat_session(
 fn is_valid_host_domain(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
-        && host.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
-        })
+        && host.bytes().all(|b|
+    {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
+    })
 }
 
 fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {

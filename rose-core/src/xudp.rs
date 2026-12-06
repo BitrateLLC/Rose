@@ -2,13 +2,16 @@
 //! multiplexed session relay with cross-connection Full-Cone NAT via `GlobalID`.
 
 use crate::address::{decode_v2ray_destination, encode_v2ray_destination, Destination};
-use crate::policy::{Dialer, SessionContext};
+use crate::policy::{Dialer, MeteredTcpStream, SessionContext};
 use crate::udp::{canonical_address, is_ignorable_udp_error};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -45,6 +48,7 @@ const MAX_TCP_SUBSTREAMS: usize = 256;
 const TCP_SUBSTREAM_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_SUBSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TCP_SUBSTREAM_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const INBOUND_FRAME_CAPACITY: usize = 16;
 
 /// XUDP / Mux.Cool frame session status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,10 +249,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -
 /// Retains unbound UDP NAT mappings for 60 seconds after a session/connection
 /// closes so subsequent XUDP connections with the same non-zero `GlobalID`
 /// preserve the exact outbound UDP port mapping (matching Xray's `XUDPManager`).
+/// `(user_name, global_id, is_ipv6)` key of a shared Full-Cone NAT flow.
+type FlowKey = (Option<String>, [u8; GLOBAL_ID_LEN], bool);
+
 #[derive(Default)]
 pub struct XudpRegistry {
     next_conn_id: AtomicU64,
-    flows: Mutex<HashMap<(Option<String>, [u8; GLOBAL_ID_LEN], bool), SharedUdpFlow>>,
+    flows: Mutex<HashMap<FlowKey, SharedUdpFlow>>,
 }
 
 struct ActiveBinding {
@@ -280,7 +287,7 @@ impl XudpRegistry {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn reap_expired(map: &mut HashMap<(Option<String>, [u8; GLOBAL_ID_LEN], bool), SharedUdpFlow>, now: Instant) {
+    fn reap_expired(map: &mut HashMap<FlowKey, SharedUdpFlow>, now: Instant) {
         map.retain(|_, flow| flow.expire_at.is_none_or(|exp| now < exp));
     }
 
@@ -352,15 +359,14 @@ impl XudpRegistry {
 
         let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
         Self::reap_expired(&mut map, now);
-        if map.len() >= MAX_GLOBAL_UDP_SOCKETS {
-            if let Some(oldest_key) = map
+        if map.len() >= MAX_GLOBAL_UDP_SOCKETS
+            && let Some(oldest_key) = map
                 .iter()
                 .min_by_key(|(_, f)| (f.expire_at.is_none(), f.last_active))
                 .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest_key);
             }
-        }
         map.insert(
             key,
             SharedUdpFlow {
@@ -430,7 +436,10 @@ enum MuxSession {
     },
     Tcp {
         tx: Option<mpsc::Sender<Vec<u8>>>,
+        /// `None` while the outbound dial is still in flight.
         task: Option<JoinHandle<()>>,
+        /// Unique per-connection id matching an in-flight dial to this session.
+        generation: u64,
     },
 }
 
@@ -519,6 +528,220 @@ enum OutboundEvent {
     Frame(Frame),
 }
 
+fn end_frame(session_id: u16, option: u8) -> Frame {
+    Frame {
+        session_id,
+        status: SessionStatus::End,
+        option,
+        network: None,
+        destination: None,
+        global_id: None,
+        payload: Vec::new(),
+    }
+}
+
+/// Queues an End frame without blocking the caller. If the outbound queue is full the
+/// frame is handed to a short-lived task instead of being dropped, so the client never
+/// waits forever on a sub-stream the server already rejected or tore down.
+fn send_end(out_tx: &mpsc::Sender<OutboundEvent>, session_id: u16, option: u8) {
+    if let Err(mpsc::error::TrySendError::Full(event)) =
+        out_tx.try_send(OutboundEvent::Frame(end_frame(session_id, option)))
+    {
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let _ = out_tx.send(event).await;
+        });
+    }
+}
+
+/// Releases what a UDP sub-session held: its GlobalID binding (once no other live
+/// session on this mux uses the same GlobalID) and, when `release_session_sockets`
+/// is set, the local sockets keyed by its session id.
+#[allow(clippy::too_many_arguments)]
+fn release_udp_resources(
+    session_id: u16,
+    global_id: Option<[u8; GLOBAL_ID_LEN]>,
+    release_session_sockets: bool,
+    sessions: &HashMap<u16, MuxSession>,
+    gid_guard: &mut GlobalIdReleaseGuard,
+    registry: Option<&XudpRegistry>,
+    user: &Option<String>,
+    conn_id: u64,
+    local_sockets: &mut HashMap<(LocalSocketKey, bool), BoundLocalSocket>,
+) {
+    if let Some(gid) = global_id {
+        let still_used = sessions
+            .values()
+            .any(|s| matches!(s, MuxSession::Udp { global_id: Some(g), .. } if *g == gid));
+        if !still_used {
+            gid_guard.untrack(&gid);
+            if let Some(reg) = registry {
+                reg.release_binding(user, gid, conn_id, Some(session_id));
+            }
+            local_sockets.remove(&(LocalSocketKey::GlobalId(gid), false));
+            local_sockets.remove(&(LocalSocketKey::GlobalId(gid), true));
+        }
+    } else if release_session_sockets {
+        local_sockets.remove(&(LocalSocketKey::SessionId(session_id), false));
+        local_sockets.remove(&(LocalSocketKey::SessionId(session_id), true));
+    }
+}
+
+/// Result of an in-flight TCP sub-stream dial.
+struct ConnectDone {
+    sid: u16,
+    generation: u64,
+    sub_rx: mpsc::Receiver<Vec<u8>>,
+    result: Result<MeteredTcpStream>,
+}
+
+type PendingConnect<'a> = Pin<Box<dyn Future<Output = ConnectDone> + Send + 'a>>;
+
+/// Resolves with the first finished dial among `pending` (removing it from the set).
+/// Pending only if `pending` is empty or no dial has finished yet.
+fn next_connect<'s, 'a>(
+    pending: &'s mut Vec<PendingConnect<'a>>,
+) -> impl Future<Output = ConnectDone> + 's {
+    std::future::poll_fn(move |cx| {
+        for idx in 0..pending.len() {
+            if let Poll::Ready(done) = pending[idx].as_mut().poll(cx) {
+                drop(pending.swap_remove(idx));
+                return Poll::Ready(done);
+            }
+        }
+        Poll::Pending
+    })
+}
+
+/// Applies a finished dial: spawns the relay task if the sub-stream is still live (or was
+/// gracefully ended by the client while dialing), otherwise drops the connection.
+fn finish_tcp_connect(
+    done: ConnectDone,
+    sessions: &mut HashMap<u16, MuxSession>,
+    draining_tcp: &mut Vec<AbortOnDropHandle>,
+    draining_connects: &mut HashSet<u64>,
+    out_tx: &mpsc::Sender<OutboundEvent>,
+) {
+    let ConnectDone {
+        sid,
+        generation,
+        sub_rx,
+        result,
+    } = done;
+    let live = matches!(
+        sessions.get(&sid),
+        Some(MuxSession::Tcp { generation: g, task: None, .. }) if *g == generation
+    );
+    let draining = !live && draining_connects.remove(&generation);
+    match result {
+        Ok(remote) => {
+            if live {
+                let handle = spawn_tcp_substream(sid, remote, sub_rx, out_tx.clone());
+                if let Some(MuxSession::Tcp { task, .. }) = sessions.get_mut(&sid) {
+                    *task = Some(handle);
+                }
+            } else if draining {
+                let handle = spawn_tcp_substream(sid, remote, sub_rx, out_tx.clone());
+                draining_tcp.retain(|h| !h.0.is_finished());
+                draining_tcp.push(AbortOnDropHandle(handle));
+            }
+            // Otherwise the sub-stream was aborted or its id reused: drop `remote`.
+        }
+        Err(_) => {
+            if live {
+                sessions.remove(&sid);
+                send_end(out_tx, sid, OPTION_ERROR);
+            }
+        }
+    }
+}
+
+/// Spawns the bidirectional relay between a connected target and one Mux TCP sub-stream.
+fn spawn_tcp_substream(
+    sid: u16,
+    remote: MeteredTcpStream,
+    mut sub_rx: mpsc::Receiver<Vec<u8>>,
+    sub_out_tx: mpsc::Sender<OutboundEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut r_read, mut r_write) = remote.into_split();
+        let uplink_done = Arc::new(AtomicBool::new(false));
+        let uplink_notify = Arc::new(Notify::new());
+        let up_done_flag = Arc::clone(&uplink_done);
+        let up_done_notify = Arc::clone(&uplink_notify);
+        let up = async move {
+            while let Some(chunk) = sub_rx.recv().await {
+                if !chunk.is_empty() && r_write.write_all(&chunk).await.is_err() {
+                    up_done_flag.store(true, Ordering::Release);
+                    up_done_notify.notify_one();
+                    return false;
+                }
+            }
+            let _ = r_write.shutdown().await;
+            up_done_flag.store(true, Ordering::Release);
+            up_done_notify.notify_one();
+            true
+        };
+        let down = async move {
+            let mut buf = vec![0u8; TCP_SUBSTREAM_CHUNK_SIZE];
+            let mut had_err = false;
+            loop {
+                let half_closed = uplink_done.load(Ordering::Acquire);
+                let idle = if half_closed {
+                    TCP_SUBSTREAM_HALF_CLOSE_IDLE_TIMEOUT
+                } else {
+                    TCP_SUBSTREAM_IDLE_TIMEOUT
+                };
+                let read_res = if half_closed {
+                    tokio::time::timeout(idle, r_read.read(&mut buf))
+                        .await
+                        .map_err(|_| ())
+                } else {
+                    let timer = tokio::time::sleep(idle);
+                    tokio::pin!(timer);
+                    tokio::select! {
+                        r = r_read.read(&mut buf) => Ok(r),
+                        _ = uplink_notify.notified() => {
+                            // Uplink closed while idle: re-enter with shortened half-close timeout.
+                            continue;
+                        }
+                        _ = &mut timer => Err(()),
+                    }
+                    .map_err(|_| ())
+                };
+                match read_res {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        let f = Frame {
+                            session_id: sid,
+                            status: SessionStatus::Keep,
+                            option: OPTION_DATA,
+                            network: None,
+                            destination: None,
+                            global_id: None,
+                            payload: buf[..n].to_vec(),
+                        };
+                        if sub_out_tx.send(OutboundEvent::Frame(f)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        had_err = true;
+                        break;
+                    }
+                }
+            }
+            let _ = sub_out_tx
+                .send(OutboundEvent::Frame(end_frame(
+                    sid,
+                    if had_err { OPTION_ERROR } else { 0 },
+                )))
+                .await;
+        };
+        tokio::join!(up, down);
+    })
+}
+
 /// Backwards-compatible entry point relaying Mux.Cool / XUDP frames with TCP+UDP support.
 pub async fn relay<R, W>(
     context: &SessionContext,
@@ -555,29 +778,83 @@ where
         .map_or(1, |reg| reg.alloc_conn_id());
 
     let upload_fut = async {
-        let mut sessions: HashMap<u16, MuxSession> = HashMap::new();
-        let mut draining_tcp: Vec<AbortOnDropHandle> = Vec::new();
-        let mut local_sockets: HashMap<(LocalSocketKey, bool), BoundLocalSocket> = HashMap::new();
         // Drop guard guarantees every GlobalID binding is released back to XudpRegistry
         // even if `download_fut` errors first and `tokio::select!` drops `upload_fut`.
         let mut gid_guard =
             GlobalIdReleaseGuard::new(options.registry.clone(), context.user.clone(), conn_id);
 
-        let res = async {
+        // Frame decoding runs as its own future so that TCP sub-stream dials, which are
+        // driven concurrently below, never stall parsing for sibling sub-streams.
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Frame>(INBOUND_FRAME_CAPACITY);
+        let read_fut = async move {
             while let Some(frame) = read_frame(&mut reader).await? {
+                if frame_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<(), Error>(())
+        };
+
+        let process_fut = async {
+            let mut sessions: HashMap<u16, MuxSession> = HashMap::new();
+            let mut draining_tcp: Vec<AbortOnDropHandle> = Vec::new();
+            let mut local_sockets: HashMap<(LocalSocketKey, bool), BoundLocalSocket> =
+                HashMap::new();
+            // In-flight dials, plus generations of sub-streams the client ended gracefully
+            // while still dialing (they are still relayed and drained once connected).
+            let mut pending_connects: Vec<PendingConnect<'_>> = Vec::new();
+            let mut draining_connects: HashSet<u64> = HashSet::new();
+            let mut next_generation: u64 = 0;
+
+            loop {
+                let frame = tokio::select! {
+                    maybe = frame_rx.recv() => match maybe {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                    done = next_connect(&mut pending_connects), if !pending_connects.is_empty() => {
+                        finish_tcp_connect(
+                            done,
+                            &mut sessions,
+                            &mut draining_tcp,
+                            &mut draining_connects,
+                            &out_tx,
+                        );
+                        continue;
+                    }
+                };
                 match frame.status {
                     SessionStatus::New => match frame.network {
                         Some(Network::Udp) => {
                             let gid = frame.global_id.filter(|g| *g != [0u8; GLOBAL_ID_LEN]);
                             let use_registry = gid.is_some_and(|g| gid_guard.track(g));
                             let destination = frame.destination.clone();
-                            sessions.insert(
+                            let previous = sessions.insert(
                                 frame.session_id,
                                 MuxSession::Udp {
                                     default_destination: destination.clone(),
                                     global_id: gid,
                                 },
                             );
+                            // A reused session id must not leak the old GlobalID binding.
+                            if let Some(MuxSession::Udp {
+                                global_id: old_gid, ..
+                            }) = previous
+                                && old_gid.is_some()
+                                && old_gid != gid
+                            {
+                                release_udp_resources(
+                                    frame.session_id,
+                                    old_gid,
+                                    false,
+                                    &sessions,
+                                    &mut gid_guard,
+                                    options.registry.as_deref(),
+                                    &context.user,
+                                    conn_id,
+                                    &mut local_sockets,
+                                );
+                            }
                             if frame.option & OPTION_DATA != 0
                                 && let Some(dest) = destination
                             {
@@ -607,149 +884,63 @@ where
                             let Some(dest) = frame.destination else {
                                 return Err(Error::InvalidXudpFrame);
                             };
-                            // Abort any previous session sharing this session_id and reap completed draining tasks.
-                            sessions.remove(&frame.session_id);
+                            // Abort any previous session sharing this session_id (releasing a UDP
+                            // session's GlobalID / sockets) and reap completed draining tasks.
+                            if let Some(MuxSession::Udp { global_id, .. }) =
+                                sessions.remove(&frame.session_id)
+                            {
+                                release_udp_resources(
+                                    frame.session_id,
+                                    global_id,
+                                    true,
+                                    &sessions,
+                                    &mut gid_guard,
+                                    options.registry.as_deref(),
+                                    &context.user,
+                                    conn_id,
+                                    &mut local_sockets,
+                                );
+                            }
                             draining_tcp.retain(|h| !h.0.is_finished());
                             let tcp_count = sessions
                                 .values()
                                 .filter(|s| matches!(s, MuxSession::Tcp { .. }))
                                 .count()
-                                + draining_tcp.len();
+                                + draining_tcp.len()
+                                + draining_connects.len();
                             if tcp_count >= MAX_TCP_SUBSTREAMS {
-                                let _ = out_tx.try_send(OutboundEvent::Frame(Frame {
-                                    session_id: frame.session_id,
-                                    status: SessionStatus::End,
-                                    option: OPTION_ERROR,
-                                    network: None,
-                                    destination: None,
-                                    global_id: None,
-                                    payload: Vec::new(),
-                                }));
+                                send_end(&out_tx, frame.session_id, OPTION_ERROR);
                                 continue;
                             }
 
-                            let (sub_tx, mut sub_rx) =
-                                mpsc::channel::<Vec<u8>>(TCP_SUBSTREAM_CAPACITY);
+                            let (sub_tx, sub_rx) = mpsc::channel::<Vec<u8>>(TCP_SUBSTREAM_CAPACITY);
                             if frame.option & OPTION_DATA != 0 && !frame.payload.is_empty() {
                                 let _ = sub_tx.try_send(frame.payload);
                             }
 
+                            // Dial concurrently: a slow or black-holed destination must not
+                            // stall frame processing for every other sub-stream on this mux.
                             let sid = frame.session_id;
-                            let sub_out_tx = out_tx.clone();
+                            next_generation += 1;
+                            let generation = next_generation;
                             let endpoint = dest.to_endpoint();
-                            // Connect before spawning so `dialer: &dyn Dialer` (non-'static)
-                            // works cleanly for every existing protocol caller!
-                            match dialer.connect_tcp_metered(context, &endpoint).await {
-                                Ok(remote) => {
-                                    let task = tokio::spawn(async move {
-                                        let (mut r_read, mut r_write) = remote.into_split();
-                                        let uplink_done = Arc::new(AtomicBool::new(false));
-                                        let uplink_notify = Arc::new(Notify::new());
-                                        let up_done_flag = Arc::clone(&uplink_done);
-                                        let up_done_notify = Arc::clone(&uplink_notify);
-                                        let up = async move {
-                                            while let Some(chunk) = sub_rx.recv().await {
-                                                if !chunk.is_empty()
-                                                    && r_write.write_all(&chunk).await.is_err()
-                                                {
-                                                    up_done_flag.store(true, Ordering::Release);
-                                                    up_done_notify.notify_one();
-                                                    return false;
-                                                }
-                                            }
-                                            let _ = r_write.shutdown().await;
-                                            up_done_flag.store(true, Ordering::Release);
-                                            up_done_notify.notify_one();
-                                            true
-                                        };
-                                        let down = async move {
-                                            let mut buf = vec![0u8; TCP_SUBSTREAM_CHUNK_SIZE];
-                                            let mut had_err = false;
-                                            loop {
-                                                let half_closed =
-                                                    uplink_done.load(Ordering::Acquire);
-                                                let idle = if half_closed {
-                                                    TCP_SUBSTREAM_HALF_CLOSE_IDLE_TIMEOUT
-                                                } else {
-                                                    TCP_SUBSTREAM_IDLE_TIMEOUT
-                                                };
-                                                let read_res = if half_closed {
-                                                    tokio::time::timeout(idle, r_read.read(&mut buf))
-                                                        .await
-                                                        .map_err(|_| ())
-                                                } else {
-                                                    let timer = tokio::time::sleep(idle);
-                                                    tokio::pin!(timer);
-                                                    tokio::select! {
-                                                        r = r_read.read(&mut buf) => Ok(r),
-                                                        _ = uplink_notify.notified() => {
-                                                            // Uplink closed while idle: re-enter with shortened half-close timeout.
-                                                            continue;
-                                                        }
-                                                        _ = &mut timer => Err(()),
-                                                    }
-                                                    .map_err(|_| ())
-                                                };
-                                                match read_res {
-                                                    Ok(Ok(0)) => break,
-                                                    Ok(Ok(n)) => {
-                                                        let f = Frame {
-                                                            session_id: sid,
-                                                            status: SessionStatus::Keep,
-                                                            option: OPTION_DATA,
-                                                            network: None,
-                                                            destination: None,
-                                                            global_id: None,
-                                                            payload: buf[..n].to_vec(),
-                                                        };
-                                                        if sub_out_tx
-                                                            .send(OutboundEvent::Frame(f))
-                                                            .await
-                                                            .is_err()
-                                                        {
-                                                            return;
-                                                        }
-                                                    }
-                                                    Ok(Err(_)) | Err(_) => {
-                                                        had_err = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            let _ = sub_out_tx
-                                                .send(OutboundEvent::Frame(Frame {
-                                                    session_id: sid,
-                                                    status: SessionStatus::End,
-                                                    option: if had_err { OPTION_ERROR } else { 0 },
-                                                    network: None,
-                                                    destination: None,
-                                                    global_id: None,
-                                                    payload: Vec::new(),
-                                                }))
-                                                .await;
-                                        };
-                                        tokio::join!(up, down);
-                                    });
-                                    sessions.insert(
-                                        sid,
-                                        MuxSession::Tcp {
-                                            tx: Some(sub_tx),
-                                            task: Some(task),
-                                        },
-                                    );
+                            pending_connects.push(Box::pin(async move {
+                                let result = dialer.connect_tcp_metered(context, &endpoint).await;
+                                ConnectDone {
+                                    sid,
+                                    generation,
+                                    sub_rx,
+                                    result,
                                 }
-                                Err(_) => {
-                                    let _ = sub_out_tx.try_send(OutboundEvent::Frame(Frame {
-                                        session_id: sid,
-                                        status: SessionStatus::End,
-                                        option: OPTION_ERROR,
-                                        network: None,
-                                        destination: None,
-                                        global_id: None,
-                                        payload: Vec::new(),
-                                    }));
-                                }
-                            }
+                            }));
+                            sessions.insert(
+                                sid,
+                                MuxSession::Tcp {
+                                    tx: Some(sub_tx),
+                                    task: None,
+                                    generation,
+                                },
+                            );
                         }
                         None => return Err(Error::InvalidXudpFrame),
                     },
@@ -764,33 +955,42 @@ where
                             sessions.get(&frame.session_id)
                         {
                             if frame.option & OPTION_DATA != 0 && !frame.payload.is_empty() {
+                                let tx = tx.clone();
                                 let send_failed = match tx.try_send(frame.payload) {
                                     Ok(()) => false,
                                     Err(mpsc::error::TrySendError::Closed(_)) => true,
                                     Err(mpsc::error::TrySendError::Full(payload)) => {
                                         // Bound backpressure wait so one stalled TCP substream
-                                        // cannot HOL-block all healthy sibling substreams.
-                                        !matches!(
-                                            tokio::time::timeout(
-                                                TCP_SUBSTREAM_SEND_TIMEOUT,
-                                                tx.send(payload),
-                                            )
-                                            .await,
-                                            Ok(Ok(()))
-                                        )
+                                        // cannot HOL-block all healthy sibling substreams. Keep
+                                        // driving in-flight dials meanwhile: this sub-stream may
+                                        // itself be waiting for its dial to drain its buffer.
+                                        let deadline = Instant::now() + TCP_SUBSTREAM_SEND_TIMEOUT;
+                                        loop {
+                                            tokio::select! {
+                                                permit = tx.reserve() => match permit {
+                                                    Ok(permit) => {
+                                                        permit.send(payload);
+                                                        break false;
+                                                    }
+                                                    Err(_) => break true,
+                                                },
+                                                done = next_connect(&mut pending_connects), if !pending_connects.is_empty() => {
+                                                    finish_tcp_connect(
+                                                        done,
+                                                        &mut sessions,
+                                                        &mut draining_tcp,
+                                                        &mut draining_connects,
+                                                        &out_tx,
+                                                    );
+                                                }
+                                                _ = tokio::time::sleep_until(deadline) => break true,
+                                            }
+                                        }
                                     }
                                 };
                                 if send_failed {
                                     sessions.remove(&frame.session_id);
-                                    let _ = out_tx.try_send(OutboundEvent::Frame(Frame {
-                                        session_id: frame.session_id,
-                                        status: SessionStatus::End,
-                                        option: OPTION_ERROR,
-                                        network: None,
-                                        destination: None,
-                                        global_id: None,
-                                        payload: Vec::new(),
-                                    }));
+                                    send_end(&out_tx, frame.session_id, OPTION_ERROR);
                                 }
                             }
                             continue;
@@ -802,15 +1002,7 @@ where
                         if !sessions.contains_key(&frame.session_id) && frame.destination.is_none()
                         {
                             // Unknown session Keep without destination -> signal End per Xray carrier.go.
-                            let _ = out_tx.try_send(OutboundEvent::Frame(Frame {
-                                session_id: frame.session_id,
-                                status: SessionStatus::End,
-                                option: 0,
-                                network: None,
-                                destination: None,
-                                global_id: None,
-                                payload: Vec::new(),
-                            }));
+                            send_end(&out_tx, frame.session_id, 0);
                             continue;
                         }
 
@@ -820,13 +1012,16 @@ where
                                 global_id: incoming_gid,
                             }
                         });
+                        let mut replaced_gid = None;
                         if let MuxSession::Udp {
                             default_destination,
                             global_id,
                         } = entry
                         {
-                            if let Some(g) = incoming_gid {
-                                *global_id = Some(g);
+                            if let Some(g) = incoming_gid
+                                && *global_id != Some(g)
+                            {
+                                replaced_gid = global_id.replace(g);
                             }
                             let target_dest = frame
                                 .destination
@@ -857,53 +1052,54 @@ where
                                 .await;
                             }
                         }
+                        if replaced_gid.is_some() {
+                            release_udp_resources(
+                                frame.session_id,
+                                replaced_gid,
+                                false,
+                                &sessions,
+                                &mut gid_guard,
+                                options.registry.as_deref(),
+                                &context.user,
+                                conn_id,
+                                &mut local_sockets,
+                            );
+                        }
                     }
                     SessionStatus::End => {
                         if let Some(mut removed) = sessions.remove(&frame.session_id) {
                             match &mut removed {
-                                MuxSession::Tcp { tx, task } => {
+                                MuxSession::Tcp {
+                                    tx,
+                                    task,
+                                    generation,
+                                } => {
                                     // Drop tx to close target write half gracefully; if not Error,
                                     // keep the task supervised in `draining_tcp` (bounded by
                                     // MAX_TCP_SUBSTREAMS and aborted if parent mux closes).
                                     tx.take();
-                                    if frame.option & OPTION_ERROR == 0
-                                        && let Some(handle) = task.take()
-                                    {
-                                        draining_tcp.retain(|h| !h.0.is_finished());
-                                        draining_tcp.push(AbortOnDropHandle(handle));
+                                    if frame.option & OPTION_ERROR == 0 {
+                                        if let Some(handle) = task.take() {
+                                            draining_tcp.retain(|h| !h.0.is_finished());
+                                            draining_tcp.push(AbortOnDropHandle(handle));
+                                        } else {
+                                            // Still dialing: relay buffered data once connected.
+                                            draining_connects.insert(*generation);
+                                        }
                                     }
                                 }
                                 MuxSession::Udp { global_id, .. } => {
-                                    let global_id = *global_id;
-                                    if let Some(gid) = global_id {
-                                        let still_used = sessions.values().any(|s| {
-                                            matches!(s, MuxSession::Udp { global_id: Some(g), .. } if *g == gid)
-                                        });
-                                        if !still_used {
-                                            gid_guard.untrack(&gid);
-                                            if let Some(reg) = &options.registry {
-                                                reg.release_binding(
-                                                    &context.user,
-                                                    gid,
-                                                    conn_id,
-                                                    Some(frame.session_id),
-                                                );
-                                            }
-                                            local_sockets
-                                                .remove(&(LocalSocketKey::GlobalId(gid), false));
-                                            local_sockets
-                                                .remove(&(LocalSocketKey::GlobalId(gid), true));
-                                        }
-                                    } else {
-                                        local_sockets.remove(&(
-                                            LocalSocketKey::SessionId(frame.session_id),
-                                            false,
-                                        ));
-                                        local_sockets.remove(&(
-                                            LocalSocketKey::SessionId(frame.session_id),
-                                            true,
-                                        ));
-                                    }
+                                    release_udp_resources(
+                                        frame.session_id,
+                                        *global_id,
+                                        true,
+                                        &sessions,
+                                        &mut gid_guard,
+                                        options.registry.as_deref(),
+                                        &context.user,
+                                        conn_id,
+                                        &mut local_sockets,
+                                    );
                                 }
                             }
                         }
@@ -912,9 +1108,9 @@ where
                 }
             }
             Ok::<(), Error>(())
-        }
-        .await;
+        };
 
+        let res = tokio::try_join!(read_fut, process_fut).map(|_| ());
         drop(gid_guard);
         drop(out_tx);
         res
@@ -928,7 +1124,7 @@ where
                     source,
                     payload,
                 } => {
-                    dialer.record_udp(context, 0, payload.len() as u64);
+                    crate::wait_udp_rate_limit(dialer.record_udp(context, 0, payload.len() as u64)).await;
                     Frame {
                         session_id,
                         status: SessionStatus::Keep,
@@ -982,7 +1178,7 @@ async fn send_xudp_datagram(
             .await
             && let Ok(sent) = socket.send_to(payload, target).await
         {
-            dialer.record_udp(context, sent as u64, 0);
+            crate::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
         }
         return;
     }
@@ -997,7 +1193,7 @@ async fn send_xudp_datagram(
         bound.last_active = Instant::now();
         bound.active_session_id.store(session_id, Ordering::Release);
         if let Ok(sent) = bound.socket.send_to(payload, target).await {
-            dialer.record_udp(context, sent as u64, 0);
+            crate::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
         }
         return;
     }
@@ -1006,15 +1202,14 @@ async fn send_xudp_datagram(
     let Ok(raw_socket) = UdpSocket::bind(bind).await else {
         return;
     };
-    if local_sockets.len() >= MAX_UDP_SOCKETS {
-        if let Some(oldest_key) = local_sockets
+    if local_sockets.len() >= MAX_UDP_SOCKETS
+        && let Some(oldest_key) = local_sockets
             .iter()
             .min_by_key(|(_, entry)| entry.last_active)
             .map(|(k, _)| k.clone())
         {
             local_sockets.remove(&oldest_key);
         }
-    }
 
     let socket = Arc::new(raw_socket);
     let active_session_id = Arc::new(std::sync::atomic::AtomicU16::new(session_id));
@@ -1044,7 +1239,7 @@ async fn send_xudp_datagram(
     });
 
     if let Ok(sent) = socket.send_to(payload, target).await {
-        dialer.record_udp(context, sent as u64, 0);
+        crate::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
     }
     local_sockets.insert(
         map_key,

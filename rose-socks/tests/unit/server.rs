@@ -151,7 +151,7 @@ async fn socks5_udp_associate_and_socks4a_connect() {
         let mut req = vec![4, 1];
         req.extend_from_slice(&echo_addr.port().to_be_bytes());
         req.extend_from_slice(&[0, 0, 0, 1]); // SOCKS4a marker
-        req.extend_from_slice(b"user\0127.0.0.1\0");
+        req.extend_from_slice(b"user\x00127.0.0.1\x00");
         client.write_all(&req).await.unwrap();
 
         let mut rep = [0u8; 8];

@@ -42,10 +42,10 @@ pub trait PacketWriter: Send {
 
 /// Canonicalizes IPv4-mapped IPv6 addresses to IPv4.
 pub fn canonical_address(address: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(v6) = address {
-        if let Some(ip) = v6.ip().to_ipv4_mapped() {
-            return SocketAddr::new(ip.into(), v6.port());
-        }
+    if let SocketAddr::V6(v6) = address
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ip.into(), v6.port());
     }
     address
 }
@@ -84,7 +84,7 @@ where
                 return Err(Error::PayloadTooLarge(payload.len()));
             }
             if let Ok(sent) = socket.send(&payload).await {
-                dialer.record_udp(context, sent as u64, 0);
+                crate::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
             }
         }
         Ok::<(), Error>(())
@@ -96,7 +96,7 @@ where
             match socket.recv(&mut buf).await {
                 Ok(len) => {
                     if len <= max_packet {
-                        dialer.record_udp(context, 0, len as u64);
+                        crate::wait_udp_rate_limit(dialer.record_udp(context, 0, len as u64)).await;
                         writer.write_packet(&buf[..len]).await?;
                     }
                 }

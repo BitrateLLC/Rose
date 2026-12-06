@@ -22,6 +22,11 @@ pub const DEFAULT_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_RELAY_UPLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_RELAY_DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Back-off applied by accept loops after a transient `accept()` error
+/// (`ECONNABORTED`, `EMFILE`, `ENFILE`, `ENOBUFS`, ...) so a single failure never
+/// tears down the listener.
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
 /// Bidirectional TCP relay inactivity & half-close grace timeouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelayTimeouts {

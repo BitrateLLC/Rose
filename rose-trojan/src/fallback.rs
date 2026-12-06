@@ -160,19 +160,19 @@ impl FallbackTable {
         let mut name = server_name.unwrap_or("").to_ascii_lowercase();
         let mut alpn = alpn.unwrap_or("").to_ascii_lowercase();
 
-        if self.entries.len() > 1 || !self.entries.contains_key("") {
-            if !name.is_empty() && !self.entries.contains_key(&name) {
-                let mut best = "";
-                for configured in self.entries.keys() {
-                    if !configured.is_empty()
-                        && is_domain_suffix_match(&name, configured)
-                        && configured.len() > best.len()
-                    {
-                        best = configured.as_str();
-                    }
+        if (self.entries.len() > 1 || !self.entries.contains_key(""))
+            && !name.is_empty() && !self.entries.contains_key(&name)
+        {
+            let mut best = "";
+            for configured in self.entries.keys() {
+                if !configured.is_empty()
+                    && is_domain_suffix_match(&name, configured)
+                    && configured.len() > best.len()
+                {
+                    best = configured.as_str();
                 }
-                name = best.to_owned();
             }
+            name = best.to_owned();
         }
 
         let apfb = self
@@ -186,13 +186,11 @@ impl FallbackTable {
         let pfb = apfb.get(&alpn)?;
 
         let mut matched_path = "";
-        if pfb.len() > 1 || !pfb.contains_key("") {
-            if let Some(extracted) = extract_http_path(first_bytes) {
-                if pfb.contains_key(extracted) {
+        if (pfb.len() > 1 || !pfb.contains_key(""))
+            && let Some(extracted) = extract_http_path(first_bytes)
+                && pfb.contains_key(extracted) {
                     matched_path = extracted;
                 }
-            }
-        }
 
         pfb.get(matched_path)
     }

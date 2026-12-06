@@ -108,12 +108,12 @@ async fn mkcp_end_to_end_reliable_stream_over_udp_with_aes_gcm_and_srtp() {
         async move {
             let mut buf = vec![0u8; 65_535];
             while let Ok((n, _)) = cli_sock.recv_from(&mut buf).await {
-                if let Some(stripped) = hdr_codec.strip(&buf[..n]) {
-                    if let Some(plain) = cipher.open(stripped) {
-                        let segs = parse_segments(&plain, 1200);
-                        if !segs.is_empty() {
-                            let _ = cli_seg_tx.send(segs).await;
-                        }
+                if let Some(stripped) = hdr_codec.strip(&buf[..n])
+                    && let Some(plain) = cipher.open(stripped)
+                {
+                    let segs = parse_segments(&plain, 1200);
+                    if !segs.is_empty() {
+                        let _ = cli_seg_tx.send(segs).await;
                     }
                 }
             }

@@ -54,6 +54,69 @@ pub trait RouteRule: Send + Sync + 'static {
     fn matches_ip(&self, _ctx: &SessionContext, _ip: IpAddr, _port: u16) -> bool {
         false
     }
+
+    /// Evaluates this rule after DNS resolution of a domain destination `dst` to
+    /// `ip`. IP-based rules inspect `ip`; all other rules fall back to
+    /// [`RouteRule::matches`] on the original destination. Composite rules such as
+    /// [`AllOfRule`] override this to combine both kinds of matchers.
+    fn matches_resolved(&self, ctx: &SessionContext, dst: &Endpoint, ip: IpAddr) -> bool {
+        if self.needs_ip() {
+            self.matches_ip(ctx, ip, dst.port)
+        } else {
+            self.matches(ctx, dst)
+        }
+    }
+}
+
+/// Composite rule matching only when **every** inner matcher matches (logical AND),
+/// e.g. `cidr = 10.0.0.0/8` *and* `port = 22`.
+pub struct AllOfRule {
+    rules: Vec<Box<dyn RouteRule>>,
+}
+
+impl AllOfRule {
+    pub fn new() -> Self {
+        Self { rules: Vec::new() }
+    }
+
+    pub fn with<R: RouteRule>(mut self, rule: R) -> Self {
+        self.rules.push(Box::new(rule));
+        self
+    }
+
+    pub fn push<R: RouteRule>(&mut self, rule: R) {
+        self.rules.push(Box::new(rule));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+impl Default for AllOfRule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouteRule for AllOfRule {
+    fn matches(&self, ctx: &SessionContext, dst: &Endpoint) -> bool {
+        !self.rules.is_empty() && self.rules.iter().all(|r| r.matches(ctx, dst))
+    }
+
+    fn needs_ip(&self) -> bool {
+        self.rules.iter().any(|r| r.needs_ip())
+    }
+
+    fn matches_ip(&self, ctx: &SessionContext, ip: IpAddr, port: u16) -> bool {
+        // Without the original destination only pure IP/port composites can match.
+        let dst = Endpoint::new(ip.to_string(), port);
+        self.matches_resolved(ctx, &dst, ip)
+    }
+
+    fn matches_resolved(&self, ctx: &SessionContext, dst: &Endpoint, ip: IpAddr) -> bool {
+        !self.rules.is_empty() && self.rules.iter().all(|r| r.matches_resolved(ctx, dst, ip))
+    }
 }
 
 /// Matches destination hostnames equal to or ending with `.suffix` (case-insensitive).
@@ -241,9 +304,11 @@ impl CidrRule {
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.network, ip) {
             (IpAddr::V4(net), IpAddr::V4(target)) => mask_v4(target, self.prefix_len) == net,
-            (IpAddr::V4(net), IpAddr::V6(target)) => target
-                .to_ipv4_mapped()
-                .is_some_and(|v4| mask_v4(v4, self.prefix_len) == net),
+            (IpAddr::V4(net), IpAddr::V6(target)) => {
+                // IPv4-mapped (::ffff:a.b.c.d) and RFC 6052 well-known NAT64
+                // (64:ff9b::a.b.c.d) encodings must not bypass IPv4 rules.
+                embedded_ipv4(target).is_some_and(|v4| mask_v4(v4, self.prefix_len) == net)
+            }
             (IpAddr::V6(net), IpAddr::V6(target)) => mask_v6(target, self.prefix_len) == net,
             (IpAddr::V6(net), IpAddr::V4(target)) => {
                 self.prefix_len >= 96 && mask_v6(target.to_ipv6_mapped(), self.prefix_len) == net
@@ -267,6 +332,18 @@ impl RouteRule for CidrRule {
     fn matches_ip(&self, _ctx: &SessionContext, ip: IpAddr, _port: u16) -> bool {
         self.contains(ip)
     }
+}
+
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let seg = v6.segments();
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let o = v6.octets();
+        return Some(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    None
 }
 
 fn mask_ip(ip: IpAddr, prefix_len: u8) -> IpAddr {
@@ -324,6 +401,7 @@ pub struct RouterDialer {
     domain_strategy: DomainStrategy,
     dns_timeout: Duration,
     dial_timeout: Option<Duration>,
+    dns_cache: rose_core::DnsCache,
 }
 
 impl Default for RouterDialer {
@@ -348,6 +426,7 @@ impl RouterDialer {
             domain_strategy: DomainStrategy::IpIfNonMatch,
             dns_timeout: DEFAULT_DNS_TIMEOUT,
             dial_timeout: None,
+            dns_cache: rose_core::DnsCache::default(),
         }
     }
 
@@ -405,27 +484,43 @@ impl RouterDialer {
             Some(dt) => self.dns_timeout.min(dt),
             None => self.dns_timeout,
         };
-        let addrs: Vec<SocketAddr> = with_optional_timeout(
-            Some(lookup_timeout),
-            tokio::net::lookup_host((dst.host.as_str(), dst.port)),
-        )
-        .await?
-        .collect();
-        if addrs.is_empty() {
-            return Err(rose_core::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("DNS returned no addresses for {}", dst.host),
-            )));
-        }
-        Ok(addrs)
+        // Cached + single-flight: routing ACL checks for UDP run per datagram.
+        self.dns_cache
+            .lookup(&dst.host, dst.port, Some(lookup_timeout))
+            .await
     }
 
-    fn is_ip_rejected_by_any_rule(&self, ctx: &SessionContext, ip: IpAddr, port: u16) -> bool {
+    fn is_ip_rejected_by_any_rule(&self, ctx: &SessionContext, dst: &Endpoint, ip: IpAddr) -> bool {
         self.rules.iter().any(|(rule, action)| {
             rule.needs_ip()
                 && matches!(action, RouteAction::Reject)
-                && rule.matches_ip(ctx, ip, port)
+                && rule.matches_resolved(ctx, dst, ip)
         })
+    }
+
+    /// Resolves `dst` and keeps only addresses not hit by any IP-based Reject rule,
+    /// so a non-IP Dial rule can never be used to reach a rejected IP.
+    async fn resolve_safe_addrs(
+        &self,
+        ctx: &SessionContext,
+        dst: &Endpoint,
+        cached: Option<Vec<SocketAddr>>,
+    ) -> rose_core::Result<Option<Vec<SocketAddr>>> {
+        let list = match cached {
+            Some(list) => list,
+            None => self.lookup_with_timeout(dst).await?,
+        };
+        let safe: Vec<SocketAddr> = list
+            .into_iter()
+            .filter(|a| !self.is_ip_rejected_by_any_rule(ctx, dst, a.ip()))
+            .collect();
+        Ok(if safe.is_empty() { None } else { Some(safe) })
+    }
+
+    fn has_ip_reject_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|(r, a)| r.needs_ip() && matches!(a, RouteAction::Reject))
     }
 
     async fn resolve_route(
@@ -461,10 +556,23 @@ impl RouterDialer {
                     if !rule.needs_ip() && rule.matches(ctx, dst) {
                         return Ok(match action {
                             RouteAction::Reject => ResolvedRoute::Reject,
-                            RouteAction::Dial(d) => ResolvedRoute::Dial {
-                                dialer: Arc::clone(d),
-                                resolved_addrs: None,
-                            },
+                            RouteAction::Dial(d) => {
+                                // A domain/port/user Dial rule must still never reach an
+                                // IP that an IP-based Reject rule forbids (SSRF guard).
+                                if !self.has_ip_reject_rules() {
+                                    return Ok(ResolvedRoute::Dial {
+                                        dialer: Arc::clone(d),
+                                        resolved_addrs: None,
+                                    });
+                                }
+                                match self.resolve_safe_addrs(ctx, dst, None).await? {
+                                    Some(addrs) => ResolvedRoute::Dial {
+                                        dialer: Arc::clone(d),
+                                        resolved_addrs: Some(addrs),
+                                    },
+                                    None => ResolvedRoute::Reject,
+                                }
+                            }
                         });
                     }
                 }
@@ -474,7 +582,7 @@ impl RouterDialer {
                 for (rule, action) in &self.rules {
                     if rule.needs_ip()
                         && matches!(action, RouteAction::Reject)
-                        && addrs.iter().any(|a| rule.matches_ip(ctx, a.ip(), dst.port))
+                        && addrs.iter().any(|a| rule.matches_resolved(ctx, dst, a.ip()))
                     {
                         return Ok(ResolvedRoute::Reject);
                     }
@@ -483,7 +591,7 @@ impl RouterDialer {
                 // the validated resolved SocketAddrs to prevent DNS rebinding.
                 for (rule, action) in &self.rules {
                     if rule.needs_ip()
-                        && addrs.iter().any(|a| rule.matches_ip(ctx, a.ip(), dst.port))
+                        && addrs.iter().any(|a| rule.matches_resolved(ctx, dst, a.ip()))
                     {
                         return Ok(match action {
                             RouteAction::Reject => ResolvedRoute::Reject,
@@ -509,23 +617,18 @@ impl RouterDialer {
                                 RouteAction::Dial(d) => {
                                     // If DNS already happened, never let failover hit any
                                     // IP matched by a Reject rule.
-                                    let safe_addrs = resolved_cache.map(|list| {
-                                        list.into_iter()
-                                            .filter(|a| {
-                                                !self.is_ip_rejected_by_any_rule(
-                                                    ctx,
-                                                    a.ip(),
-                                                    dst.port,
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                    });
-                                    if matches!(&safe_addrs, Some(v) if v.is_empty()) {
-                                        return Ok(ResolvedRoute::Reject);
+                                    if resolved_cache.is_none() && !self.has_ip_reject_rules() {
+                                        return Ok(ResolvedRoute::Dial {
+                                            dialer: Arc::clone(d),
+                                            resolved_addrs: None,
+                                        });
                                     }
-                                    ResolvedRoute::Dial {
-                                        dialer: Arc::clone(d),
-                                        resolved_addrs: safe_addrs,
+                                    match self.resolve_safe_addrs(ctx, dst, resolved_cache).await? {
+                                        Some(addrs) => ResolvedRoute::Dial {
+                                            dialer: Arc::clone(d),
+                                            resolved_addrs: Some(addrs),
+                                        },
+                                        None => ResolvedRoute::Reject,
                                     }
                                 }
                             });
@@ -539,7 +642,7 @@ impl RouterDialer {
                             resolved_cache.insert(list)
                         }
                     };
-                    if addrs.iter().any(|a| rule.matches_ip(ctx, a.ip(), dst.port)) {
+                    if addrs.iter().any(|a| rule.matches_resolved(ctx, dst, a.ip())) {
                         return Ok(match action {
                             RouteAction::Reject => ResolvedRoute::Reject,
                             RouteAction::Dial(d) => {
@@ -548,7 +651,7 @@ impl RouterDialer {
                                 let matched_addrs: Vec<SocketAddr> = addrs
                                     .iter()
                                     .copied()
-                                    .filter(|a| rule.matches_ip(ctx, a.ip(), dst.port))
+                                    .filter(|a| rule.matches_resolved(ctx, dst, a.ip()))
                                     .collect();
                                 if matched_addrs.is_empty() {
                                     return Ok(ResolvedRoute::Reject);
@@ -672,8 +775,8 @@ impl Dialer for RouterDialer {
         })
     }
 
-    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
-        self.default_dialer.record_udp(context, up_bytes, down_bytes);
+    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) -> Duration {
+        self.default_dialer.record_udp(context, up_bytes, down_bytes)
     }
 
     fn resolve_udp<'a>(
@@ -766,8 +869,8 @@ impl Dialer for HookedDialer {
         self.inner.connect_tcp_metered(context, destination)
     }
 
-    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
-        self.inner.record_udp(context, up_bytes, down_bytes);
+    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) -> Duration {
+        self.inner.record_udp(context, up_bytes, down_bytes)
     }
 
     fn resolve_udp<'a>(

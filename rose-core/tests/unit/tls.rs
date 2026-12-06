@@ -221,3 +221,35 @@ fn tls_stream_satisfies_unified_async_io_bounds() {
     fn assert_io<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>() {}
     assert_io::<TlsStream>();
 }
+
+#[test]
+fn rsa_pss_certificate_verify_signatures_verify_for_all_hashes() {
+    use rsa::pss::VerifyingKey;
+    use rsa::signature::Verifier;
+
+    let key = rsa::RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let public = rsa::RsaPublicKey::from(&key);
+    let signing = ServerSigningKey::Rsa(Arc::new(key));
+    let transcript = [0x5au8; 48];
+    let mut content = Vec::new();
+    content.extend_from_slice(&[0x20u8; 64]);
+    content.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+    content.extend_from_slice(&transcript);
+
+    for scheme in [
+        SIG_RSA_PSS_RSAE_SHA256,
+        SIG_RSA_PSS_RSAE_SHA384,
+        SIG_RSA_PSS_RSAE_SHA512,
+    ] {
+        let (chosen, sig) = signing.sign_tls13_verify(&[scheme], &transcript).unwrap();
+        assert_eq!(chosen, scheme);
+        let sig = rsa::pss::Signature::try_from(sig.as_slice()).unwrap();
+        let ok = match scheme {
+            SIG_RSA_PSS_RSAE_SHA256 => VerifyingKey::<Sha256>::new(public.clone()).verify(&content, &sig),
+            SIG_RSA_PSS_RSAE_SHA384 => VerifyingKey::<Sha384>::new(public.clone()).verify(&content, &sig),
+            _ => VerifyingKey::<Sha512>::new(public.clone()).verify(&content, &sig),
+        };
+        assert!(ok.is_ok(), "scheme 0x{scheme:04x} must verify with the standard PSS verifier");
+    }
+    assert!(signing.sign_tls13_verify(&[SIG_ED25519], &transcript).is_err());
+}

@@ -659,7 +659,7 @@ impl UdpRelayShared {
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(client_addr) = target_client {
                     *shared.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                    shared.dialer.record_udp(&shared.context, 0, len as u64);
+                    rose_core::wait_udp_rate_limit(shared.dialer.record_udp(&shared.context, 0, len as u64)).await;
                     if let Ok(dgram) =
                         encode_udp_datagram(&Destination::from(canonical_address(src)), &buf[..len])
                     {
@@ -733,15 +733,15 @@ async fn relay_udp_associate<R: AsyncRead + Unpin>(
                     Err(err) => break Err(err.into()),
                 };
                 let canon_from = canonical_address(from);
-                if let Some(ip) = expected_ip {
-                    if canon_from.ip() != ip {
-                        continue;
-                    }
+                if let Some(ip) = expected_ip
+                    && canon_from.ip() != ip
+                {
+                    continue;
                 }
-                if let Some(port) = expected_dst_port {
-                    if canon_from.port() != port {
-                        continue;
-                    }
+                if let Some(port) = expected_dst_port
+                    && canon_from.port() != port
+                {
+                    continue;
                 }
 
                 // Validate SOCKS5 UDP framing BEFORE locking onto `from` so stray junk cannot lock a wrong port.
@@ -779,7 +779,7 @@ async fn relay_udp_associate<R: AsyncRead + Unpin>(
                             continue;
                         };
                         if let Ok(sent) = sock.send_to(&payload_owned, address).await {
-                            dialer.record_udp(&ctx, sent as u64, 0);
+                            rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, sent as u64, 0)).await;
                             break;
                         }
                     }
@@ -803,10 +803,10 @@ fn is_transient_udp_error(err: &io::Error) -> bool {
 }
 
 fn canonical_address(address: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(v6) = address {
-        if let Some(ip) = v6.ip().to_ipv4_mapped() {
-            return SocketAddr::new(ip.into(), v6.port());
-        }
+    if let SocketAddr::V6(v6) = address
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ip.into(), v6.port());
     }
     address
 }

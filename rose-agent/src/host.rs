@@ -904,11 +904,10 @@ fn parse_proc_cpuinfo(content: &str) -> (Option<String>, u32, bool) {
                     fallback_model = Some(v.to_owned());
                 }
             }
-            "flags" | "Features" => {
-                if v.split_whitespace().any(|f| f == "hypervisor") {
+            "flags" | "Features"
+                if v.split_whitespace().any(|f| f == "hypervisor") => {
                     has_hypervisor = true;
                 }
-            }
             _ => {}
         }
     }
