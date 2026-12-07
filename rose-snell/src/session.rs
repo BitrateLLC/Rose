@@ -148,16 +148,17 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
         let mut upload_done = false;
         let mut download_outcome: Option<DownloadOutcome> = None;
         let mut server_aborted = false;
-        let mut half_close_deadline: Option<tokio::time::Instant> = None;
+        // Like Xray's uplinkOnly / downlinkOnly timers, the half-close limit is an idle
+        // timeout measured from the last activity, not a fixed deadline: a large download
+        // after the client half-closed keeps going as long as data flows.
+        let mut idle_limit = IDLE_TIMEOUT;
 
         loop {
             let now_ms = epoch.elapsed().as_millis() as u64;
             let last_ms = last_activity_ms.load(Ordering::Relaxed);
-            let idle_rem = IDLE_TIMEOUT.saturating_sub(Duration::from_millis(now_ms.saturating_sub(last_ms)));
-            let sleep_until = match half_close_deadline {
-                Some(dl) => dl.min(tokio::time::Instant::now() + idle_rem),
-                None => tokio::time::Instant::now() + idle_rem,
-            };
+            let idle_rem =
+                idle_limit.saturating_sub(Duration::from_millis(now_ms.saturating_sub(last_ms)));
+            let sleep_until = tokio::time::Instant::now() + idle_rem;
 
             tokio::select! {
                 res = &mut upload_fut, if !upload_done => {
@@ -166,7 +167,8 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
                     if download_outcome.is_some() {
                         break;
                     }
-                    half_close_deadline = Some(tokio::time::Instant::now() + DOWNLINK_ONLY_TIMEOUT);
+                    touch();
+                    idle_limit = DOWNLINK_ONLY_TIMEOUT;
                 }
                 res = &mut download_fut, if download_outcome.is_none() => {
                     let outcome = res?;
@@ -178,16 +180,13 @@ async fn relay_tcp<R: InboundRecords, W: OutboundRecords>(
                     if upload_done {
                         break;
                     }
-                    half_close_deadline = Some(tokio::time::Instant::now() + UPLINK_ONLY_TIMEOUT);
+                    touch();
+                    idle_limit = UPLINK_ONLY_TIMEOUT;
                 }
                 _ = tokio::time::sleep_until(sleep_until) => {
                     let cur_ms = epoch.elapsed().as_millis() as u64;
                     let cur_last = last_activity_ms.load(Ordering::Relaxed);
-                    let timed_out_idle =
-                        Duration::from_millis(cur_ms.saturating_sub(cur_last)) >= IDLE_TIMEOUT;
-                    let timed_out_half = half_close_deadline
-                        .is_some_and(|dl| tokio::time::Instant::now() >= dl);
-                    if timed_out_idle || timed_out_half {
+                    if Duration::from_millis(cur_ms.saturating_sub(cur_last)) >= idle_limit {
                         // Timed out waiting on a silent/half-closed peer: do not reuse this tunnel.
                         server_aborted = true;
                         break;

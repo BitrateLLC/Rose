@@ -348,7 +348,8 @@ impl<D: Dialer + 'static> TuicServer<D> {
                                     user_name,
                                     UdpRelayMode::UniStream,
                                     frag,
-                                );
+                                )
+                                .await;
                             }
                         }
                         CMD_DISSOCIATE => {
@@ -453,33 +454,40 @@ impl<D: Dialer + 'static> TuicServer<D> {
             let mut pre_auth_buf: VecDeque<bytes::Bytes> = VecDeque::new();
             let mut authed_user: Option<Option<String>> = auth_rx_dg.borrow().clone();
 
-            let dispatch_dgram = |dgram: &[u8], user_name: Option<String>| {
-                if dgram.len() < 2 || dgram[0] != TUIC_VERSION {
-                    return;
-                }
-                if dgram[1] == CMD_PACKET
-                    && let Ok(frag) = decode_packet_body(&dgram[2..])
-                {
-                    udp_dg.handle_fragment(
-                        &conn_dg,
-                        &server_dg.dialer,
-                        peer_addr,
-                        user_name,
-                        UdpRelayMode::NativeDatagram,
-                        frag,
-                    );
+            let dispatch_dgram = |dgram: bytes::Bytes, user_name: Option<String>| {
+                let udp_dg = &udp_dg;
+                let conn_dg = &conn_dg;
+                let server_dg = &server_dg;
+                async move {
+                    if dgram.len() < 2 || dgram[0] != TUIC_VERSION {
+                        return;
+                    }
+                    if dgram[1] == CMD_PACKET
+                        && let Ok(frag) = decode_packet_body(&dgram[2..])
+                    {
+                        udp_dg
+                            .handle_fragment(
+                                conn_dg,
+                                &server_dg.dialer,
+                                peer_addr,
+                                user_name,
+                                UdpRelayMode::NativeDatagram,
+                                frag,
+                            )
+                            .await;
+                    }
                 }
             };
 
             loop {
                 if let Some(ref user_name) = authed_user {
                     while let Some(dgram) = pre_auth_buf.pop_front() {
-                        dispatch_dgram(&dgram, user_name.clone());
+                        dispatch_dgram(dgram, user_name.clone()).await;
                     }
                     let Ok(dgram) = conn_dg.read_datagram().await else {
                         break;
                     };
-                    dispatch_dgram(&dgram, user_name.clone());
+                    dispatch_dgram(dgram, user_name.clone()).await;
                 } else {
                     tokio::select! {
                         changed = auth_rx_dg.changed() => {

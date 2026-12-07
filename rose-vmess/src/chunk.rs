@@ -115,35 +115,80 @@ enum SizeCodec {
         global_padding: bool,
     },
     AuthenticatedLength {
-        cipher: Box<Aes128Gcm>,
+        cipher: LengthAead,
         iv: [u8; 16],
         count: u16,
         shake: Option<Shake128>,
     },
 }
 
+/// AEAD protecting chunk lengths under `OPTION_AUTHENTICATED_LENGTH`: same algorithm
+/// as the body (ChaCha20-Poly1305 uses the derived 32-byte key), per Xray-core.
+enum LengthAead {
+    Aes(Box<Aes128Gcm>),
+    ChaCha(Box<ChaCha20Poly1305>),
+}
+
+impl LengthAead {
+    fn encrypt_in_place(&self, nonce: &[u8; 12], block: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Aes(c) => c.encrypt_in_place(AesNonce::from_slice(nonce), &[], block),
+            Self::ChaCha(c) => c.encrypt_in_place(ChaChaNonce::from_slice(nonce), &[], block),
+        }
+        .map_err(|_| Error::Crypto)
+    }
+
+    fn decrypt_in_place(&self, nonce: &[u8; 12], block: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Aes(c) => c.decrypt_in_place(AesNonce::from_slice(nonce), &[], block),
+            Self::ChaCha(c) => c.decrypt_in_place(ChaChaNonce::from_slice(nonce), &[], block),
+        }
+        .map_err(|_| Error::InvalidChunk)
+    }
+}
+
 impl SizeCodec {
-    fn new(security: Security, options: u8, body_key: &[u8; 16], body_iv: [u8; 16]) -> Result<Self> {
+    /// `length_key` / `length_iv` key the authenticated-length AEAD. Per Xray-core both
+    /// directions derive it from the REQUEST body key/IV; `shake_iv` (masking / padding)
+    /// is the direction's own body IV.
+    fn new(
+        security: Security,
+        options: u8,
+        length_key: &[u8; 16],
+        length_iv: [u8; 16],
+        shake_iv: [u8; 16],
+    ) -> Result<Self> {
         let is_aead = matches!(security, Security::Aes128Gcm | Security::ChaCha20Poly1305);
-        let global_padding = (options & OPTION_GLOBAL_PADDING) != 0;
+        // Xray uses a plain ChunkStream (no padding) for `none`; clients never pair
+        // GlobalPadding with it, and honoring it would desynchronize the SHAKE stream.
+        let global_padding = is_aead && (options & OPTION_GLOBAL_PADDING) != 0;
 
         if is_aead && (options & OPTION_AUTHENTICATED_LENGTH) != 0 {
-            let auth_len_key = kdf16(body_key, &[KDF_SALT_AUTH_LEN]);
-            let cipher = Aes128Gcm::new_from_slice(&auth_len_key).map_err(|_| Error::Crypto)?;
+            let auth_len_key = kdf16(length_key, &[KDF_SALT_AUTH_LEN]);
+            let cipher = if security == Security::ChaCha20Poly1305 {
+                LengthAead::ChaCha(Box::new(
+                    ChaCha20Poly1305::new_from_slice(&derive_chacha20_key(&auth_len_key))
+                        .map_err(|_| Error::Crypto)?,
+                ))
+            } else {
+                LengthAead::Aes(Box::new(
+                    Aes128Gcm::new_from_slice(&auth_len_key).map_err(|_| Error::Crypto)?,
+                ))
+            };
             let shake = if global_padding {
-                Some(Shake128::new(&body_iv))
+                Some(Shake128::new(&shake_iv))
             } else {
                 None
             };
             Ok(Self::AuthenticatedLength {
-                cipher: Box::new(cipher),
-                iv: body_iv,
+                cipher,
+                iv: length_iv,
                 count: 0,
                 shake,
             })
         } else if (options & OPTION_CHUNK_MASKING) != 0 {
             Ok(Self::Shake {
-                shake: Shake128::new(&body_iv),
+                shake: Shake128::new(&shake_iv),
                 global_padding,
             })
         } else {
@@ -198,9 +243,7 @@ impl SizeCodec {
                 let nonce = make_vmess_nonce(*count, iv);
                 *count = count.wrapping_add(1);
                 let mut block = adjusted.to_be_bytes().to_vec();
-                cipher
-                    .encrypt_in_place(AesNonce::from_slice(&nonce), &[], &mut block)
-                    .map_err(|_| Error::Crypto)?;
+                cipher.encrypt_in_place(&nonce, &mut block)?;
                 out.extend_from_slice(&block);
                 Ok(())
             }
@@ -220,9 +263,7 @@ impl SizeCodec {
                 let nonce = make_vmess_nonce(*count, iv);
                 *count = count.wrapping_add(1);
                 let mut block = raw.to_vec();
-                cipher
-                    .decrypt_in_place(AesNonce::from_slice(&nonce), &[], &mut block)
-                    .map_err(|_| Error::InvalidChunk)?;
+                cipher.decrypt_in_place(&nonce, &mut block)?;
                 if block.len() != 2 {
                     return Err(Error::InvalidChunk);
                 }
@@ -276,9 +317,23 @@ impl<R: AsyncRead + Unpin> ChunkReader<R> {
         body_key: &[u8; 16],
         body_iv: [u8; 16],
     ) -> Result<Self> {
+        Self::with_length_key(inner, security, options, body_key, body_iv, body_key, body_iv)
+    }
+
+    /// Reader whose authenticated-length AEAD is keyed separately (the response
+    /// direction, which Xray keys with the request body key/IV).
+    pub(crate) fn with_length_key(
+        inner: R,
+        security: Security,
+        options: u8,
+        body_key: &[u8; 16],
+        body_iv: [u8; 16],
+        length_key: &[u8; 16],
+        length_iv: [u8; 16],
+    ) -> Result<Self> {
         let chunked = security != Security::Zero && (options & OPTION_CHUNK_STREAM) != 0;
         let size_codec = if chunked {
-            SizeCodec::new(security, options, body_key, body_iv)?
+            SizeCodec::new(security, options, length_key, length_iv, body_iv)?
         } else {
             SizeCodec::Plain
         };
@@ -332,10 +387,13 @@ impl<R: AsyncRead + Unpin> ChunkReader<R> {
             return Err(Error::InvalidChunk);
         }
         if total_len == min_len {
-            if padding_len > 0 {
-                let mut skip = vec![0u8; padding_len];
-                self.inner.read_exact(&mut skip).await?;
-            }
+            // EOF chunk: a sealed empty payload (just the AEAD tag) followed by padding,
+            // as Xray writes it. Consume and authenticate the tag so no bytes are left
+            // unread on the socket (which would turn the close into an RST).
+            let mut eof_chunk = vec![0u8; total_len];
+            self.inner.read_exact(&mut eof_chunk).await?;
+            eof_chunk.truncate(overhead);
+            self.cipher.decrypt_in_place(&mut eof_chunk)?;
             self.eof = true;
             return Ok(None);
         }
@@ -452,15 +510,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for ChunkReader<R> {
                         )));
                     }
                     if total_len == min_len {
-                        if pad == 0 {
+                        // EOF marker: sealed empty payload (AEAD tag) + padding.
+                        if total_len == 0 {
                             this.state = ReadChunkState::Idle;
                             this.eof = true;
                             return Poll::Ready(Ok(()));
                         }
                         this.state = ReadChunkState::ReadingBody {
-                            buf: vec![0u8; pad],
+                            buf: vec![0u8; total_len],
                             pos: 0,
-                            cipher_len: 0,
+                            cipher_len: total_len - pad,
                             is_eof_marker: true,
                         };
                     } else {
@@ -499,11 +558,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for ChunkReader<R> {
                     let mut raw = std::mem::take(buf);
                     this.state = ReadChunkState::Idle;
 
+                    raw.truncate(clen);
                     if eof_marker {
+                        // Authenticate the tag so a forged EOF cannot truncate the stream.
+                        this.cipher
+                            .decrypt_in_place(&mut raw)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                         this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    raw.truncate(clen);
                     this.cipher
                         .decrypt_in_place(&mut raw)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -530,6 +593,8 @@ pub(crate) struct ChunkWriter<W: AsyncWrite + Unpin> {
 }
 
 impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
+    /// `(req_key, req_iv)` is the request body key/IV, which (per Xray-core) keys the
+    /// authenticated-length AEAD of the response direction too.
     pub fn new(
         inner: W,
         response_header: [u8; 38],
@@ -537,10 +602,11 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         options: u8,
         resp_key: &[u8; 16],
         resp_iv: [u8; 16],
+        (req_key, req_iv): (&[u8; 16], [u8; 16]),
     ) -> Result<Self> {
         let chunked = security != Security::Zero && (options & OPTION_CHUNK_STREAM) != 0;
         let size_codec = if chunked {
-            SizeCodec::new(security, options, resp_key, resp_iv)?
+            SizeCodec::new(security, options, req_key, req_iv, resp_iv)?
         } else {
             SizeCodec::Plain
         };
@@ -629,9 +695,14 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
             self.pending.extend_from_slice(&hdr);
         }
         if self.chunked {
+            // Like Xray's AuthenticationWriter, the EOF marker is a sealed empty
+            // payload: the size covers the AEAD tag, which must follow on the wire.
             let padding_len = self.size_codec.next_padding_len();
-            let eof_len = (self.cipher.overhead() + padding_len) as u16;
+            let mut tag = Vec::with_capacity(self.cipher.overhead());
+            self.cipher.encrypt_in_place(&mut tag)?;
+            let eof_len = u16::try_from(tag.len() + padding_len).map_err(|_| Error::InvalidChunk)?;
             self.size_codec.encode_size(eof_len, &mut self.pending)?;
+            self.pending.extend_from_slice(&tag);
             if padding_len > 0 {
                 let start = self.pending.len();
                 self.pending.resize(start + padding_len, 0);
@@ -665,6 +736,10 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
 
 impl<W: AsyncWrite + Unpin + Send> PacketWriter for ChunkWriter<W> {
     async fn write_packet(&mut self, packet: &[u8]) -> rose_core::Result<()> {
+        // An empty datagram would encode as the EOF marker and end the stream.
+        if packet.is_empty() {
+            return Ok(());
+        }
         match self.write_chunk(packet).await {
             Ok(()) => Ok(()),
             Err(Error::Io(io_err)) => Err(rose_core::Error::Io(io_err)),

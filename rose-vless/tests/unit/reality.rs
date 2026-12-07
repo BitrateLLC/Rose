@@ -152,10 +152,7 @@ async fn reality_with_vision_switches_to_direct_copy_and_allows_xudp() {
         s.read_exact(&mut ch).await.unwrap();
         assert_eq!(&ch[..3], &[0x16, 0x03, 0x01]);
 
-        let sh = [
-            0x16, 0x03, 0x03, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03,
-            0x04,
-        ];
+        let sh = crate::vision::test_tls13_server_hello(0x1301);
         s.write_all(&sh).await.unwrap();
         s.flush().await.unwrap();
 

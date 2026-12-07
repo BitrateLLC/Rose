@@ -360,13 +360,15 @@ impl<R: AsyncRead + Unpin> RecordReader<R> {
         // payload_len on read; zero-length payload signals logical EOF.
         let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
         let payload_len = u16::from_be_bytes([header[5], header[6]]) as usize;
-        if payload_len == 0 {
-            self.logical_eof = true;
-            return Ok(None);
-        }
         let mut padding = vec![0u8; padding_len];
         if padding_len > 0 {
             self.inner.read_exact(&mut padding).await?;
+        }
+        if payload_len == 0 {
+            // Any padding on the EOF record was consumed above, so a reused tunnel's next
+            // record starts at the right offset.
+            self.logical_eof = true;
+            return Ok(None);
         }
         let mut payload = vec![0u8; payload_len + AEAD_TAG_LEN];
         self.inner.read_exact(&mut payload).await?;

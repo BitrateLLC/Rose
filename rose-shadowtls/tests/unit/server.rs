@@ -215,6 +215,14 @@ async fn shadowtls_v3_auth_data_exchange_and_probe_fallback() {
 
 #[tokio::test]
 async fn shadowtls_v2_authenticates_using_server_handshake_transcript_and_tls13_finished() {
+    // The client may sign before the newest 0, 1 or 2 relayed server records reached it
+    // (e.g. several NewSessionTickets back to back).
+    for records_behind in [0, 1, 2] {
+        v2_auth_roundtrip(records_behind).await;
+    }
+}
+
+async fn v2_auth_roundtrip(records_behind: usize) {
     let server_random = [0x33u8; 32];
     let hs_addr = spawn_mock_handshake_server(server_random, true).await;
 
@@ -253,7 +261,9 @@ async fn shadowtls_v2_authenticates_using_server_handshake_transcript_and_tls13_
     let sh = rb.read_record(&mut client).await.unwrap();
     transcript_hmac.update(&sh.encode());
     let hs_app = rb.read_record(&mut client).await.unwrap();
-    transcript_hmac.update(&hs_app.encode());
+    if records_behind < 2 {
+        transcript_hmac.update(&hs_app.encode());
+    }
 
     // First send a TLS 1.3 Finished ApplicationData record (NOT carrying the 8-byte tag!)
     // Server MUST forward it to hs_conn rather than dropping the connection!
@@ -269,7 +279,9 @@ async fn shadowtls_v2_authenticates_using_server_handshake_transcript_and_tls13_
     .unwrap();
     // Wait for mock hs_conn echo of that Finished record & hash it too!
     let echoed_fin = rb.read_record(&mut client).await.unwrap();
-    transcript_hmac.update(&echoed_fin.encode());
+    if records_behind < 1 {
+        transcript_hmac.update(&echoed_fin.encode());
+    }
 
     // Now send authenticated v2 initial frame: [8B HMAC(password, server_bytes)][plaintext]
     let msg = b"hello real v2";

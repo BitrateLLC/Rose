@@ -426,7 +426,10 @@ impl XhttpServer {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let state = Arc::clone(&self.state);
+        let first_request_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_req_flag = Arc::clone(&first_request_seen);
         let service = service_fn(move |req: Request<Incoming>| {
+            first_req_flag.store(true, std::sync::atomic::Ordering::Release);
             let state = Arc::clone(&state);
             let handler = Arc::clone(&handler);
             async move {
@@ -451,6 +454,13 @@ impl XhttpServer {
             .keep_alive_timeout(Duration::from_secs(10))
             .max_header_list_size(max_header as u32);
 
+        // hyper's HTTP/1-vs-HTTP/2 sniff and the h2 preface have no deadline of their own;
+        // `read_header_timeout` only starts once HTTP/1 parsing does.
+        let io = crate::first_request_deadline::FirstRequestDeadlineIo::new(
+            io,
+            Some(self.state.config.read_header_timeout),
+            first_request_seen,
+        );
         builder
             .serve_connection(TokioIo::new(io), service)
             .await

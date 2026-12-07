@@ -101,22 +101,20 @@ fn vision_state_filters_tls13_vs_tls12_and_ccm8_and_fragmented_sh() {
 
     // Fragmented TLS 1.3 ServerHello across two chunks enables XTLS.
     let st13 = VisionState::new(uuid);
-    st13.filter_server_tls(&[0x16, 0x03, 0x03, 0x00, 0x0c, 0x02, 0x00, 0x00]);
+    let sh = crate::vision::test_tls13_server_hello(0x1301);
+    st13.filter_server_tls(&sh[..40]);
     assert!(!st13.enable_xtls());
-    st13.filter_server_tls(&[0x00, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x00]);
+    st13.filter_server_tls(&sh[40..]);
     assert!(st13.enable_xtls());
 
-    // TLS 1.3 with TLS_AES_128_CCM_8_SHA256 (0x1305) must NOT enable XTLS.
-    let st_ccm8 = VisionState::new(uuid);
-    let mut sh_ccm8 = vec![0x16, 0x03, 0x03, 0x00, 0x35, 0x02, 0x00, 0x00, 0x31, 0x03, 0x03];
-    sh_ccm8.extend_from_slice(&[0xaa; 32]); // random (bytes 11..43)
-    sh_ccm8.push(0x00); // session_id_len = 0 (byte 43)
-    sh_ccm8.extend_from_slice(&[0x13, 0x05]); // cipher suite 0x1305
-    sh_ccm8.push(0x00); // compression
-    sh_ccm8.extend_from_slice(&[0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-    st_ccm8.filter_server_tls(&sh_ccm8);
-    assert!(st_ccm8.is_tls12_or_above());
-    assert!(!st_ccm8.enable_xtls());
+    // TLS 1.3 with TLS_AES_128_CCM_8_SHA256 (0x1305) or an unknown suite must NOT
+    // enable XTLS (Xray only splices the known 0x1301..=0x1304 suites).
+    for cipher in [0x1305u16, 0x00ff, 0x1306] {
+        let st = VisionState::new(uuid);
+        st.filter_server_tls(&crate::vision::test_tls13_server_hello(cipher));
+        assert!(st.is_tls12_or_above());
+        assert!(!st.enable_xtls(), "cipher 0x{cipher:04x} enabled XTLS");
+    }
 
     // Complete vs incomplete TLS application data framing check.
     assert!(is_complete_tls_app_data(b"\x17\x03\x03\x00\x04app1"));
@@ -129,9 +127,7 @@ async fn vision_writer_switches_direct_after_fragmented_16k_tls13_record() {
     let state = VisionState::new(uuid);
     let mut writer = VisionWriter::new(MockDirectWriter::new(), Arc::clone(&state));
 
-    let sh = [
-        0x16, 0x03, 0x03, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04,
-    ];
+    let sh = crate::vision::test_tls13_server_hello(0x1301);
     writer.write_all(&sh).await.unwrap();
     assert!(state.enable_xtls());
     assert!(!writer.inner_mut().direct);
@@ -200,9 +196,7 @@ async fn vision_writer_pads_tls13_handshake_then_switches_to_direct() {
     let state = VisionState::new(uuid);
     let mut writer = VisionWriter::new(MockDirectWriter::new(), Arc::clone(&state));
 
-    let sh = [
-        0x16, 0x03, 0x03, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04,
-    ];
+    let sh = crate::vision::test_tls13_server_hello(0x1301);
     writer.write_all(&sh).await.unwrap();
     assert!(state.enable_xtls());
     assert!(!writer.inner_mut().direct);

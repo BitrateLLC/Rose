@@ -276,6 +276,11 @@ pub struct NodeMetrics {
     known_users: RwLock<Option<HashSet<String>>>,
     /// Names removed by the panel and not re-added; applied to metrics entries created later.
     revoked_names: RwLock<HashSet<String>>,
+    /// Set when the node itself is deleted: every session (named or anonymous) is torn
+    /// down and no new session or datagram is admitted, even for users created later.
+    revoked: AtomicBool,
+    /// Live sessions without a user name, woken when the node is revoked.
+    anon_sessions: Mutex<Vec<Weak<SessionWakers>>>,
 }
 
 impl NodeMetrics {
@@ -291,7 +296,16 @@ impl NodeMetrics {
             policies: RwLock::new(HashMap::new()),
             known_users: RwLock::new(None),
             revoked_names: RwLock::new(HashSet::new()),
+            revoked: AtomicBool::new(false),
+            anon_sessions: Mutex::new(Vec::new()),
         }
+    }
+
+    fn ensure_node_not_revoked(&self) -> rose_core::Result<()> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(CoreError::PolicyDenied("node has been removed".into()));
+        }
+        Ok(())
     }
 
     /// Synchronizes the set of user names the panel currently lists for this node.
@@ -332,6 +346,32 @@ impl NodeMetrics {
         }
     }
 
+    /// Revokes every user session of this node (used when the node is deleted outright,
+    /// as opposed to recreated): established sessions fail on their next read/write
+    /// instead of running on indefinitely after the panel removed the node.
+    ///
+    /// The revocation is node-wide and permanent: anonymous sessions are torn down too,
+    /// and sessions opened later (e.g. new streams on a still-open H2/gRPC connection)
+    /// are refused even if their user entry was pruned and would be recreated.
+    pub fn revoke_all(&self) {
+        self.revoked.store(true, Ordering::Release);
+        {
+            let users = self.users.read().unwrap_or_else(|e| e.into_inner());
+            for um in users.values() {
+                um.revoke();
+            }
+        }
+        let anon: Vec<Arc<SessionWakers>> = {
+            let mut list = self.anon_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let live = list.iter().filter_map(Weak::upgrade).collect();
+            list.clear();
+            live
+        };
+        for session in anon {
+            session.wake();
+        }
+    }
+
     /// Replaces the per-user policy map (speed limits & device limits) atomically.
     pub fn update_policies(&self, new_policies: HashMap<String, UserPolicy>) {
         {
@@ -355,21 +395,27 @@ impl NodeMetrics {
         {
             return existing;
         }
-        let policy = self
-            .policies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(user)
-            .copied()
-            .unwrap_or_default();
-        let revoked = self
-            .revoked_names
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(user);
+        // Read policy / revocation while holding the users write lock: `sync_users` and
+        // `update_policies` publish their new state first and then walk `users`, so
+        // either they see this entry or we see their state; reading before taking the
+        // lock could create an un-revoked (or stale-policy) entry after a revocation.
+        // (Neither of them holds `policies` / `revoked_names` while locking `users`, so
+        // this order cannot deadlock.)
         let mut map = self.users.write().unwrap_or_else(|e| e.into_inner());
         map.entry(user.to_owned())
             .or_insert_with(|| {
+                let policy = self
+                    .policies
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(user)
+                    .copied()
+                    .unwrap_or_default();
+                let revoked = self
+                    .revoked_names
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(user);
                 let um = UserMetrics::new(policy);
                 um.revoked.store(revoked, Ordering::Release);
                 Arc::new(um)
@@ -381,6 +427,7 @@ impl NodeMetrics {
         self: &Arc<Self>,
         ctx: &SessionContext,
     ) -> rose_core::Result<Arc<dyn TrafficHook>> {
+        self.ensure_node_not_revoked()?;
         let peer_ip = ctx.peer.map(|s| canonical_ip(s.ip()));
         let user_metrics = match ctx.user.as_deref() {
             Some(name) if !name.is_empty() => {
@@ -397,6 +444,16 @@ impl NodeMetrics {
         let wakers = Arc::new(SessionWakers::default());
         if let Some(um) = &user_metrics {
             um.track_session(&wakers);
+        } else {
+            let mut list = self.anon_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if list.len() == list.capacity() {
+                list.retain(|w| w.strong_count() > 0);
+            }
+            list.push(Arc::downgrade(&wakers));
+        }
+        // Close the race with a concurrent `revoke_all` that ran before we registered.
+        if self.revoked.load(Ordering::Acquire) {
+            wakers.wake();
         }
         Ok(Arc::new(SessionTrafficHook {
             node: Arc::clone(self),
@@ -407,6 +464,7 @@ impl NodeMetrics {
     }
 
     pub fn check_udp_device(&self, ctx: &SessionContext) -> rose_core::Result<()> {
+        self.ensure_node_not_revoked()?;
         if let Some(name) = ctx.user.as_deref()
             && !name.is_empty()
         {
@@ -601,13 +659,11 @@ impl TrafficHook for SessionTrafficHook {
     }
 
     fn is_revoked(&self) -> bool {
-        self.user.as_ref().is_some_and(|u| u.is_revoked())
+        self.node.revoked.load(Ordering::Acquire) || self.user.as_ref().is_some_and(|u| u.is_revoked())
     }
 
     fn register_revoke_waker(&self, read: bool, waker: &Waker) {
-        if self.user.is_some() {
-            self.wakers.register(read, waker);
-        }
+        self.wakers.register(read, waker);
     }
 
     fn on_close(&self) {
@@ -737,6 +793,25 @@ mod revoke_tests {
 
     fn names(list: &[&str]) -> HashSet<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn deleting_node_revokes_every_session() {
+        let metrics = Arc::new(NodeMetrics::new(1, "n"));
+        metrics.sync_users(names(&["alice", "bob"]));
+        let alice = metrics.open_session(&ctx("alice")).unwrap();
+        let bob = metrics.open_session(&ctx("bob")).unwrap();
+        let anon = metrics.open_session(&SessionContext::default()).unwrap();
+        metrics.revoke_all();
+        assert!(alice.is_revoked() && bob.is_revoked());
+        assert!(anon.is_revoked(), "anonymous sessions must be revoked with the node");
+
+        // Pruned/unknown users and anonymous sessions cannot open new sessions afterwards.
+        drop(metrics.take_delta("stopped", None));
+        assert!(metrics.open_session(&ctx("alice")).is_err());
+        assert!(metrics.open_session(&ctx("carol")).is_err());
+        assert!(metrics.open_session(&SessionContext::default()).is_err());
+        assert!(metrics.check_udp_device(&ctx("carol")).is_err());
     }
 
     #[tokio::test]

@@ -327,7 +327,10 @@ impl<D: Dialer + 'static> NaiveServer<D> {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let server = self.clone();
+        let first_request_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_req_flag = Arc::clone(&first_request_seen);
         let service = service_fn(move |req: Request<Incoming>| {
+            first_req_flag.store(true, std::sync::atomic::Ordering::Release);
             let srv = server.clone();
             let p = permit.clone();
             async move {
@@ -352,6 +355,8 @@ impl<D: Dialer + 'static> NaiveServer<D> {
             .keep_alive_timeout(Duration::from_secs(10))
             .enable_connect_protocol();
 
+        // hyper's HTTP/1-vs-HTTP/2 sniff and the h2 preface have no deadline of their own.
+        let io = rose_core::FirstRequestDeadlineIo::new(io, self.handshake_timeout, first_request_seen);
         builder
             .serve_connection_with_upgrades(TokioIo::new(io), service)
             .await
@@ -502,6 +507,17 @@ async fn relay_padded_tunnel<R, W>(
     let mut padded_reader = NaivePaddingReader::new(client_reader, padding_enabled);
     let mut padded_writer = NaivePaddingWriter::new(client_writer, padding_enabled);
     let (mut remote_read, mut remote_write) = remote.into_split();
+    // Idle / half-close limits as for the other TCP relays (Xray connIdle, uplinkOnly,
+    // downlinkOnly), measured from the last byte moved in either direction.
+    let timeouts = rose_core::RelayTimeouts::default();
+    let epoch = std::time::Instant::now();
+    let last_activity_ms = std::sync::atomic::AtomicU64::new(0);
+    let touch = || {
+        last_activity_ms.store(
+            epoch.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    };
 
     let upload = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
@@ -512,6 +528,7 @@ async fn relay_padded_tunnel<R, W>(
                     return Ok::<(), std::io::Error>(());
                 }
                 Ok(n) => {
+                    touch();
                     remote_write.write_all(&buf[..n]).await?;
                 }
                 Err(err) => return Err(err),
@@ -528,6 +545,7 @@ async fn relay_padded_tunnel<R, W>(
                     return Ok::<(), std::io::Error>(());
                 }
                 Ok(n) => {
+                    touch();
                     padded_writer.write_chunk(&buf[..n]).await?;
                 }
                 Err(err) => return Err(err),
@@ -540,19 +558,39 @@ async fn relay_padded_tunnel<R, W>(
 
     let mut upload_done = false;
     let mut download_done = false;
+    let mut idle_limit = timeouts.idle;
     while !upload_done || !download_done {
+        let idle_for = std::time::Duration::from_millis(
+            (epoch.elapsed().as_millis() as u64)
+                .saturating_sub(last_activity_ms.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+        let remaining = idle_limit.saturating_sub(idle_for);
         tokio::select! {
             res = &mut upload, if !upload_done => {
                 if res.is_err() {
                     break;
                 }
                 upload_done = true;
+                touch();
+                idle_limit = timeouts.downlink_only;
             }
             res = &mut download, if !download_done => {
                 if res.is_err() {
                     break;
                 }
                 download_done = true;
+                touch();
+                idle_limit = timeouts.uplink_only;
+            }
+            () = tokio::time::sleep(remaining) => {
+                let idle_for = std::time::Duration::from_millis(
+                    (epoch.elapsed().as_millis() as u64).saturating_sub(
+                        last_activity_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    ),
+                );
+                if idle_for >= idle_limit {
+                    break;
+                }
             }
         }
     }

@@ -8,7 +8,6 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -25,13 +24,10 @@ const TLS_CLIENT_HELLO_TRAILER_LEN: usize = 0x42;
 const TLS_SERVER_HELLO_PAYLOAD_OFFSET: usize = 0x6b;
 const TLS_RECORD_PAYLOAD_LEN: usize = 0x4000;
 
-static HTTP_SERVER_RESPONSE: OnceLock<Vec<u8>> = OnceLock::new();
-
-pub(crate) fn http_server_response() -> &'static [u8] {
-    HTTP_SERVER_RESPONSE.get_or_init(build_http_server_response)
-}
-
-fn build_http_server_response() -> Vec<u8> {
+/// Builds the fake WebSocket upgrade response. Like sing-snell it is generated per
+/// connection: a process-wide copy would repeat one `Sec-WebSocket-Accept` and a frozen,
+/// ever-staler `Date` on every connection.
+pub(crate) fn http_server_response() -> Vec<u8> {
     let mut rand_bytes = [0u8; 18];
     let _ = getrandom::fill(&mut rand_bytes);
     let minor = rand_bytes[0] % 14;
@@ -353,7 +349,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for HttpWriter<W> {
                     }
                     let header = http_server_response();
                     let mut buf = Vec::with_capacity(header.len() + input.len());
-                    buf.extend_from_slice(header);
+                    buf.extend_from_slice(&header);
                     buf.extend_from_slice(input);
                     this.state = HttpWriteState::SendingFirst {
                         buf,

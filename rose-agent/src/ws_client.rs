@@ -25,6 +25,7 @@ const MAX_HTTP_HEADER_LEN: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(25);
+const MAX_HELD_BEFORE_HELLO: usize = 256;
 
 /// Configuration for [`WsPanelProvider`].
 #[derive(Clone, Debug)]
@@ -215,6 +216,11 @@ impl ControlPlane for WsPanelProvider {
                 ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ping_ticker.tick().await; // skip immediate tick
                 let mut awaiting_pong = false;
+                // The runner may queue metrics before it handles `Connected`; the panel must
+                // see `Hello` first on every connection, so hold anything else until then.
+                let mut hello_sent = false;
+                let mut held: std::collections::VecDeque<AgentMessage> =
+                    std::collections::VecDeque::new();
 
                 loop {
                     // First drain any complete messages already buffered in `conn` without
@@ -242,14 +248,51 @@ impl ControlPlane for WsPanelProvider {
                                 let _ = conn.send_frame(0x8, &[]).await;
                                 return Ok(());
                             };
+                            if !hello_sent {
+                                if !matches!(msg, AgentMessage::Hello { .. }) {
+                                    if held.len() >= MAX_HELD_BEFORE_HELLO {
+                                        held.pop_front();
+                                    }
+                                    held.push_back(msg);
+                                    continue;
+                                }
+                                hello_sent = true;
+                                held.push_front(msg);
+                                let mut failed = false;
+                                while let Some(m) = held.pop_front() {
+                                    if conn.send_frame(0x1, m.to_json_string().as_bytes()).await.is_err() {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                if failed {
+                                    break;
+                                }
+                                continue;
+                            }
                             let payload = msg.to_json_string();
                             if conn.send_frame(0x1, payload.as_bytes()).await.is_err() {
                                 break;
                             }
                         }
                         _ = shutdown.cancelled() => {
-                            // Drain any already-queued messages (e.g. final metrics) before closing.
+                            // Drain any already-queued messages (e.g. final metrics) before
+                            // closing, keeping the Hello-first order: without a Hello the panel
+                            // would reject them, so then nothing is sent.
+                            let mut queued: Vec<AgentMessage> = held.drain(..).collect();
                             while let Ok(msg) = outbound_rx.try_recv() {
+                                queued.push(msg);
+                            }
+                            if !hello_sent {
+                                match queued.iter().position(|m| matches!(m, AgentMessage::Hello { .. })) {
+                                    Some(i) => {
+                                        let hello = queued.remove(i);
+                                        queued.insert(0, hello);
+                                    }
+                                    None => queued.clear(),
+                                }
+                            }
+                            for msg in queued {
                                 let payload = msg.to_json_string();
                                 if conn.send_frame(0x1, payload.as_bytes()).await.is_err() {
                                     break;
@@ -379,7 +422,13 @@ impl ParsedWsUrl {
             )));
         };
 
-        let (authority, path_and_query) = match rest.find('/') {
+        // The authority ends at the first '/', '?' or '#' (`wss://host?token=x` has an
+        // empty path and must not fold the query into the host / port).
+        let rest = rest.split('#').next().unwrap_or(rest);
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(idx) if rest.as_bytes()[idx] == b'?' => {
+                (&rest[..idx], format!("/{}", &rest[idx..]))
+            }
             Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
             None => (rest, "/".to_owned()),
         };
@@ -992,5 +1041,21 @@ impl ServerCertVerifier for NoCertVerifier {
             SignatureScheme::RSA_PKCS1_SHA384,
             SignatureScheme::RSA_PKCS1_SHA512,
         ]
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn query_without_path_is_not_part_of_authority() {
+        let p = ParsedWsUrl::parse("wss://panel.example.com:8443?token=abc").unwrap();
+        assert_eq!(p.host, "panel.example.com");
+        assert_eq!(p.port, 8443);
+        assert_eq!(p.path_and_query, "/?token=abc");
+
+        let p = ParsedWsUrl::parse("ws://panel.example.com/agent?x=1#frag").unwrap();
+        assert_eq!((p.port, p.path_and_query.as_str()), (80, "/agent?x=1"));
     }
 }

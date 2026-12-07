@@ -253,3 +253,67 @@ fn rsa_pss_certificate_verify_signatures_verify_for_all_hashes() {
     }
     assert!(signing.sign_tls13_verify(&[SIG_ED25519], &transcript).is_err());
 }
+
+#[tokio::test]
+async fn client_hello2_after_hrr_is_parsed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ch2 = build_client_hello_handshake(
+        &[0x42; 32],
+        &[0x11; 32],
+        &[0x1301],
+        "example.com",
+        &["h2"],
+        &[0x09; 32],
+    );
+    let client = tokio::spawn(async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        // Middlebox-compat CCS, then ClientHello2 split across two handshake records.
+        s.write_all(&[RECORD_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]).await.unwrap();
+        let (a, b) = ch2.split_at(20);
+        for part in [a, b] {
+            let mut rec = vec![RECORD_HANDSHAKE, 3, 3];
+            rec.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            rec.extend_from_slice(part);
+            s.write_all(&rec).await.unwrap();
+        }
+        s
+    });
+    let (mut server, _) = listener.accept().await.unwrap();
+    let parsed = read_client_hello_after_hrr(&mut server).await.unwrap();
+    assert_eq!(parsed.sni.as_deref(), Some("example.com"));
+    assert_eq!(parsed.session_id, vec![0x11; 32]);
+    drop(client.await.unwrap());
+
+    // Zero-length handshake fragments are rejected (RFC 8446 §5.1).
+    let client = tokio::spawn(async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&[RECORD_HANDSHAKE, 3, 3, 0, 0]).await.unwrap();
+        s
+    });
+    let (mut server, _) = listener.accept().await.unwrap();
+    assert!(read_client_hello_after_hrr(&mut server).await.is_err());
+    drop(client.await.unwrap());
+}
+
+/// A handshake flight smaller than dest's must still be spread over the same number of
+/// records as dest used, instead of collapsing into the first one.
+#[test]
+fn mimic_keeps_record_count_for_small_flight() {
+    let mut cipher = TrafficCipher::new(CipherSuite::Aes128GcmSha256, vec![7u8; 32]);
+    let flight = vec![0xAAu8; 600];
+    let targets = [1_000usize, 2_000, 300, 80];
+    let mut out = Vec::new();
+    emit_mimic_handshake_records(&mut cipher, &flight, &targets, &mut out).unwrap();
+
+    let mut lens = Vec::new();
+    let mut pos = 0;
+    while pos + 5 <= out.len() {
+        let len = u16::from_be_bytes([out[pos + 3], out[pos + 4]]) as usize;
+        lens.push(len);
+        pos += 5 + len;
+    }
+    assert_eq!(pos, out.len());
+    assert_eq!(lens.len(), targets.len(), "record count differs from dest: {lens:?}");
+    assert_eq!(&lens[..3], &targets[..3]);
+}

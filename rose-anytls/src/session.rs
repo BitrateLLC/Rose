@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 const STREAM_CHANNEL_CAPACITY: usize = 128;
 const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -112,6 +112,9 @@ struct StreamEntry {
     generation: u64,
     tx: Option<mpsc::Sender<Bytes>>,
     aborted: Arc<AtomicBool>,
+    /// Wakes the stream task to tear down after a backpressure abort, even while its
+    /// upload is blocked writing to a wedged destination (and so never reads again).
+    stop: Arc<Notify>,
 }
 
 struct StreamReader {
@@ -354,6 +357,7 @@ where
                     continue;
                 }
                 let aborted = Arc::new(AtomicBool::new(false));
+                let stop = Arc::new(Notify::new());
                 let generation = next_generation;
                 next_generation = next_generation.wrapping_add(1);
                 streams.insert(
@@ -362,6 +366,7 @@ where
                         generation,
                         tx: Some(stream_tx),
                         aborted: Arc::clone(&aborted),
+                        stop: Arc::clone(&stop),
                     },
                 );
 
@@ -380,6 +385,7 @@ where
                     handle_stream(
                         stream_id,
                         StreamReader::new(stream_rx, aborted),
+                        stop,
                         dialer,
                         peer_addr,
                         user_name,
@@ -424,6 +430,7 @@ where
                                 Err(_) => {
                                     entry.aborted.store(true, Ordering::Release);
                                     entry.tx = None;
+                                    entry.stop.notify_one();
                                 }
                             }
                         }
@@ -431,10 +438,20 @@ where
                 }
             }
             CMD_FIN => {
-                // Close client upload half while keeping the stream_id slot occupied until
-                // handle_stream truly exits and reports on done_rx (prevents SYN+FIN quota bypass).
-                if let Some(entry) = streams.get_mut(&frame.stream_id) {
-                    entry.tx = None;
+                // sing-anytls treats cmdFIN as a full close (`closeLocally`): the stream task
+                // flushes the upload already queued, then stops (no download draining). The
+                // stream_id slot stays occupied until handle_stream truly exits and reports
+                // on done_rx (prevents SYN+FIN quota bypass).
+                if let Some(entry) = streams.get_mut(&frame.stream_id)
+                    && entry.tx.take().is_some()
+                {
+                    // Bound how long a stream may keep dialing or stay stuck writing its
+                    // queued upload to an unresponsive destination after the client left.
+                    let stop = Arc::clone(&entry.stop);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(FIN_FLUSH_GRACE).await;
+                        stop.notify_one();
+                    });
                 }
             }
             CMD_ALERT => {
@@ -458,10 +475,28 @@ where
     session_result
 }
 
+/// Grace period after a client CMD_FIN before a still-dialing or write-stalled stream is
+/// stopped.
+const FIN_FLUSH_GRACE: Duration = Duration::from_secs(2);
+
+/// Tells the client a stream failed before it was established: an error CMD_SYNACK
+/// (protocol v2+) followed by CMD_FIN, so it never waits for a reply that never comes.
+async fn reject_stream(ctrl_tx: &mpsc::Sender<Frame>, stream_id: u32, send_synack: bool, msg: &str) {
+    if send_synack {
+        let _ = ctrl_tx
+            .send(Frame::new(CMD_SYNACK, stream_id, Bytes::from(msg.to_owned())))
+            .await;
+    }
+    let _ = ctrl_tx
+        .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+        .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_stream<D: Dialer>(
     stream_id: u32,
     mut stream_reader: StreamReader,
+    stop: Arc<Notify>,
     dialer: Arc<D>,
     peer_addr: SocketAddr,
     user_name: Option<String>,
@@ -475,18 +510,15 @@ async fn handle_stream<D: Dialer>(
         res = with_optional_timeout(dial_timeout, read_socks5_destination(&mut stream_reader)) => match res {
             Ok(dest) => dest,
             Err(err) => {
-                if send_synack {
-                    let _ = ctrl_tx
-                        .send(Frame::new(CMD_SYNACK, stream_id, Bytes::from(err.to_string())))
-                        .await;
-                }
-                let _ = ctrl_tx
-                    .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
-                    .await;
+                reject_stream(&ctrl_tx, stream_id, send_synack, &err.to_string()).await;
                 return;
             }
         },
         _ = closed_rx.changed() => return,
+        () = stop.notified() => {
+            reject_stream(&ctrl_tx, stream_id, send_synack, "stream aborted").await;
+            return;
+        }
     };
 
     let ctx = SessionContext {
@@ -501,18 +533,15 @@ async fn handle_stream<D: Dialer>(
                 stream
             }
             Err(err) => {
-                if send_synack {
-                    let _ = ctrl_tx
-                        .send(Frame::new(CMD_SYNACK, stream_id, Bytes::from(err.to_string())))
-                        .await;
-                }
-                let _ = ctrl_tx
-                    .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
-                    .await;
+                reject_stream(&ctrl_tx, stream_id, send_synack, &err.to_string()).await;
                 return;
             }
         },
         _ = closed_rx.changed() => return,
+        () = stop.notified() => {
+            reject_stream(&ctrl_tx, stream_id, send_synack, "stream aborted").await;
+            return;
+        }
     };
 
     if send_synack
@@ -570,29 +599,28 @@ async fn handle_stream<D: Dialer>(
     tokio::pin!(upload);
     tokio::pin!(download);
 
-    let mut upload_done = false;
-    loop {
-        tokio::select! {
-            _ = &mut download => {
-                // Remote closed and CMD_FIN has been sent; cancel upload so task & quota release immediately.
-                break;
-            }
-            aborted = &mut upload, if !upload_done => {
-                if aborted {
-                    // Explicit upload abort (stalled backpressure or remote write error):
-                    // drop remote immediately without clean FIN and notify client with CMD_FIN.
-                    let _ = data_tx
-                        .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
-                        .await;
-                    break;
-                }
-                // Client half-closed cleanly (sent CMD_FIN); keep draining remote response until download finishes.
-                upload_done = true;
-            }
-            _ = closed_rx.changed() => {
-                break;
-            }
+    tokio::select! {
+        _ = &mut download => {
+            // Remote closed and CMD_FIN has been sent; cancel upload so task & quota release immediately.
         }
+        aborted = &mut upload => {
+            if aborted {
+                // Explicit upload abort (stalled backpressure or remote write error):
+                // drop remote immediately without clean FIN and notify client with CMD_FIN.
+                let _ = data_tx
+                    .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+                    .await;
+            }
+            // Otherwise the client sent CMD_FIN (full close per sing-anytls): its queued
+            // upload has been written; the client no longer reads, so stop here.
+        }
+        () = stop.notified() => {
+            // Backpressure abort while the upload is stuck writing to the destination.
+            let _ = data_tx
+                .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+                .await;
+        }
+        _ = closed_rx.changed() => {}
     }
 }
 
@@ -685,5 +713,111 @@ mod idle_tests {
         .await;
         assert!(res.is_ok(), "idle session was not closed");
         drop(client);
+    }
+
+    /// A stream aborted by upload backpressure while still dialing must tell the client
+    /// (CMD_FIN) instead of vanishing silently.
+    #[tokio::test]
+    async fn backpressure_abort_while_dialing_sends_fin() {
+        struct HangDialer;
+        impl Dialer for HangDialer {
+            fn connect_tcp<'a>(
+                &'a self,
+                _context: &'a SessionContext,
+                _destination: &'a Endpoint,
+            ) -> rose_core::BoxFuture<'a, rose_core::Result<tokio::net::TcpStream>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let (server_r, server_w) = tokio::io::split(server);
+        let config = SessionConfig {
+            dialer: Arc::new(HangDialer),
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            user_name: None,
+            padding_scheme: PaddingScheme::default(),
+            dial_timeout: Some(Duration::from_secs(30)),
+            idle_timeout: None,
+            max_streams: 8,
+        };
+        let _session = tokio::spawn(run_session(server_r, server_w, config));
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+
+        let addr = vec![0x01, 127, 0, 0, 1, 0, 80];
+        let mut wire = BytesMut::new();
+        encode_frame_into(&Frame::new(CMD_SYN, 1, Bytes::from(addr)), &mut wire).unwrap();
+        for _ in 0..(STREAM_CHANNEL_CAPACITY + 8) {
+            encode_frame_into(&Frame::new(CMD_PSH, 1, Bytes::from_static(b"data")), &mut wire)
+                .unwrap();
+        }
+        client_w.write_all(&wire).await.unwrap();
+
+        let got_fin = tokio::time::timeout(Duration::from_secs(6), async {
+            while let Some(frame) = read_frame(&mut client_r).await.unwrap() {
+                if frame.cmd == CMD_FIN && frame.stream_id == 1 {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(got_fin, Ok(true), "client never learned the stream was aborted");
+    }
+
+    /// Client CMD_FIN is a full close (sing-anytls `closeLocally`): the server must stop
+    /// relaying the destination's data for that stream.
+    #[tokio::test]
+    async fn client_fin_stops_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            while sock.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server);
+        let config = SessionConfig {
+            dialer: Arc::new(DefaultDialer::new(Some(Duration::from_secs(2)))),
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            user_name: None,
+            padding_scheme: PaddingScheme::default(),
+            dial_timeout: Some(Duration::from_secs(2)),
+            idle_timeout: None,
+            max_streams: 8,
+        };
+        let _session = tokio::spawn(run_session(server_r, server_w, config));
+
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let std::net::IpAddr::V4(ip) = target.ip() else {
+            unreachable!()
+        };
+        let mut addr = vec![0x01];
+        addr.extend_from_slice(&ip.octets());
+        addr.extend_from_slice(&target.port().to_be_bytes());
+        let mut wire = BytesMut::new();
+        encode_frame_into(&Frame::new(CMD_SYN, 1, Bytes::from(addr)), &mut wire).unwrap();
+        client_w.write_all(&wire).await.unwrap();
+
+        loop {
+            let frame = read_frame(&mut client_r).await.unwrap().unwrap();
+            if frame.cmd == CMD_PSH {
+                break;
+            }
+        }
+        let mut wire = BytesMut::new();
+        encode_frame_into(&Frame::new(CMD_FIN, 1, Bytes::new()), &mut wire).unwrap();
+        client_w.write_all(&wire).await.unwrap();
+
+        // Allow in-flight frames to drain, then expect silence.
+        let settle = Instant::now() + Duration::from_millis(200);
+        while let Ok(Ok(Some(_))) =
+            tokio::time::timeout_at(settle.into(), read_frame(&mut client_r)).await
+        {}
+        let late = tokio::time::timeout(Duration::from_millis(300), read_frame(&mut client_r)).await;
+        assert!(late.is_err(), "download kept running after client CMD_FIN: {late:?}");
     }
 }

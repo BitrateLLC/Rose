@@ -172,8 +172,10 @@ impl VmessServer {
             .dialer
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultDialer::new(config.connect_timeout)));
+        // `Some(0)` means unlimited (a zero-permit semaphore would refuse everything).
         let limiter = config
             .max_connections
+            .filter(|&limit| limit > 0)
             .map(|limit| Arc::new(Semaphore::new(limit)));
         Ok(Self {
             state: Arc::new(ServerState {

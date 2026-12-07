@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::OnceCell;
+use tokio::sync::watch;
 
 /// Default lifetime of a successful lookup (`getaddrinfo` exposes no TTL).
 pub const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -17,20 +17,36 @@ pub const DEFAULT_DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 /// Default maximum number of cached host names.
 pub const DEFAULT_DNS_CACHE_ENTRIES: usize = 4096;
 
+/// Upper bound on one real lookup, independent of any caller's timeout: the lookup
+/// runs detached, so a hung resolver must not pin the in-flight entry forever.
+const LOOKUP_HARD_TIMEOUT: Duration = Duration::from_secs(30);
+
 type LookupOutcome = std::result::Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
+
+struct Resolved {
+    outcome: LookupOutcome,
+    /// When the lookup finished; TTLs count from here, not from when it started.
+    at: Instant,
+}
 
 struct Entry {
     created: Instant,
-    cell: OnceCell<LookupOutcome>,
+    rx: watch::Receiver<Option<Arc<Resolved>>>,
 }
 
 impl Entry {
     fn is_fresh(&self, now: Instant, ttl: Duration, negative_ttl: Duration) -> bool {
-        match self.cell.get() {
-            // In-flight lookup: always join it (single-flight).
-            None => true,
-            Some(Ok(_)) => now.saturating_duration_since(self.created) < ttl,
-            Some(Err(_)) => now.saturating_duration_since(self.created) < negative_ttl,
+        match self.rx.borrow().as_ref() {
+            // In-flight lookup: join it (single-flight) unless it is overdue.
+            None => now.saturating_duration_since(self.created) < LOOKUP_HARD_TIMEOUT,
+            Some(r) => {
+                let age = now.saturating_duration_since(r.at);
+                if r.outcome.is_ok() {
+                    age < ttl
+                } else {
+                    age < negative_ttl
+                }
+            }
         }
     }
 }
@@ -81,7 +97,7 @@ impl DnsCache {
         port: u16,
         timeout: Option<Duration>,
     ) -> Result<Vec<SocketAddr>> {
-        let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let trimmed = crate::address::strip_ip_brackets(host.trim());
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
@@ -90,42 +106,51 @@ impl DnsCache {
             return Err(Error::InvalidEndpoint(host.to_owned()));
         }
 
-        let entry = self.entry_for(&key);
-        let outcome = entry
-            .cell
-            .get_or_init(|| async {
-                let fut = tokio::net::lookup_host((key.as_str(), 0u16));
-                let res = match timeout {
-                    Some(t) => match tokio::time::timeout(t, fut).await {
-                        Ok(r) => r,
-                        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
-                    },
-                    None => fut.await,
-                };
-                match res {
-                    Ok(addrs) => {
-                        let mut ips: Vec<IpAddr> = Vec::new();
-                        for a in addrs {
-                            if !ips.contains(&a.ip()) {
-                                ips.push(a.ip());
-                            }
-                        }
-                        if ips.is_empty() {
-                            Err((
-                                io::ErrorKind::NotFound,
-                                format!("DNS returned no addresses for {key}"),
-                            ))
-                        } else {
-                            Ok(Arc::from(ips))
-                        }
-                    }
-                    Err(err) => Err((err.kind(), err.to_string())),
-                }
-            })
-            .await;
-        match outcome {
+        // The lookup runs in its own task; every waiter applies its own timeout, so a
+        // short-timeout caller is never held hostage by (or cancels) another's lookup.
+        let mut rx = self.entry_for(&key).rx.clone();
+        let wait = async {
+            match rx.wait_for(Option::is_some).await {
+                Ok(r) => r.clone().ok_or(io::ErrorKind::Other),
+                Err(_) => Err(io::ErrorKind::Interrupted),
+            }
+        };
+        let resolved = match timeout {
+            Some(t) => tokio::time::timeout(t, wait)
+                .await
+                .unwrap_or(Err(io::ErrorKind::TimedOut)),
+            None => wait.await,
+        }
+        .map_err(|kind| Error::Io(io::Error::new(kind, format!("DNS lookup for {key} failed"))))?;
+        match &resolved.outcome {
             Ok(ips) => Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect()),
             Err((kind, msg)) => Err(Error::Io(io::Error::new(*kind, msg.clone()))),
+        }
+    }
+
+    async fn resolve(key: &str) -> LookupOutcome {
+        let res = match tokio::time::timeout(LOOKUP_HARD_TIMEOUT, tokio::net::lookup_host((key, 0u16))).await {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+        };
+        match res {
+            Ok(addrs) => {
+                let mut ips: Vec<IpAddr> = Vec::new();
+                for a in addrs {
+                    if !ips.contains(&a.ip()) {
+                        ips.push(a.ip());
+                    }
+                }
+                if ips.is_empty() {
+                    Err((
+                        io::ErrorKind::NotFound,
+                        format!("DNS returned no addresses for {key}"),
+                    ))
+                } else {
+                    Ok(Arc::from(ips))
+                }
+            }
+            Err(err) => Err((err.kind(), err.to_string())),
         }
     }
 
@@ -144,10 +169,16 @@ impl DnsCache {
                 map.clear();
             }
         }
-        let entry = Arc::new(Entry {
-            created: now,
-            cell: OnceCell::new(),
+        let (tx, rx) = watch::channel(None);
+        let lookup_key = key.to_owned();
+        tokio::spawn(async move {
+            let outcome = Self::resolve(&lookup_key).await;
+            let _ = tx.send(Some(Arc::new(Resolved {
+                outcome,
+                at: Instant::now(),
+            })));
         });
+        let entry = Arc::new(Entry { created: now, rx });
         map.insert(key.to_owned(), Arc::clone(&entry));
         entry
     }
@@ -192,5 +223,37 @@ mod tests {
             let _ = cache.lookup(host, 1, Some(Duration::from_millis(500))).await;
         }
         assert!(cache.len() <= 2);
+    }
+
+    #[test]
+    fn brackets_are_only_stripped_in_pairs() {
+        use crate::address::strip_ip_brackets;
+        assert_eq!(strip_ip_brackets("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(strip_ip_brackets("[::1"), "[::1");
+        assert_eq!(strip_ip_brackets("::1]"), "::1]");
+        assert_eq!(strip_ip_brackets("example.com"), "example.com");
+    }
+
+    #[tokio::test]
+    async fn failure_ttl_counts_from_completion() {
+        let cache = DnsCache::new(Duration::from_secs(60), Duration::from_millis(300), 8);
+        let key = "neg-ttl.invalid";
+        let started = Instant::now();
+        let _ = cache.lookup(key, 1, None).await;
+        let entry = cache.entries.lock().unwrap().get(key).map(Arc::clone).unwrap();
+        let resolved = entry.rx.borrow().clone().unwrap();
+        assert!(resolved.outcome.is_err());
+        assert!(resolved.at >= started);
+        assert!(entry.is_fresh(resolved.at, Duration::from_secs(60), Duration::from_millis(300)));
+    }
+
+    #[tokio::test]
+    async fn waiter_timeout_does_not_cancel_shared_lookup() {
+        let cache = Arc::new(DnsCache::default());
+        // A zero timeout gives up immediately but the detached lookup still completes.
+        let _ = cache.lookup("localhost", 1, Some(Duration::ZERO)).await;
+        let full = cache.lookup("localhost", 2, Some(Duration::from_secs(5))).await.unwrap();
+        assert!(full.iter().all(|a| a.port() == 2));
+        assert_eq!(cache.len(), 1);
     }
 }

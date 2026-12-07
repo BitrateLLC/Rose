@@ -195,11 +195,22 @@ impl<R: AsyncRead + Unpin + Send> PacketReader for UdpPacketReader<R> {
 
 /// Async writer that lazily prepends the 2-byte VLESS v0 response header
 /// (`[0x00, 0x00]`) before the first outgoing payload.
+///
+/// Like Xray, the header goes out in the same write as the first payload: written on
+/// its own over TLS it becomes a lone 2-byte (24-byte on the wire) record, an easy
+/// fingerprint.
 pub(crate) struct ResponseWriter<W: AsyncWrite + Unpin> {
     inner: W,
     header_sent: bool,
     header_pos: usize,
+    /// Header + first payload, still being written to `inner`.
+    pending: Vec<u8>,
+    pending_pos: usize,
 }
+
+/// Cap on how much of the first payload is coalesced with the 2-byte response header,
+/// so header + payload fit one 16 KiB TLS record (no trailing tiny record).
+const FIRST_WRITE_MAX: usize = 16 * 1024 - 2;
 
 impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
     pub fn new(inner: W) -> Self {
@@ -207,7 +218,34 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
             inner,
             header_sent: false,
             header_pos: 0,
+            pending: Vec::new(),
+            pending_pos: 0,
         }
+    }
+
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_pos < self.pending.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(n)) => self.pending_pos += n,
+            }
+        }
+        self.pending = Vec::new();
+        self.pending_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    /// Queues the (rest of the) header followed by `first` as one pending write.
+    fn queue_header_with(&mut self, first: &[u8]) {
+        let hdr = [PROTOCOL_VERSION, 0x00];
+        self.pending.extend_from_slice(&hdr[self.header_pos..]);
+        self.pending.extend_from_slice(first);
+        self.header_pos = 2;
+        self.header_sent = true;
     }
 
     #[cfg(test)]
@@ -266,46 +304,34 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseWriter<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if this.poll_drain_pending(cx)?.is_pending() {
+            return Poll::Pending;
+        }
         if !this.header_sent {
-            let hdr = [PROTOCOL_VERSION, 0x00];
-            while this.header_pos < 2 {
-                match Pin::new(&mut this.inner).poll_write(cx, &hdr[this.header_pos..]) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        this.header_pos += n;
-                    }
-                }
-            }
-            this.header_sent = true;
+            let take = buf.len().min(FIRST_WRITE_MAX);
+            this.queue_header_with(&buf[..take]);
+            // Best effort now; anything left is drained by the next write / flush.
+            let _ = this.poll_drain_pending(cx)?;
+            return Poll::Ready(Ok(take));
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        if this.poll_drain_pending(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.header_sent {
-            let hdr = [PROTOCOL_VERSION, 0x00];
-            while this.header_pos < 2 {
-                match Pin::new(&mut this.inner).poll_write(cx, &hdr[this.header_pos..]) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        this.header_pos += n;
-                    }
-                }
-            }
-            this.header_sent = true;
+            this.queue_header_with(&[]);
+        }
+        if this.poll_drain_pending(cx)?.is_pending() {
+            return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }

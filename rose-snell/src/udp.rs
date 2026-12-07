@@ -179,6 +179,26 @@ where
             // On clean upload EOF, let bounded in-flight DNS dispatches finish sending
             // instead of aborting them prematurely.
             while dns_tasks.join_next().await.is_some() {}
+            // Nothing was ever sent, so no reply can arrive: skip the grace period.
+            {
+                let guard = upload_sockets.lock().await;
+                if guard.v4.is_none() && guard.v6.is_none() {
+                    return Ok(());
+                }
+            }
+            // Then keep relaying late replies until the downlink has been idle for the
+            // grace period (Xray `downlinkOnly`), rather than cutting them off at once.
+            upload_activity.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+            loop {
+                let now_ms = epoch.elapsed().as_millis() as u64;
+                let idle = Duration::from_millis(
+                    now_ms.saturating_sub(upload_activity.load(Ordering::Relaxed)),
+                );
+                if idle >= rose_core::udp::UDP_DOWNLINK_GRACE {
+                    break;
+                }
+                tokio::time::sleep(rose_core::udp::UDP_DOWNLINK_GRACE - idle).await;
+            }
             Ok::<(), Error>(())
         };
 
@@ -264,7 +284,11 @@ async fn handle_recv<W: OutboundRecords>(
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::Interrupted
             ) =>
         {
             return Ok(());

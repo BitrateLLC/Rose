@@ -105,6 +105,14 @@ impl fmt::Display for Address {
     }
 }
 
+/// Strips one pair of IPv6 literal brackets (`[::1]` -> `::1`). Unpaired brackets are
+/// left alone, so `[::1` or `::1]` never parse as IP literals.
+pub fn strip_ip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// An Xray/V2Ray destination consisting of an [`Address`] and a port.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Destination {

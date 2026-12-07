@@ -363,3 +363,15 @@ async fn mkcp_zero_window_recovers_via_zwp_and_out_of_order_opt_close_preserves_
         spam_task.abort();
     }
 }
+
+#[test]
+fn mkcp_cwnd_follows_xray_loss_rate_rules() {
+    use crate::conn::adjust_cwnd_for_loss;
+    // >=15% loss shrinks to 3/4, <=5% grows by 1/4, in between holds.
+    assert_eq!(adjust_cwnd_for_loss(64, 20, 128), 48);
+    assert_eq!(adjust_cwnd_for_loss(64, 0, 128), 80);
+    assert_eq!(adjust_cwnd_for_loss(64, 10, 128), 64);
+    // Never below 16 (no repeated halving collapse) and never above 2 * snd_wnd.
+    assert_eq!(adjust_cwnd_for_loss(16, 100, 128), 16);
+    assert_eq!(adjust_cwnd_for_loss(250, 0, 128), 256);
+}

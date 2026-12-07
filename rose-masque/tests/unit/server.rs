@@ -158,8 +158,15 @@ async fn masque_connect_udp_and_connect_ip_over_http3_quic() {
         assert_eq!(find_header(&resp_hdrs, ":status"), Some("200"));
 
         // Read ADDRESS_ASSIGN capsule in first DATA frame
-        let data = read_next_data_frame(&mut recv).await.unwrap().unwrap();
-        let (cap, _) = Capsule::decode(&data).unwrap().unwrap();
+        let mut data = Vec::new();
+        let mut data_left = 0u64;
+        let cap = loop {
+            let piece = read_next_data_frame(&mut recv, &mut data_left).await.unwrap().unwrap();
+            data.extend_from_slice(&piece);
+            if let Some((cap, _)) = Capsule::decode(&data).unwrap() {
+                break cap;
+            }
+        };
         match cap {
             Capsule::AddressAssign(addrs) => {
                 assert_eq!(addrs.len(), 1);
@@ -225,4 +232,64 @@ fn masque_auth_handles_multibyte_utf8_and_capsule_varint_overflow_returns_err() 
         payload: vec![1, 2, 3],
     };
     assert!(huge.encode().is_err());
+}
+
+#[tokio::test]
+async fn large_data_frame_yields_partial_capsules_without_waiting_for_chunk() {
+    let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa4; 32]);
+    let tls = TlsConfig {
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&ed_key)],
+        signing_key: crate::ServerSigningKey::Ed25519(ed_key),
+        alpn: vec!["h3".into()],
+        server_names: vec!["localhost".into()],
+    };
+    let srv_cfg =
+        quic::build_server_config(&tls, None, quinn::TransportConfig::default()).unwrap();
+    let new_ep = |server: Option<quinn::ServerConfig>| {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        quinn::Endpoint::new(
+            quic::build_endpoint_config(),
+            server,
+            sock,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap()
+    };
+    let srv_ep = new_ep(Some(srv_cfg));
+    let srv_addr = srv_ep.local_addr().unwrap();
+
+    let mut cli_ep = new_ep(None);
+    cli_ep.set_default_client_config(
+        quic::build_insecure_client_config_for_test(&["h3"], quinn::TransportConfig::default())
+            .unwrap(),
+    );
+    let accept = tokio::spawn(async move {
+        let conn = srv_ep.accept().await.unwrap().await.unwrap();
+        let (_send, recv) = conn.accept_bi().await.unwrap();
+        (srv_ep, conn, recv)
+    });
+    let conn = cli_ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+
+    // DATA frame announcing 64 KiB, but only a 20-byte capsule is written for now.
+    let capsule = [0x42u8; 20];
+    let mut frame = Vec::new();
+    encode_varint(0x00, &mut frame).unwrap();
+    encode_varint(65_536, &mut frame).unwrap();
+    frame.extend_from_slice(&capsule);
+    send.write_all(&frame).await.unwrap();
+
+    let (_srv_ep, _srv_conn, mut recv) = accept.await.unwrap();
+    let mut data_left = 0u64;
+    let got = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_next_data_frame(&mut recv, &mut data_left),
+    )
+    .await
+    .expect("must not wait for a full chunk")
+    .unwrap()
+    .unwrap();
+    assert_eq!(got, capsule);
+    assert_eq!(data_left, 65_536 - 20);
 }

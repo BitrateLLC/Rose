@@ -409,11 +409,7 @@ pub trait Dialer: Send + Sync {
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, Result<Vec<SocketAddr>>> {
         Box::pin(async move {
-            let trimmed = destination
-                .host
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']');
+            let trimmed = crate::address::strip_ip_brackets(destination.host.trim());
             if let Ok(ip) = trimmed.parse::<IpAddr>() {
                 return Ok(vec![SocketAddr::new(ip, destination.port)]);
             }

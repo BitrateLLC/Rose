@@ -4,6 +4,7 @@ use crate::protocol::{
 };
 use crate::server::UserStore;
 use crate::{Dialer, Error, Result, SessionContext};
+use rose_core::udp::{UdpSessionTimer, UDP_DOWNLINK_GRACE};
 use rose_core::{with_optional_timeout, Destination};
 use std::io;
 use std::net::SocketAddr;
@@ -233,8 +234,8 @@ where
 
 /// Full-Cone NAT event-driven Trojan UDP relay using lazy IPv4/IPv6 sockets.
 ///
-/// Tolerates client write half-close (waiting for responses until idle timeout
-/// or write failure) and bounds resource lifetime with `idle_timeout`.
+/// Tolerates client write half-close (relaying replies for a short grace period
+/// after the last packet) and bounds resource lifetime with `idle_timeout`.
 async fn relay_udp<R, W>(
     context: &SessionContext,
     dialer: &dyn Dialer,
@@ -248,7 +249,7 @@ where
 {
     let (v4_tx, mut v4_rx) = oneshot::channel::<Arc<UdpSocket>>();
     let (v6_tx, mut v6_rx) = oneshot::channel::<Arc<UdpSocket>>();
-    let (activity_tx, mut activity_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let timer = UdpSessionTimer::new(idle_timeout, UDP_DOWNLINK_GRACE);
 
     let upload_fut = async {
         let mut v4: Option<Arc<UdpSocket>> = None;
@@ -257,7 +258,7 @@ where
         let mut v6_tx = Some(v6_tx);
 
         while let Some((destination, payload)) = read_udp_packet(&mut reader).await? {
-            let _ = activity_tx.send(());
+            timer.touch();
             let endpoint = destination.to_endpoint();
             let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
                 continue;
@@ -300,32 +301,18 @@ where
         let mut v6: Option<Arc<UdpSocket>> = None;
         let mut v4_open = true;
         let mut v6_open = true;
-        let mut activity_open = true;
         let mut v4_buf = vec![0u8; 1 << 16];
         let mut v6_buf = vec![0u8; 1 << 16];
-        let idle = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle);
 
         loop {
             tokio::select! {
-                _ = &mut idle => return Ok(()),
-                msg = activity_rx.recv(), if activity_open => {
-                    match msg {
-                        Some(()) => idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout),
-                        None => {
-                            activity_open = false;
-                            if v4.is_none() && v6.is_none() && !v4_open && !v6_open {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
+                () = timer.expired() => return Ok(()),
                 res = &mut v4_rx, if v4.is_none() && v4_open => {
                     match res {
                         Ok(sock) => v4 = Some(sock),
                         Err(_) => {
                             v4_open = false;
-                            if !activity_open && v6.is_none() && !v6_open {
+                            if v6.is_none() && !v6_open {
                                 return Ok(());
                             }
                         }
@@ -336,27 +323,26 @@ where
                         Ok(sock) => v6 = Some(sock),
                         Err(_) => {
                             v6_open = false;
-                            if !activity_open && v4.is_none() && !v4_open {
+                            if v4.is_none() && !v4_open {
                                 return Ok(());
                             }
                         }
                     }
                 }
                 res = async { v4.as_ref().expect("v4 bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
-                    idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    timer.touch();
                     if let Ok((len, _)) = &res {
                         rose_core::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
                     handle_udp_recv(res, &v4_buf, &mut writer).await?;
                 }
                 res = async { v6.as_ref().expect("v6 bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
-                    idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    timer.touch();
                     if let Ok((len, _)) = &res {
                         rose_core::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
                     handle_udp_recv(res, &v6_buf, &mut writer).await?;
                 }
-                else => return Ok(()),
             }
         }
     };
@@ -367,10 +353,12 @@ where
     loop {
         tokio::select! {
             res = &mut upload_fut, if !upload_done => {
-                // Propagate malformed packet / I/O errors immediately, but on clean
-                // client write half-close keep download_fut alive for responses.
+                // Propagate malformed packet / I/O errors immediately. On a clean
+                // client half-close, keep relaying replies for a short grace
+                // period (Xray uplinkOnly-style) instead of the full idle timeout.
                 res?;
                 upload_done = true;
+                timer.finish_uplink();
             }
             res = &mut download_fut => {
                 return res;

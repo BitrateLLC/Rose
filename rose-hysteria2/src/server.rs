@@ -98,7 +98,7 @@ pub struct ServerConfig {
     pub masquerade: MasqueradeConfig,
     /// Server max transmit bandwidth in bytes/sec (`0` = use BBR/`auto` congestion control).
     pub send_bps: u64,
-    /// Advertised `Hysteria-CC-RX` receive bandwidth in bytes/sec (`0` = `"auto"`).
+    /// Advertised `Hysteria-CC-RX` receive bandwidth in bytes/sec (`0` = unlimited).
     pub recv_bps: u64,
     /// When `true`, ignores client `Hysteria-CC-RX` and uses BBR (`auto`) congestion control.
     pub ignore_client_bandwidth: bool,
@@ -279,7 +279,13 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         } else {
             apply_congestion_control(&mut transport, CongestionControl::Bbr);
         }
-        if let Ok(idle) = self.max_idle_timeout.try_into() {
+        // quinn treats a zero idle timeout as "never time out"; use the default instead.
+        let max_idle = if self.max_idle_timeout.is_zero() {
+            DEFAULT_MAX_IDLE_TIMEOUT
+        } else {
+            self.max_idle_timeout
+        };
+        if let Ok(idle) = max_idle.try_into() {
             transport.max_idle_timeout(Some(idle));
         }
         transport
@@ -577,26 +583,25 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
                     let _ = auth_tx.send(Some(user_name));
                     let udp_val = if self.udp_enabled { "true" } else { "false" };
                     const MIN_BRUTAL_BPS: u64 = 65_536;
-                    let rx_val = if !self.ignore_client_bandwidth && client_cc_rx > 0 {
-                        // Only engage Brutal when the server explicitly configured a send
-                        // bandwidth cap (`send_bps > 0`). When `send_bps == 0`, keep BBR/auto
-                        // so a client sending `Hysteria-CC-RX: u64::MAX` cannot disable QUIC CC.
-                        if self.send_bps > 0 {
-                            let negotiated_send = self
-                                .send_bps
-                                .min(client_cc_rx)
-                                .clamp(MIN_BRUTAL_BPS, rose_core::quic::MAX_BRUTAL_BPS);
-                            if let Some(handle) = &brutal {
-                                handle.set_bps(negotiated_send);
-                            }
+                    // Only engage Brutal when the server explicitly configured a send
+                    // bandwidth cap (`send_bps > 0`). When `send_bps == 0`, keep BBR/auto
+                    // so a client sending `Hysteria-CC-RX: u64::MAX` cannot disable QUIC CC.
+                    if !self.ignore_client_bandwidth && client_cc_rx > 0 && self.send_bps > 0 {
+                        let negotiated_send = self
+                            .send_bps
+                            .min(client_cc_rx)
+                            .clamp(MIN_BRUTAL_BPS, rose_core::quic::MAX_BRUTAL_BPS);
+                        if let Some(handle) = &brutal {
+                            handle.set_bps(negotiated_send);
                         }
-                        if self.recv_bps > 0 {
-                            self.recv_bps.to_string()
-                        } else {
-                            "auto".to_string()
-                        }
-                    } else {
+                    }
+                    // Official server (`AuthResponseToHeader`): "auto" only when it ignores
+                    // the client's bandwidth, otherwise its MaxRx (`0` = unlimited), which the
+                    // client uses to size its own Brutal sender.
+                    let rx_val = if self.ignore_client_bandwidth {
                         "auto".to_string()
+                    } else {
+                        self.recv_bps.to_string()
                     };
                     let padding = generate_hysteria_padding();
                     let resp = encode_h3_response(

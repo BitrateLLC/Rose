@@ -797,6 +797,8 @@ fn is_transient_udp_error(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     ) || matches!(err.raw_os_error(), Some(10040 | 10052 | 10054))

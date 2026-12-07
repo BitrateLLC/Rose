@@ -433,7 +433,8 @@ fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
 
 /// Parses one or more header lines (in wire order) from RIGHT to LEFT, skipping
 /// trusted proxy hops (or private/loopback internal hops when `trusted_proxies`
-/// is empty), and returns the rightmost untrusted client IP.
+/// is empty), and returns the rightmost untrusted client IP (or the leftmost entry when
+/// every hop is trusted).
 fn extract_xff_values_right_to_left<'a, I>(
     values: I,
     trusted_proxies: &[TrustedProxyNet],
@@ -447,9 +448,9 @@ where
             let Some(ip) = parse_ip_token(candidate) else {
                 continue;
             };
-            if fallback_ip.is_none() {
-                fallback_ip = Some(ip);
-            }
+            // If every hop turns out to be trusted, the leftmost entry is the origin
+            // client (nginx `real_ip_recursive` semantics), not the nearest proxy.
+            fallback_ip = Some(ip);
             let is_proxy_hop = if trusted_proxies.is_empty() {
                 is_private_or_loopback_ip(ip)
             } else {
@@ -536,4 +537,25 @@ where
         &[],
         get_header,
     )
+}
+
+#[cfg(test)]
+mod xff_tests {
+    use super::*;
+
+    #[test]
+    fn xff_picks_rightmost_untrusted_or_leftmost_when_all_trusted() {
+        let headers = vec!["x-forwarded-for".to_owned()];
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        let get = |v: &'static str| move |_: &str| vec![v];
+        assert_eq!(
+            extract_trusted_xff_multi(peer, &headers, &[], get("203.0.113.9, 198.51.100.4, 10.0.0.2")),
+            Some("198.51.100.4".parse().unwrap())
+        );
+        // Every hop private (trusted): the origin is the leftmost entry.
+        assert_eq!(
+            extract_trusted_xff_multi(peer, &headers, &[], get("192.168.1.20, 10.0.0.7, 10.0.0.2")),
+            Some("192.168.1.20".parse().unwrap())
+        );
+    }
 }

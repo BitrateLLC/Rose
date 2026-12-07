@@ -246,15 +246,17 @@ fn decode_addr_list(mut body: &[u8], require_nonzero_req_id: bool) -> Result<Vec
 
 fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
     let mut out = Vec::new();
-    let mut seen_v4: Vec<(u32, u32, u8)> = Vec::new();
-    let mut seen_v6: Vec<(u128, u128, u8)> = Vec::new();
+    // RFC 9484 §4.7.3: routes are sorted by IP version, then IP protocol, then start
+    // address; ranges with the same version and protocol must not overlap. A protocol-0
+    // ("all protocols") range may overlap a protocol-specific one.
+    let mut prev: Option<(u8, u8, u128, u128)> = None;
     while !body.is_empty() {
         if out.len() >= MAX_ITEMS_PER_CAPSULE {
             return Err(Error::Capsule("too many routes in capsule".into()));
         }
         let ver = body[0];
         body = &body[1..];
-        match ver {
+        let (start_ip, end_ip, start, end, proto) = match ver {
             4 => {
                 if body.len() < 9 {
                     return Err(Error::Capsule("truncated ipv4 route".into()));
@@ -263,31 +265,13 @@ fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
                 let e = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
                 let proto = body[8];
                 body = &body[9..];
-                let s_u32 = u32::from(s);
-                let e_u32 = u32::from(e);
-                if s_u32 > e_u32 {
-                    return Err(Error::Capsule("invalid ipv4 route range: start > end".into()));
-                }
-                if let Some(&(ps, pe, pp)) = seen_v4.last()
-                    && (s_u32, e_u32, proto) <= (ps, pe, pp)
-                {
-                    return Err(Error::Capsule(
-                        "unsorted or duplicate ipv4 route range".into(),
-                    ));
-                }
-                for &(ps, pe, pp) in &seen_v4 {
-                    let overlaps = s_u32 <= pe && ps <= e_u32;
-                    let proto_conflicts = pp == 0 || proto == 0 || pp == proto;
-                    if overlaps && proto_conflicts {
-                        return Err(Error::Capsule("overlapping ipv4 route ranges".into()));
-                    }
-                }
-                seen_v4.push((s_u32, e_u32, proto));
-                out.push(IpRoute {
-                    start_ip: IpAddr::V4(s),
-                    end_ip: IpAddr::V4(e),
-                    ip_protocol: proto,
-                });
+                (
+                    IpAddr::V4(s),
+                    IpAddr::V4(e),
+                    u128::from(u32::from(s)),
+                    u128::from(u32::from(e)),
+                    proto,
+                )
             }
             6 => {
                 if body.len() < 33 {
@@ -301,34 +285,69 @@ fn decode_route_list(mut body: &[u8]) -> Result<Vec<IpRoute>> {
                 let e = Ipv6Addr::from(e_oct);
                 let proto = body[32];
                 body = &body[33..];
-                let s_u128 = u128::from(s);
-                let e_u128 = u128::from(e);
-                if s_u128 > e_u128 {
-                    return Err(Error::Capsule("invalid ipv6 route range: start > end".into()));
-                }
-                if let Some(&(ps, pe, pp)) = seen_v6.last()
-                    && (s_u128, e_u128, proto) <= (ps, pe, pp)
-                {
-                    return Err(Error::Capsule(
-                        "unsorted or duplicate ipv6 route range".into(),
-                    ));
-                }
-                for &(ps, pe, pp) in &seen_v6 {
-                    let overlaps = s_u128 <= pe && ps <= e_u128;
-                    let proto_conflicts = pp == 0 || proto == 0 || pp == proto;
-                    if overlaps && proto_conflicts {
-                        return Err(Error::Capsule("overlapping ipv6 route ranges".into()));
-                    }
-                }
-                seen_v6.push((s_u128, e_u128, proto));
-                out.push(IpRoute {
-                    start_ip: IpAddr::V6(s),
-                    end_ip: IpAddr::V6(e),
-                    ip_protocol: proto,
-                });
+                (IpAddr::V6(s), IpAddr::V6(e), u128::from(s), u128::from(e), proto)
             }
             _ => return Err(Error::Capsule(format!("invalid route ip version {ver}"))),
+        };
+        if start > end {
+            return Err(Error::Capsule("invalid route range: start > end".into()));
         }
+        if let Some((pv, pp, ps, pe)) = prev {
+            if (ver, proto, start) <= (pv, pp, ps) {
+                return Err(Error::Capsule("unsorted or duplicate route range".into()));
+            }
+            if (ver, proto) == (pv, pp) && start <= pe {
+                return Err(Error::Capsule("overlapping route ranges".into()));
+            }
+        }
+        prev = Some((ver, proto, start, end));
+        out.push(IpRoute {
+            start_ip,
+            end_ip,
+            ip_protocol: proto,
+        });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod route_order_tests {
+    use super::*;
+
+    fn route(start: &str, end: &str, proto: u8) -> IpRoute {
+        IpRoute {
+            start_ip: start.parse().unwrap(),
+            end_ip: end.parse().unwrap(),
+            ip_protocol: proto,
+        }
+    }
+
+    fn roundtrip(routes: Vec<IpRoute>) -> Result<Option<(Capsule, usize)>> {
+        Capsule::decode(&Capsule::RouteAdvertisement(routes).encode().unwrap())
+    }
+
+    #[test]
+    fn routes_follow_rfc9484_ordering() {
+        // Sorted by version, protocol, start; a protocol-0 range may overlap a TCP one.
+        assert!(roundtrip(vec![
+            route("0.0.0.0", "255.255.255.255", 0),
+            route("10.0.0.0", "10.255.255.255", 6),
+            route("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 0),
+        ])
+        .is_ok());
+        // Protocol must ascend before start address.
+        assert!(roundtrip(vec![
+            route("1.0.0.0", "1.0.0.255", 17),
+            route("2.0.0.0", "2.0.0.255", 6),
+        ])
+        .is_err());
+        // IPv4 before IPv6.
+        assert!(roundtrip(vec![route("::", "::1", 0), route("1.0.0.0", "1.0.0.1", 0)]).is_err());
+        // Same version + protocol must not overlap.
+        assert!(roundtrip(vec![
+            route("1.0.0.0", "1.0.0.10", 6),
+            route("1.0.0.5", "1.0.0.20", 6),
+        ])
+        .is_err());
+    }
 }

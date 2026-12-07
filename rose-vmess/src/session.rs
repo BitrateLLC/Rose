@@ -107,6 +107,7 @@ where
         req.options,
         &resp_key,
         resp_iv,
+        (&req.body_key, req.body_iv),
     )?;
 
     let context = SessionContext {

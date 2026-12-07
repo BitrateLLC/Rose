@@ -1319,20 +1319,29 @@ fn extract_user_policies(users: &[JsonValue]) -> Result<HashMap<String, UserPoli
     for (i, item) in users.iter().enumerate() {
         let upath = format!("users[{i}]");
         let uobj = expect_object(item, &upath)?;
-        let key = opt_str(uobj, "name", &upath)?
-            .or(opt_str(uobj, "username", &upath)?)
-            .map(str::to_owned);
-        let Some(name) = key else { continue };
+        // Key the policy under every name a session may report (see
+        // `extract_user_names`): protocols that report `username` must get it too.
+        let keys: Vec<String> = [opt_str(uobj, "name", &upath)?, opt_str(uobj, "username", &upath)?]
+            .into_iter()
+            .flatten()
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
         let speed_limit_bps = opt_u64(uobj, "speed_limit_bps", &upath)?.unwrap_or(0);
         let device_limit = opt_usize(uobj, "device_limit", &upath)?.unwrap_or(0);
         if speed_limit_bps > 0 || device_limit > 0 {
-            map.insert(
-                name,
-                UserPolicy {
-                    speed_limit_bps,
-                    device_limit,
-                },
-            );
+            for key in keys {
+                map.insert(
+                    key,
+                    UserPolicy {
+                        speed_limit_bps,
+                        device_limit,
+                    },
+                );
+            }
         }
     }
     Ok(map)

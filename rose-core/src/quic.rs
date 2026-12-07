@@ -316,7 +316,9 @@ impl quinn::congestion::Controller for BrutalController {
     ) {
         self.fallback.on_ack(now, sent, bytes, app_limited, rtt);
         let rtt_s = rtt.get().as_secs_f64();
-        if rtt_s.is_finite() && rtt_s > 0.001 {
+        // Like Hysteria's BrutalSender, trust any positive RTT sample: clamping sub-ms
+        // LAN RTTs to the 100 ms default inflates cwnd (and the pacer) far above `bps`.
+        if rtt_s.is_finite() && rtt_s > 0.0 {
             self.smoothed_rtt_secs = rtt_s;
         }
         self.record_sample(now, bytes, 0);

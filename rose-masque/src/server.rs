@@ -750,11 +750,12 @@ async fn handle_request_stream(
 fn spawn_data_frame_reader(mut recv: quinn::RecvStream) -> mpsc::Receiver<Result<Vec<u8>>> {
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>>>(32);
     tokio::spawn(async move {
+        let mut data_left = 0u64;
         loop {
             let frame_res = tokio::select! {
                 biased;
                 _ = tx.closed() => break,
-                res = read_next_data_frame(&mut recv) => res,
+                res = read_next_data_frame(&mut recv, &mut data_left) => res,
             };
             match frame_res {
                 Ok(Some(data)) => {
@@ -1228,7 +1229,20 @@ async fn handle_connect_ip(
     Ok(())
 }
 
-async fn read_next_data_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
+/// Largest piece of a DATA frame payload handed to the capsule parser at once.
+const DATA_CHUNK: usize = 16 * 1024;
+
+/// Returns the next piece of DATA frame payload. DATA frames carry a capsule *byte
+/// stream* (RFC 9297) and may be arbitrarily large (up to 2^62-1 for a long-lived
+/// tunnel), so the payload is handed over as soon as any of it arrives, at most
+/// `DATA_CHUNK` at a time, with `data_left` tracking the unread rest of the frame.
+async fn read_next_data_frame(
+    recv: &mut quinn::RecvStream,
+    data_left: &mut u64,
+) -> Result<Option<Vec<u8>>> {
+    if *data_left > 0 {
+        return read_data_payload(recv, data_left).await.map(Some);
+    }
     let mut skipped_frames = 0usize;
     loop {
         let ftype = match read_varint(recv).await {
@@ -1237,15 +1251,17 @@ async fn read_next_data_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec
             Err(e) => return Err(e),
         };
         let flen_u64 = read_varint(recv).await?;
+        if ftype == FRAME_DATA {
+            if flen_u64 == 0 {
+                continue;
+            }
+            *data_left = flen_u64;
+            return read_data_payload(recv, data_left).await.map(Some);
+        }
         let flen = usize::try_from(flen_u64)
-            .map_err(|_| Error::Http3("DATA frame length overflow".into()))?;
+            .map_err(|_| Error::Http3("frame length overflow".into()))?;
         if flen > MAX_CAPSULE_BUF {
             return Err(Error::Http3("frame exceeds capsule buffer limit".into()));
-        }
-        if ftype == FRAME_DATA {
-            let mut buf = vec![0u8; flen];
-            recv.read_exact(&mut buf).await?;
-            return Ok(Some(buf));
         }
         if ftype == FRAME_SETTINGS || ftype == FRAME_HEADERS {
             return Err(Error::Http3(format!(
@@ -1258,6 +1274,23 @@ async fn read_next_data_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec
             return Err(Error::Http3("too many consecutive non-DATA frames".into()));
         }
         discard_bytes(recv, flen).await?;
+    }
+}
+
+/// Reads whatever part of the current DATA frame payload is available (non-empty).
+async fn read_data_payload(recv: &mut quinn::RecvStream, data_left: &mut u64) -> Result<Vec<u8>> {
+    let want = usize::try_from(*data_left).unwrap_or(usize::MAX).min(DATA_CHUNK);
+    let mut buf = vec![0u8; want];
+    match recv.read(&mut buf).await.map_err(io::Error::from)? {
+        Some(n) => {
+            buf.truncate(n);
+            *data_left -= n as u64;
+            Ok(buf)
+        }
+        None => Err(Error::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "stream finished inside a DATA frame",
+        ))),
     }
 }
 

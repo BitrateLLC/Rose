@@ -227,3 +227,14 @@ async fn grpc_over_builtin_tls13() {
     drop(sender);
     let _ = srv_handle.await;
 }
+
+#[test]
+fn grpc_paths_follow_xray_custom_path_rules() {
+    let r = |s: &str| resolve_grpc_paths(s, DEFAULT_TUN_NAME, DEFAULT_TUN_MULTI_NAME);
+    assert_eq!(r("GunService"), ("/GunService/Tun".into(), "/GunService/TunMulti".into()));
+    assert_eq!(r("a b"), ("/a%20b/Tun".into(), "/a%20b/TunMulti".into()));
+    assert_eq!(r("a,b;c:d"), ("/a%2Cb%3Bc:d/Tun".into(), "/a%2Cb%3Bc:d/TunMulti".into()));
+    assert_eq!(r("/a/b/c"), ("/a/b/c".into(), "/a/b/c".into()));
+    assert_eq!(r("/a/b|c"), ("/a/b".into(), "/a/c".into()));
+    assert_eq!(r("/x/y/t|m"), ("/x/y/t".into(), "/x/y/m".into()));
+}

@@ -170,9 +170,6 @@ async fn anytls_v2_multiplexed_streams_settings_heartbeat_and_update_users() {
     write_frame(&mut client, &Frame::new(CMD_PSH, 1, dst_a))
         .await
         .unwrap();
-    write_frame(&mut client, &Frame::new(CMD_FIN, 1, Bytes::new()))
-        .await
-        .unwrap();
 
     write_frame(&mut client, &Frame::new(CMD_SYN, 2, Bytes::new()))
         .await
@@ -180,17 +177,14 @@ async fn anytls_v2_multiplexed_streams_settings_heartbeat_and_update_users() {
     write_frame(&mut client, &Frame::new(CMD_PSH, 2, dst_b))
         .await
         .unwrap();
-    write_frame(&mut client, &Frame::new(CMD_FIN, 2, Bytes::new()))
-        .await
-        .unwrap();
     client.flush().await.unwrap();
 
     let mut synack_seen = [false; 3];
-    let mut fin_seen = [false; 3];
     let mut data_1 = Vec::new();
     let mut data_2 = Vec::new();
 
-    while !(fin_seen[1] && fin_seen[2]) {
+    // CMD_FIN is a full close (sing-anytls), so read the replies before closing.
+    while !(data_1 == b"A:hello-one" && data_2 == b"B:hello-two") {
         let frame = read_frame(&mut client).await.unwrap().unwrap();
         let id = frame.stream_id as usize;
         match frame.cmd {
@@ -205,16 +199,17 @@ async fn anytls_v2_multiplexed_streams_settings_heartbeat_and_update_users() {
                     data_2.extend_from_slice(&frame.data);
                 }
             }
-            CMD_FIN => {
-                fin_seen[id] = true;
-            }
             other => panic!("unexpected cmd: {other}"),
         }
     }
 
     assert!(synack_seen[1] && synack_seen[2]);
-    assert_eq!(data_1, b"A:hello-one");
-    assert_eq!(data_2, b"B:hello-two");
+    for id in [1, 2] {
+        write_frame(&mut client, &Frame::new(CMD_FIN, id, Bytes::new()))
+            .await
+            .unwrap();
+    }
+    client.flush().await.unwrap();
 
     drop(client);
     srv_handle.await.unwrap().unwrap();
@@ -272,21 +267,20 @@ async fn anytls_over_builtin_tls13() {
     write_frame(&mut tls_client, &Frame::new(CMD_PSH, 1, payload))
         .await
         .unwrap();
+    tls_client.flush().await.unwrap();
+
+    let mut received = Vec::new();
+    while received.len() < b"TLS:ping-over-tls".len() {
+        let frame = read_frame(&mut tls_client).await.unwrap().unwrap();
+        if frame.cmd == CMD_PSH {
+            received.extend_from_slice(&frame.data);
+        }
+    }
+    assert_eq!(received, b"TLS:ping-over-tls");
     write_frame(&mut tls_client, &Frame::new(CMD_FIN, 1, Bytes::new()))
         .await
         .unwrap();
     tls_client.flush().await.unwrap();
-
-    let mut received = Vec::new();
-    loop {
-        let frame = read_frame(&mut tls_client).await.unwrap().unwrap();
-        match frame.cmd {
-            CMD_PSH => received.extend_from_slice(&frame.data),
-            CMD_FIN => break,
-            _ => {}
-        }
-    }
-    assert_eq!(received, b"TLS:ping-over-tls");
 
     drop(tls_client);
     srv_handle.await.unwrap().unwrap();

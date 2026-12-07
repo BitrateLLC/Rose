@@ -1,7 +1,7 @@
 //! XUDP / Mux.Cool (`CommandMux = 0x03`) frame codec and full TCP + UDP
 //! multiplexed session relay with cross-connection Full-Cone NAT via `GlobalID`.
 
-use crate::address::{decode_v2ray_destination, encode_v2ray_destination, Destination};
+use crate::address::{decode_v2ray_destination, encode_v2ray_destination, Address, Destination};
 use crate::policy::{Dialer, MeteredTcpStream, SessionContext};
 use crate::udp::{canonical_address, is_ignorable_udp_error};
 use crate::{Error, Result};
@@ -49,6 +49,12 @@ const TCP_SUBSTREAM_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_SUBSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TCP_SUBSTREAM_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const INBOUND_FRAME_CAPACITY: usize = 16;
+const MAX_PENDING_END_TASKS: usize = 1024;
+const PENDING_END_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-mux share of the overflow End tasks, so one connection that stops reading cannot
+/// exhaust the process-wide pool for every other mux.
+const MAX_PENDING_END_TASKS_PER_CONN: usize = 64;
+const MAX_PENDING_UDP_RESOLVES: usize = 64;
 
 /// XUDP / Mux.Cool frame session status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,9 +167,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
             let (dest, tail) = decode_v2ray_destination(addr_bytes)?;
             network = Some(net);
             destination = Some(dest);
-            // Xray writes 8-byte GlobalID (including all-zeros [0; 8]) on UDP New frames;
-            // treat [0; 8] as absent and ignore extra trailing metadata bytes.
-            if net == Network::Udp && tail.len() >= GLOBAL_ID_LEN {
+            // Xray (frame.go) reads the 8-byte GlobalID only on `New` UDP frames that carry
+            // data; [0; 8] means absent and any other trailing metadata is padding.
+            if net == Network::Udp && option & OPTION_DATA != 0 && tail.len() >= GLOBAL_ID_LEN {
                 global_id = non_zero_global_id(tail);
             }
         }
@@ -172,12 +178,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
             if let Some((&net_byte, addr_bytes)) = rest.split_first()
                 && net_byte == NETWORK_UDP
             {
-                let (dest, tail) = decode_v2ray_destination(addr_bytes)?;
+                // Bytes after the address on a Keep frame are padding, never a GlobalID.
+                let (dest, _padding) = decode_v2ray_destination(addr_bytes)?;
                 network = Some(Network::Udp);
                 destination = Some(dest);
-                if tail.len() >= GLOBAL_ID_LEN {
-                    global_id = non_zero_global_id(tail);
-                }
             }
         }
         SessionStatus::End | SessionStatus::KeepAlive => {
@@ -291,6 +295,20 @@ impl XudpRegistry {
         map.retain(|_, flow| flow.expire_at.is_none_or(|exp| now < exp));
     }
 
+    /// Points an existing flow at `(conn_id, session_id)`. Returns its socket.
+    fn try_attach(
+        map: &mut HashMap<FlowKey, SharedUdpFlow>,
+        key: &FlowKey,
+        now: Instant,
+        binding: ActiveBinding,
+    ) -> Option<Arc<UdpSocket>> {
+        let flow = map.get_mut(key)?;
+        flow.last_active = now;
+        flow.expire_at = None;
+        *flow.binding.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+        Some(Arc::clone(&flow.socket))
+    }
+
     async fn get_or_bind(
         &self,
         user: Option<String>,
@@ -301,32 +319,36 @@ impl XudpRegistry {
         out_tx: &mpsc::Sender<OutboundEvent>,
     ) -> Option<Arc<UdpSocket>> {
         let key = (user, global_id, is_v6);
-        let now = Instant::now();
+        let make_binding = || ActiveBinding {
+            conn_id,
+            session_id,
+            out_tx: out_tx.clone(),
+        };
 
         {
             let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
             Self::reap_expired(&mut map, now);
-            if let Some(flow) = map.get_mut(&key) {
-                flow.last_active = now;
-                flow.expire_at = None;
-                *flow.binding.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveBinding {
-                    conn_id,
-                    session_id,
-                    out_tx: out_tx.clone(),
-                });
-                return Some(Arc::clone(&flow.socket));
+            if let Some(socket) = Self::try_attach(&mut map, &key, now, make_binding()) {
+                return Some(socket);
             }
         }
 
         let bind = if is_v6 { "[::]:0" } else { "0.0.0.0:0" };
         let raw_socket = UdpSocket::bind(bind).await.ok()?;
-        let socket = Arc::new(raw_socket);
-        let binding = Arc::new(Mutex::new(Some(ActiveBinding {
-            conn_id,
-            session_id,
-            out_tx: out_tx.clone(),
-        })));
 
+        let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        Self::reap_expired(&mut map, now);
+        // Another connection may have bound this GlobalID while we were binding: join its
+        // flow (dropping our socket) instead of replacing it, which would orphan the
+        // socket the other connection already sends from.
+        if let Some(socket) = Self::try_attach(&mut map, &key, now, make_binding()) {
+            return Some(socket);
+        }
+
+        let socket = Arc::new(raw_socket);
+        let binding = Arc::new(Mutex::new(Some(make_binding())));
         let rx_socket = Arc::clone(&socket);
         let rx_binding = Arc::clone(&binding);
         let task = tokio::spawn(async move {
@@ -357,16 +379,14 @@ impl XudpRegistry {
             }
         });
 
-        let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        Self::reap_expired(&mut map, now);
         if map.len() >= MAX_GLOBAL_UDP_SOCKETS
             && let Some(oldest_key) = map
                 .iter()
                 .min_by_key(|(_, f)| (f.expire_at.is_none(), f.last_active))
                 .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
+        {
+            map.remove(&oldest_key);
+        }
         map.insert(
             key,
             SharedUdpFlow {
@@ -402,6 +422,32 @@ impl XudpRegistry {
                 }
             }
         }
+        // Also reap here so idle flows are freed even when no new GlobalID ever arrives.
+        Self::reap_expired(&mut map, now);
+    }
+
+    /// Hands a flow bound to `(conn_id, from_sid)` over to `to_sid` (another live
+    /// session on the same mux that shares the GlobalID).
+    fn rebind_session(
+        &self,
+        user: &Option<String>,
+        global_id: [u8; GLOBAL_ID_LEN],
+        conn_id: u64,
+        from_sid: u16,
+        to_sid: u16,
+    ) {
+        let map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        for is_v6 in [false, true] {
+            if let Some(flow) = map.get(&(user.clone(), global_id, is_v6)) {
+                let mut b = flow.binding.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = b.as_mut()
+                    && cur.conn_id == conn_id
+                    && cur.session_id == from_sid
+                {
+                    cur.session_id = to_sid;
+                }
+            }
+        }
     }
 }
 
@@ -433,6 +479,8 @@ enum MuxSession {
     Udp {
         default_destination: Option<Destination>,
         global_id: Option<[u8; GLOBAL_ID_LEN]>,
+        /// Unique per sub-session, so late resolutions of a reused id are discarded.
+        generation: u64,
     },
     Tcp {
         tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -543,15 +591,33 @@ fn end_frame(session_id: u16, option: u8) -> Frame {
 /// Queues an End frame without blocking the caller. If the outbound queue is full the
 /// frame is handed to a short-lived task instead of being dropped, so the client never
 /// waits forever on a sub-stream the server already rejected or tore down.
-fn send_end(out_tx: &mpsc::Sender<OutboundEvent>, session_id: u16, option: u8) {
+///
+/// The overflow tasks are capped per mux and process-wide and time out, so a client that
+/// floods frames while never reading cannot pile up unbounded tasks or starve other muxes.
+fn send_end(out: &MuxOut, session_id: u16, option: u8) {
+    static OVERFLOW_SLOTS: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(MAX_PENDING_END_TASKS);
     if let Err(mpsc::error::TrySendError::Full(event)) =
-        out_tx.try_send(OutboundEvent::Frame(end_frame(session_id, option)))
+        out.tx.try_send(OutboundEvent::Frame(end_frame(session_id, option)))
     {
-        let out_tx = out_tx.clone();
+        let Ok(conn_slot) = Arc::clone(&out.end_slots).try_acquire_owned() else {
+            return;
+        };
+        let Ok(slot) = OVERFLOW_SLOTS.try_acquire() else {
+            return;
+        };
+        let out_tx = out.tx.clone();
         tokio::spawn(async move {
-            let _ = out_tx.send(event).await;
+            let _slots = (slot, conn_slot);
+            let _ = tokio::time::timeout(PENDING_END_TIMEOUT, out_tx.send(event)).await;
         });
     }
+}
+
+/// Outbound frame queue of one mux plus its share of overflow End tasks.
+struct MuxOut {
+    tx: mpsc::Sender<OutboundEvent>,
+    end_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Releases what a UDP sub-session held: its GlobalID binding (once no other live
@@ -570,16 +636,35 @@ fn release_udp_resources(
     local_sockets: &mut HashMap<(LocalSocketKey, bool), BoundLocalSocket>,
 ) {
     if let Some(gid) = global_id {
-        let still_used = sessions
-            .values()
-            .any(|s| matches!(s, MuxSession::Udp { global_id: Some(g), .. } if *g == gid));
-        if !still_used {
-            gid_guard.untrack(&gid);
-            if let Some(reg) = registry {
-                reg.release_binding(user, gid, conn_id, Some(session_id));
+        let survivor = sessions.iter().find_map(|(sid, s)| {
+            matches!(s, MuxSession::Udp { global_id: Some(g), .. } if *g == gid).then_some(*sid)
+        });
+        match survivor {
+            // Another session on this mux shares the GlobalID: route its replies there
+            // instead of to the session id that just went away.
+            Some(other_sid) => {
+                if let Some(reg) = registry {
+                    reg.rebind_session(user, gid, conn_id, session_id, other_sid);
+                }
+                for is_v6 in [false, true] {
+                    if let Some(bound) = local_sockets.get(&(LocalSocketKey::GlobalId(gid), is_v6)) {
+                        let _ = bound.active_session_id.compare_exchange(
+                            session_id,
+                            other_sid,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
             }
-            local_sockets.remove(&(LocalSocketKey::GlobalId(gid), false));
-            local_sockets.remove(&(LocalSocketKey::GlobalId(gid), true));
+            None => {
+                gid_guard.untrack(&gid);
+                if let Some(reg) = registry {
+                    reg.release_binding(user, gid, conn_id, Some(session_id));
+                }
+                local_sockets.remove(&(LocalSocketKey::GlobalId(gid), false));
+                local_sockets.remove(&(LocalSocketKey::GlobalId(gid), true));
+            }
         }
     } else if release_session_sockets {
         local_sockets.remove(&(LocalSocketKey::SessionId(session_id), false));
@@ -595,13 +680,27 @@ struct ConnectDone {
     result: Result<MeteredTcpStream>,
 }
 
-type PendingConnect<'a> = Pin<Box<dyn Future<Output = ConnectDone> + Send + 'a>>;
+/// Result of an in-flight UDP destination resolution.
+struct ResolveDone {
+    session_id: u16,
+    generation: u64,
+    global_id: Option<[u8; GLOBAL_ID_LEN]>,
+    use_registry: bool,
+    target: Option<SocketAddr>,
+    payload: Vec<u8>,
+}
 
-/// Resolves with the first finished dial among `pending` (removing it from the set).
-/// Pending only if `pending` is empty or no dial has finished yet.
-fn next_connect<'s, 'a>(
-    pending: &'s mut Vec<PendingConnect<'a>>,
-) -> impl Future<Output = ConnectDone> + 's {
+type PendingConnect<'a> = Pin<Box<dyn Future<Output = ConnectDone> + Send + 'a>>;
+type PendingResolve<'a> = Pin<Box<dyn Future<Output = ResolveDone> + Send + 'a>>;
+
+/// `(session id, generation)` of a TCP sub-stream whose relay task finished.
+type SubstreamDone = (u16, u64);
+
+/// Resolves with the first finished future among `pending` (removing it from the set).
+/// Pending only if `pending` is empty or nothing has finished yet.
+fn next_ready<'s, 'a, T>(
+    pending: &'s mut Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
+) -> impl Future<Output = T> + 's {
     std::future::poll_fn(move |cx| {
         for idx in 0..pending.len() {
             if let Poll::Ready(done) = pending[idx].as_mut().poll(cx) {
@@ -613,14 +712,26 @@ fn next_connect<'s, 'a>(
     })
 }
 
+/// TCP sub-stream relays the client already ended (draining the target's response),
+/// tagged with their session id so a reused id can abort them.
+type DrainingTcp = Vec<(u16, AbortOnDropHandle)>;
+
+/// Aborts draining relays / dials still attached to `sid` before the id is reused, so
+/// their late frames cannot be attributed to the new sub-session.
+fn purge_draining(sid: u16, draining_tcp: &mut DrainingTcp, draining_connects: &mut HashMap<u64, u16>) {
+    draining_tcp.retain(|(id, h)| *id != sid && !h.0.is_finished());
+    draining_connects.retain(|_, id| *id != sid);
+}
+
 /// Applies a finished dial: spawns the relay task if the sub-stream is still live (or was
 /// gracefully ended by the client while dialing), otherwise drops the connection.
 fn finish_tcp_connect(
     done: ConnectDone,
     sessions: &mut HashMap<u16, MuxSession>,
-    draining_tcp: &mut Vec<AbortOnDropHandle>,
-    draining_connects: &mut HashSet<u64>,
-    out_tx: &mpsc::Sender<OutboundEvent>,
+    draining_tcp: &mut DrainingTcp,
+    draining_connects: &mut HashMap<u64, u16>,
+    out: &MuxOut,
+    done_tx: &mpsc::UnboundedSender<SubstreamDone>,
 ) {
     let ConnectDone {
         sid,
@@ -632,36 +743,54 @@ fn finish_tcp_connect(
         sessions.get(&sid),
         Some(MuxSession::Tcp { generation: g, task: None, .. }) if *g == generation
     );
-    let draining = !live && draining_connects.remove(&generation);
+    let draining = !live && draining_connects.remove(&generation).is_some();
     match result {
         Ok(remote) => {
-            if live {
-                let handle = spawn_tcp_substream(sid, remote, sub_rx, out_tx.clone());
-                if let Some(MuxSession::Tcp { task, .. }) = sessions.get_mut(&sid) {
-                    *task = Some(handle);
+            if live || draining {
+                let handle = spawn_tcp_substream(
+                    sid,
+                    generation,
+                    remote,
+                    sub_rx,
+                    out.tx.clone(),
+                    done_tx.clone(),
+                );
+                if live {
+                    if let Some(MuxSession::Tcp { task, .. }) = sessions.get_mut(&sid) {
+                        *task = Some(handle);
+                    }
+                } else {
+                    draining_tcp.retain(|(_, h)| !h.0.is_finished());
+                    draining_tcp.push((sid, AbortOnDropHandle(handle)));
                 }
-            } else if draining {
-                let handle = spawn_tcp_substream(sid, remote, sub_rx, out_tx.clone());
-                draining_tcp.retain(|h| !h.0.is_finished());
-                draining_tcp.push(AbortOnDropHandle(handle));
             }
             // Otherwise the sub-stream was aborted or its id reused: drop `remote`.
         }
         Err(_) => {
             if live {
                 sessions.remove(&sid);
-                send_end(out_tx, sid, OPTION_ERROR);
+            }
+            // A client that ended the sub-stream while dialing still waits for our End.
+            if live || draining {
+                send_end(out, sid, OPTION_ERROR);
             }
         }
     }
 }
 
 /// Spawns the bidirectional relay between a connected target and one Mux TCP sub-stream.
+///
+/// When the target closes first the End frame is sent and the uplink is torn down too:
+/// Xray clients abort the sub-stream on End without answering, so waiting for the
+/// client's End would pin the session (and its slot) forever. `done_tx` tells the mux
+/// loop to drop the session once the task is over.
 fn spawn_tcp_substream(
     sid: u16,
+    generation: u64,
     remote: MeteredTcpStream,
     mut sub_rx: mpsc::Receiver<Vec<u8>>,
     sub_out_tx: mpsc::Sender<OutboundEvent>,
+    done_tx: mpsc::UnboundedSender<SubstreamDone>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let (mut r_read, mut r_write) = remote.into_split();
@@ -738,7 +867,14 @@ fn spawn_tcp_substream(
                 )))
                 .await;
         };
-        tokio::join!(up, down);
+        tokio::pin!(up);
+        tokio::pin!(down);
+        tokio::select! {
+            // Target finished (End sent): stop the uplink as well.
+            () = &mut down => {}
+            _ = &mut up => down.await,
+        }
+        let _ = done_tx.send((sid, generation));
     })
 }
 
@@ -797,14 +933,22 @@ where
 
         let process_fut = async {
             let mut sessions: HashMap<u16, MuxSession> = HashMap::new();
-            let mut draining_tcp: Vec<AbortOnDropHandle> = Vec::new();
+            let mut draining_tcp: DrainingTcp = Vec::new();
             let mut local_sockets: HashMap<(LocalSocketKey, bool), BoundLocalSocket> =
                 HashMap::new();
-            // In-flight dials, plus generations of sub-streams the client ended gracefully
-            // while still dialing (they are still relayed and drained once connected).
+            // In-flight dials, plus (generation -> sid) of sub-streams the client ended
+            // gracefully while still dialing (still relayed and drained once connected).
             let mut pending_connects: Vec<PendingConnect<'_>> = Vec::new();
-            let mut draining_connects: HashSet<u64> = HashSet::new();
+            let mut draining_connects: HashMap<u64, u16> = HashMap::new();
+            // Domain resolutions run concurrently so a slow DNS answer for one UDP
+            // destination never stalls frames of every other sub-session.
+            let mut pending_resolves: Vec<PendingResolve<'_>> = Vec::new();
+            let (done_tx, mut done_rx) = mpsc::unbounded_channel::<SubstreamDone>();
             let mut next_generation: u64 = 0;
+            let mux_out = MuxOut {
+                tx: out_tx.clone(),
+                end_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_END_TASKS_PER_CONN)),
+            };
 
             loop {
                 let frame = tokio::select! {
@@ -812,28 +956,67 @@ where
                         Some(frame) => frame,
                         None => break,
                     },
-                    done = next_connect(&mut pending_connects), if !pending_connects.is_empty() => {
+                    done = next_ready(&mut pending_connects), if !pending_connects.is_empty() => {
                         finish_tcp_connect(
                             done,
                             &mut sessions,
                             &mut draining_tcp,
                             &mut draining_connects,
-                            &out_tx,
+                            &mux_out,
+                            &done_tx,
                         );
+                        continue;
+                    }
+                    Some((sid, generation)) = done_rx.recv() => {
+                        if matches!(
+                            sessions.get(&sid),
+                            Some(MuxSession::Tcp { generation: g, .. }) if *g == generation
+                        ) {
+                            sessions.remove(&sid);
+                        }
+                        draining_tcp.retain(|(_, h)| !h.0.is_finished());
+                        continue;
+                    }
+                    done = next_ready(&mut pending_resolves), if !pending_resolves.is_empty() => {
+                        // Drop the datagram if its session ended (or its id was reused) while
+                        // resolving, so a released GlobalID is not re-bound.
+                        let still_live = matches!(
+                            sessions.get(&done.session_id),
+                            Some(MuxSession::Udp { generation, .. }) if *generation == done.generation
+                        );
+                        if still_live && let Some(target) = done.target {
+                            send_xudp_to(
+                                context,
+                                dialer,
+                                if done.use_registry { options.registry.as_deref() } else { None },
+                                conn_id,
+                                &mut local_sockets,
+                                &out_tx,
+                                done.global_id,
+                                done.session_id,
+                                target,
+                                &done.payload,
+                            )
+                            .await;
+                        }
                         continue;
                     }
                 };
                 match frame.status {
                     SessionStatus::New => match frame.network {
                         Some(Network::Udp) => {
+                            purge_draining(frame.session_id, &mut draining_tcp, &mut draining_connects);
                             let gid = frame.global_id.filter(|g| *g != [0u8; GLOBAL_ID_LEN]);
                             let use_registry = gid.is_some_and(|g| gid_guard.track(g));
                             let destination = frame.destination.clone();
+                            next_generation += 1;
+                            let udp_generation = next_generation;
                             let previous = sessions.insert(
                                 frame.session_id,
                                 MuxSession::Udp {
                                     default_destination: destination.clone(),
                                     global_id: gid,
+                                    generation: udp_generation,
                                 },
                             );
                             // A reused session id must not leak the old GlobalID binding.
@@ -858,21 +1041,19 @@ where
                             if frame.option & OPTION_DATA != 0
                                 && let Some(dest) = destination
                             {
-                                send_xudp_datagram(
+                                dispatch_udp(
                                     context,
                                     dialer,
-                                    if use_registry {
-                                        options.registry.as_deref()
-                                    } else {
-                                        None
-                                    },
+                                    options.registry.as_deref(),
+                                    use_registry,
                                     conn_id,
                                     &mut local_sockets,
+                                    &mut pending_resolves,
                                     &out_tx,
                                     gid,
-                                    frame.session_id,
-                                    &dest,
-                                    &frame.payload,
+                                    (frame.session_id, udp_generation),
+                                    dest,
+                                    frame.payload,
                                 )
                                 .await;
                             }
@@ -885,7 +1066,8 @@ where
                                 return Err(Error::InvalidXudpFrame);
                             };
                             // Abort any previous session sharing this session_id (releasing a UDP
-                            // session's GlobalID / sockets) and reap completed draining tasks.
+                            // session's GlobalID / sockets) and any draining relay still using it.
+                            purge_draining(frame.session_id, &mut draining_tcp, &mut draining_connects);
                             if let Some(MuxSession::Udp { global_id, .. }) =
                                 sessions.remove(&frame.session_id)
                             {
@@ -901,7 +1083,6 @@ where
                                     &mut local_sockets,
                                 );
                             }
-                            draining_tcp.retain(|h| !h.0.is_finished());
                             let tcp_count = sessions
                                 .values()
                                 .filter(|s| matches!(s, MuxSession::Tcp { .. }))
@@ -909,7 +1090,7 @@ where
                                 + draining_tcp.len()
                                 + draining_connects.len();
                             if tcp_count >= MAX_TCP_SUBSTREAMS {
-                                send_end(&out_tx, frame.session_id, OPTION_ERROR);
+                                send_end(&mux_out, frame.session_id, OPTION_ERROR);
                                 continue;
                             }
 
@@ -951,14 +1132,20 @@ where
                             return Err(Error::UnsupportedXudpNetwork(net.as_byte()));
                         }
 
-                        if let Some(MuxSession::Tcp { tx: Some(tx), .. }) =
-                            sessions.get(&frame.session_id)
+                        if let Some(MuxSession::Tcp {
+                            tx: Some(tx),
+                            generation,
+                            ..
+                        }) = sessions.get(&frame.session_id)
                         {
                             if frame.option & OPTION_DATA != 0 && !frame.payload.is_empty() {
                                 let tx = tx.clone();
-                                let send_failed = match tx.try_send(frame.payload) {
-                                    Ok(()) => false,
-                                    Err(mpsc::error::TrySendError::Closed(_)) => true,
+                                let generation = *generation;
+                                // A closed channel means the relay task already finished (or is
+                                // finishing) and sends End itself; answering with another
+                                // End(ERROR) could kill a quickly reused session id.
+                                let timed_out = match tx.try_send(frame.payload) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => false,
                                     Err(mpsc::error::TrySendError::Full(payload)) => {
                                         // Bound backpressure wait so one stalled TCP substream
                                         // cannot HOL-block all healthy sibling substreams. Keep
@@ -972,15 +1159,16 @@ where
                                                         permit.send(payload);
                                                         break false;
                                                     }
-                                                    Err(_) => break true,
+                                                    Err(_) => break false,
                                                 },
-                                                done = next_connect(&mut pending_connects), if !pending_connects.is_empty() => {
+                                                done = next_ready(&mut pending_connects), if !pending_connects.is_empty() => {
                                                     finish_tcp_connect(
                                                         done,
                                                         &mut sessions,
                                                         &mut draining_tcp,
                                                         &mut draining_connects,
-                                                        &out_tx,
+                                                        &mux_out,
+                                                        &done_tx,
                                                     );
                                                 }
                                                 _ = tokio::time::sleep_until(deadline) => break true,
@@ -988,82 +1176,74 @@ where
                                         }
                                     }
                                 };
-                                if send_failed {
+                                // A dial failure handled while waiting may already have removed
+                                // the session and sent End(ERROR); never send a second one.
+                                if timed_out
+                                    && matches!(
+                                        sessions.get(&frame.session_id),
+                                        Some(MuxSession::Tcp { generation: g, .. }) if *g == generation
+                                    )
+                                {
                                     sessions.remove(&frame.session_id);
-                                    send_end(&out_tx, frame.session_id, OPTION_ERROR);
+                                    send_end(&mux_out, frame.session_id, OPTION_ERROR);
                                 }
                             }
                             continue;
                         }
 
-                        // UDP Keep (or implicit UDP session creation for XUDP clients).
-                        let incoming_gid = frame.global_id.filter(|g| *g != [0u8; GLOBAL_ID_LEN]);
-                        let incoming_tracked = incoming_gid.is_some_and(|g| gid_guard.track(g));
+                        // UDP Keep (or implicit UDP session creation for XUDP clients). Per
+                        // Xray, a Keep frame never carries (or changes) the GlobalID.
                         if !sessions.contains_key(&frame.session_id) && frame.destination.is_none()
                         {
                             // Unknown session Keep without destination -> signal End per Xray carrier.go.
-                            send_end(&out_tx, frame.session_id, 0);
+                            send_end(&mux_out, frame.session_id, 0);
                             continue;
                         }
 
+                        if !sessions.contains_key(&frame.session_id) {
+                            // Implicit creation reuses the id like New does: drop draining
+                            // TCP relays / dials still attached to it.
+                            purge_draining(frame.session_id, &mut draining_tcp, &mut draining_connects);
+                        }
                         let entry = sessions.entry(frame.session_id).or_insert_with(|| {
+                            next_generation += 1;
                             MuxSession::Udp {
                                 default_destination: frame.destination.clone(),
-                                global_id: incoming_gid,
+                                global_id: None,
+                                generation: next_generation,
                             }
                         });
-                        let mut replaced_gid = None;
                         if let MuxSession::Udp {
                             default_destination,
                             global_id,
+                            generation: udp_generation,
                         } = entry
                         {
-                            if let Some(g) = incoming_gid
-                                && *global_id != Some(g)
-                            {
-                                replaced_gid = global_id.replace(g);
-                            }
                             let target_dest = frame
                                 .destination
                                 .clone()
                                 .or_else(|| default_destination.clone());
                             let gid = *global_id;
-                            let use_registry =
-                                incoming_tracked || gid.is_some_and(|g| gid_guard.track(g));
+                            let use_registry = gid.is_some_and(|g| gid_guard.track(g));
                             if frame.option & OPTION_DATA != 0
                                 && let Some(dest) = target_dest
                             {
-                                send_xudp_datagram(
+                                dispatch_udp(
                                     context,
                                     dialer,
-                                    if use_registry {
-                                        options.registry.as_deref()
-                                    } else {
-                                        None
-                                    },
+                                    options.registry.as_deref(),
+                                    use_registry,
                                     conn_id,
                                     &mut local_sockets,
+                                    &mut pending_resolves,
                                     &out_tx,
                                     gid,
-                                    frame.session_id,
-                                    &dest,
-                                    &frame.payload,
+                                    (frame.session_id, *udp_generation),
+                                    dest,
+                                    frame.payload,
                                 )
                                 .await;
                             }
-                        }
-                        if replaced_gid.is_some() {
-                            release_udp_resources(
-                                frame.session_id,
-                                replaced_gid,
-                                false,
-                                &sessions,
-                                &mut gid_guard,
-                                options.registry.as_deref(),
-                                &context.user,
-                                conn_id,
-                                &mut local_sockets,
-                            );
                         }
                     }
                     SessionStatus::End => {
@@ -1080,11 +1260,12 @@ where
                                     tx.take();
                                     if frame.option & OPTION_ERROR == 0 {
                                         if let Some(handle) = task.take() {
-                                            draining_tcp.retain(|h| !h.0.is_finished());
-                                            draining_tcp.push(AbortOnDropHandle(handle));
+                                            draining_tcp.retain(|(_, h)| !h.0.is_finished());
+                                            draining_tcp
+                                                .push((frame.session_id, AbortOnDropHandle(handle)));
                                         } else {
                                             // Still dialing: relay buffered data once connected.
-                                            draining_connects.insert(*generation);
+                                            draining_connects.insert(*generation, frame.session_id);
                                         }
                                     }
                                 }
@@ -1149,8 +1330,67 @@ where
     }
 }
 
+/// Sends one UDP sub-session datagram. Literal IP destinations are sent inline; domain
+/// destinations are resolved concurrently (bounded) and sent from the mux loop.
 #[allow(clippy::too_many_arguments)]
-async fn send_xudp_datagram(
+async fn dispatch_udp<'a>(
+    context: &'a SessionContext,
+    dialer: &'a dyn Dialer,
+    registry: Option<&XudpRegistry>,
+    use_registry: bool,
+    conn_id: u64,
+    local_sockets: &mut HashMap<(LocalSocketKey, bool), BoundLocalSocket>,
+    pending_resolves: &mut Vec<PendingResolve<'a>>,
+    out_tx: &mpsc::Sender<OutboundEvent>,
+    global_id: Option<[u8; GLOBAL_ID_LEN]>,
+    (session_id, generation): (u16, u64),
+    destination: Destination,
+    payload: Vec<u8>,
+) {
+    let endpoint = destination.to_endpoint();
+    if matches!(destination.address, Address::Domain(_)) {
+        if pending_resolves.len() >= MAX_PENDING_UDP_RESOLVES {
+            return; // Drop the datagram rather than queue unbounded work.
+        }
+        pending_resolves.push(Box::pin(async move {
+            let target = match dialer.resolve_udp(context, &endpoint).await {
+                Ok(addresses) => addresses.into_iter().next().map(canonical_address),
+                Err(_) => None,
+            };
+            ResolveDone {
+                session_id,
+                generation,
+                global_id,
+                use_registry,
+                target,
+                payload,
+            }
+        }));
+        return;
+    }
+    let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
+        return;
+    };
+    let Some(target) = addresses.into_iter().next().map(canonical_address) else {
+        return;
+    };
+    send_xudp_to(
+        context,
+        dialer,
+        if use_registry { registry } else { None },
+        conn_id,
+        local_sockets,
+        out_tx,
+        global_id,
+        session_id,
+        target,
+        &payload,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_xudp_to(
     context: &SessionContext,
     dialer: &dyn Dialer,
     registry: Option<&XudpRegistry>,
@@ -1159,16 +1399,9 @@ async fn send_xudp_datagram(
     out_tx: &mpsc::Sender<OutboundEvent>,
     global_id: Option<[u8; GLOBAL_ID_LEN]>,
     session_id: u16,
-    destination: &Destination,
+    target: SocketAddr,
     payload: &[u8],
 ) {
-    let endpoint = destination.to_endpoint();
-    let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
-        return;
-    };
-    let Some(target) = addresses.into_iter().next().map(canonical_address) else {
-        return;
-    };
     let is_v6 = target.is_ipv6();
 
     // Cross-connection Full-Cone NAT via server-wide XudpRegistry for non-zero GlobalID.

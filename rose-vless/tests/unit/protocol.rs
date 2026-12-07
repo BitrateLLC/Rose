@@ -118,3 +118,43 @@ async fn response_writer_prepends_header_lazily_and_frames_udp() {
     let parsed = read_request(&mut Cursor::new(&udp_req)).await.unwrap();
     assert_eq!(parsed.command, Command::Udp);
 }
+
+/// Records every `poll_write` call so tests can see how bytes are split into writes
+/// (each write is one TLS record on a TLS transport).
+#[derive(Default)]
+struct WriteLog(Vec<Vec<u8>>);
+
+impl AsyncWrite for WriteLog {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().0.push(buf.to_vec());
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn response_header_shares_first_write_with_payload() {
+    use tokio::io::AsyncWriteExt;
+    let mut log = WriteLog::default();
+    {
+        let mut writer = ResponseWriter::new(&mut log);
+        writer.write_all(b"hello").await.unwrap();
+        writer.write_all(b"world").await.unwrap();
+        writer.shutdown().await.unwrap();
+    }
+    assert_eq!(log.0[0], [&[PROTOCOL_VERSION, 0][..], b"hello"].concat());
+    assert_eq!(log.0[1], b"world");
+
+    let mut log = WriteLog::default();
+    ResponseWriter::new(&mut log).shutdown().await.unwrap();
+    assert_eq!(log.0, vec![vec![PROTOCOL_VERSION, 0]]);
+}

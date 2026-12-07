@@ -353,16 +353,14 @@ async fn handle_connection(
         return Err(Error::AuthenticationFailed);
     };
 
-    let negotiated_send = if hello.recv_bps > 0 {
-        state.send_bps.min(hello.recv_bps)
-    } else {
-        state.send_bps
+    // Like the official server, `0` on either side means "no limit": take the client's
+    // rate, capped by ours only when ours is configured.
+    let min_limited = |a: u64, b: u64| match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
     };
-    let negotiated_recv = if hello.send_bps > 0 {
-        state.recv_bps.min(hello.send_bps)
-    } else {
-        state.recv_bps
-    };
+    let negotiated_send = min_limited(state.send_bps, hello.recv_bps);
+    let negotiated_recv = min_limited(state.recv_bps, hello.send_bps);
 
     if negotiated_send > 0 {
         brutal.set_bps(negotiated_send);

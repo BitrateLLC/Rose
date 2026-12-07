@@ -1,7 +1,7 @@
 use crate::protocol::{encode_packet_frame, PacketFragment};
 use bytes::Bytes;
 use rose_core::quic::quinn::Connection;
-use rose_core::{Destination, Dialer, Endpoint, SessionContext};
+use rose_core::{with_optional_timeout, Address, Destination, Dialer, Endpoint, SessionContext};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,6 +18,8 @@ const MAX_REASSEMBLED_PACKET_BYTES: usize = 65_535;
 const FRAGMENT_TTL: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_DNS_DISPATCH: usize = 32;
 const MAX_CONCURRENT_UNI_REPLIES: usize = 64;
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UdpRelayMode {
@@ -96,7 +98,12 @@ impl UdpState {
         }
     }
 
-    pub(crate) fn handle_fragment<D: Dialer + 'static>(
+    /// Relays one reassembled client datagram.
+    ///
+    /// Literal IP destinations are sent inline (in order, never dropped for lack of a
+    /// dispatch slot); only domain destinations are resolved in bounded background tasks
+    /// so slow DNS never stalls the caller's read loop.
+    pub(crate) async fn handle_fragment<D: Dialer + 'static>(
         self: &Arc<Self>,
         conn: &Connection,
         dialer: &Arc<D>,
@@ -108,6 +115,41 @@ impl UdpState {
         let Some(((assoc_id, target_dest), payload)) = self.reassemble(frag) else {
             return;
         };
+        let ctx = SessionContext {
+            peer: Some(peer_addr),
+            user: user_name,
+        };
+        let endpoint = Endpoint::new(target_dest.address.to_string(), target_dest.port);
+
+        if matches!(target_dest.address, Address::Ipv4(_) | Address::Ipv6(_)) {
+            if let Ok(addrs) =
+                with_optional_timeout(Some(DNS_RESOLVE_TIMEOUT), dialer.resolve_udp(&ctx, &endpoint))
+                    .await
+            {
+                self.send_resolved(assoc_id, conn, mode, dialer, &ctx, addrs, &payload)
+                    .await;
+            }
+            return;
+        }
+
+        // Fast path: a cached (or failed-cached) answer resolves on the first poll, so
+        // bursts to an already-resolved domain are sent inline, in order, without taking
+        // one of the bounded background slots.
+        let cached = {
+            let fut = std::pin::pin!(dialer.resolve_udp(&ctx, &endpoint));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match fut.poll(&mut cx) {
+                std::task::Poll::Ready(res) => Some(res),
+                std::task::Poll::Pending => None,
+            }
+        };
+        if let Some(res) = cached {
+            if let Ok(addrs) = res {
+                self.send_resolved(assoc_id, conn, mode, dialer, &ctx, addrs, &payload)
+                    .await;
+            }
+            return;
+        }
 
         // Acquire permit BEFORE spawning to guarantee bounded dispatch tasks under load.
         let Ok(permit) = Arc::clone(&self.dispatch_sem).try_acquire_owned() else {
@@ -119,31 +161,55 @@ impl UdpState {
         let dialer = Arc::clone(dialer);
         tokio::spawn(async move {
             let _permit = permit;
-            let ctx = SessionContext {
-                peer: Some(peer_addr),
-                user: user_name,
-            };
-            let endpoint = Endpoint::new(target_dest.address.to_string(), target_dest.port);
-            let Ok(addrs) = dialer.resolve_udp(&ctx, &endpoint).await else {
+            let Ok(addrs) =
+                with_optional_timeout(Some(DNS_RESOLVE_TIMEOUT), dialer.resolve_udp(&ctx, &endpoint))
+                    .await
+            else {
                 return;
             };
-            for target_addr in addrs.into_iter().map(normalize_addr) {
-                let Some(socket) = state.get_or_create_socket(
-                    assoc_id,
-                    &conn,
-                    mode,
-                    target_addr.is_ipv6(),
-                    Arc::clone(&dialer),
-                    ctx.clone(),
-                ) else {
-                    continue;
-                };
-                if let Ok(sent) = socket.send_to(&payload, target_addr).await {
-                    rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, sent as u64, 0)).await;
-                    break;
-                }
-            }
+            state
+                .send_resolved(assoc_id, &conn, mode, &dialer, &ctx, addrs, &payload)
+                .await;
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_resolved<D: Dialer + 'static>(
+        self: &Arc<Self>,
+        assoc_id: u16,
+        conn: &Connection,
+        mode: UdpRelayMode,
+        dialer: &Arc<D>,
+        ctx: &SessionContext,
+        addrs: Vec<SocketAddr>,
+        payload: &[u8],
+    ) {
+        for target_addr in addrs.into_iter().map(normalize_addr) {
+            let Some(socket) = self.get_or_create_socket(
+                assoc_id,
+                conn,
+                mode,
+                target_addr.is_ipv6(),
+                Arc::clone(dialer),
+                ctx.clone(),
+            ) else {
+                continue;
+            };
+            let sent = match socket.try_send_to(payload, target_addr) {
+                Ok(sent) => Some(sent),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::timeout(UDP_SEND_TIMEOUT, socket.send_to(payload, target_addr))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                }
+                Err(_) => None,
+            };
+            if let Some(sent) = sent {
+                rose_core::wait_udp_rate_limit(dialer.record_udp(ctx, sent as u64, 0)).await;
+                break;
+            }
+        }
     }
 
     fn reassemble(&self, frag: PacketFragment) -> Option<((u16, Destination), Bytes)> {
@@ -244,6 +310,28 @@ impl UdpState {
         dialer: Arc<D>,
         ctx: SessionContext,
     ) -> Option<Arc<UdpSocket>> {
+        // Bind first (outside the lock) so a bind failure never leaves an empty session
+        // occupying one of the MAX_UDP_SESSIONS slots.
+        let bind_addr = if is_ipv6 {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        // Fast path: reuse an existing socket under a single lock.
+        {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&assoc_id) {
+                let have = if is_ipv6 { existing.v6.as_ref() } else { existing.v4.as_ref() };
+                if let Some(sock) = have {
+                    *existing.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    return Some(Arc::clone(sock));
+                }
+            }
+        }
+        let std_sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+        std_sock.set_nonblocking(true).ok()?;
+        let socket = Arc::new(UdpSocket::from_std(std_sock).ok()?);
+
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let (generation, last_active, shutdown_rx) = if let Some(existing) = map.get_mut(&assoc_id)
         {
@@ -279,15 +367,6 @@ impl UdpState {
             );
             (generation, last_active, shutdown_rx)
         };
-
-        let bind_addr = if is_ipv6 {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        };
-        let std_sock = std::net::UdpSocket::bind(bind_addr).ok()?;
-        std_sock.set_nonblocking(true).ok()?;
-        let socket = Arc::new(UdpSocket::from_std(std_sock).ok()?);
 
         if let Some(session) = map.get_mut(&assoc_id) {
             if session.generation != generation {
@@ -404,6 +483,8 @@ fn is_transient_udp_error(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     ) || matches!(err.raw_os_error(), Some(10040 | 10052 | 10054))

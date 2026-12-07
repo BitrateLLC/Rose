@@ -127,6 +127,20 @@ impl Reconciler {
             .filter(|id| !desired_ids.contains(id))
             .collect();
         for node_id in to_remove {
+            // Deleted (not recreated) nodes must not keep relaying for established sessions.
+            if let Some(active) = self.nodes.get(&node_id) {
+                active.metrics.revoke_all();
+            }
+            // Previous instances of this node (rebuilt earlier) may still carry sessions.
+            for metrics in self
+                .draining_metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|m| m.node_id == node_id)
+            {
+                metrics.revoke_all();
+            }
             if let Some(delta) = self.stop_and_remove_node(node_id).await {
                 flushed.push(delta);
             }

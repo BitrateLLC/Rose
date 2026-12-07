@@ -67,7 +67,9 @@ async fn encode_client_chunks(
     let mut buf = Vec::new();
     {
         let mut w =
-            ChunkWriter::new(&mut buf, [0u8; 38], security, options, body_key, body_iv).unwrap();
+            ChunkWriter::new(
+                &mut buf, [0u8; 38], security, options, body_key, body_iv, (body_key, body_iv),
+            ).unwrap();
         for c in chunks {
             w.write_chunk(c).await.unwrap();
         }
@@ -179,7 +181,10 @@ async fn relays_tcp_across_ciphers_and_options() {
         let resp_hdr = open_aead_response_header(&resp_key, &resp_iv, &resp_hdr_wire);
         assert_eq!(resp_hdr[0], v_byte);
 
-        let mut reader = ChunkReader::new(&mut client, sec, opt, &resp_key, resp_iv).unwrap();
+        let mut reader = ChunkReader::with_length_key(
+            &mut client, sec, opt, &resp_key, resp_iv, &body_key, body_iv,
+        )
+        .unwrap();
         let mut reply = Vec::new();
         reader.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, b"vmess:hello-world");
@@ -319,7 +324,7 @@ async fn relays_native_udp_and_packetaddr_and_xudp() {
         client.read_exact(&mut resp_hdr_wire).await.unwrap();
         assert_eq!(open_aead_response_header(&rk, &ri, &resp_hdr_wire)[0], 0x10);
 
-        let mut reader = ChunkReader::new(&mut client, sec, opt, &rk, ri).unwrap();
+        let mut reader = ChunkReader::with_length_key(&mut client, sec, opt, &rk, ri, &body_key, body_iv).unwrap();
         assert_eq!(reader.read_chunk().await.unwrap().unwrap(), b"u:ping");
 
         drop(client);
@@ -364,7 +369,7 @@ async fn relays_native_udp_and_packetaddr_and_xudp() {
         client.read_exact(&mut resp_hdr_wire).await.unwrap();
         assert_eq!(open_aead_response_header(&rk, &ri, &resp_hdr_wire)[0], 0x20);
 
-        let mut reader = ChunkReader::new(&mut client, sec, opt, &rk, ri).unwrap();
+        let mut reader = ChunkReader::with_length_key(&mut client, sec, opt, &rk, ri, &body_key, body_iv).unwrap();
         let mut got = Vec::new();
         for _ in 0..2 {
             let chunk = reader.read_chunk().await.unwrap().unwrap();
@@ -444,7 +449,7 @@ async fn relays_native_udp_and_packetaddr_and_xudp() {
         client.read_exact(&mut resp_hdr_wire).await.unwrap();
         assert_eq!(open_aead_response_header(&rk, &ri, &resp_hdr_wire)[0], 0x30);
 
-        let mut reader = ChunkReader::new(&mut client, sec, opt, &rk, ri).unwrap();
+        let mut reader = ChunkReader::with_length_key(&mut client, sec, opt, &rk, ri, &body_key, body_iv).unwrap();
         let mut got = Vec::new();
         for _ in 0..2 {
             let f = xudp::read_frame(&mut reader).await.unwrap().unwrap();

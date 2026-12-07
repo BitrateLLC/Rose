@@ -73,8 +73,24 @@ async fn http_writer_prefixes_response_without_losing_payload() {
         .await
         .expect("write HTTP payload");
 
-    let header = http_server_response();
-    let header_text = std::str::from_utf8(header).expect("UTF-8 HTTP response");
+    // The response is generated per connection, so parse it off the wire.
+    let mut wire = Vec::new();
+    let header_len = loop {
+        let mut chunk = [0u8; 512];
+        let n = client.read(&mut chunk).await.expect("read HTTP response");
+        assert!(n > 0, "connection closed before HTTP response");
+        wire.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = wire.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    while wire.len() < header_len + 15 {
+        let mut chunk = [0u8; 64];
+        let n = client.read(&mut chunk).await.expect("read payload");
+        assert!(n > 0);
+        wire.extend_from_slice(&chunk[..n]);
+    }
+    let header_text = std::str::from_utf8(&wire[..header_len]).expect("UTF-8 HTTP response");
     assert!(header_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     assert!(header_text.contains("Server: nginx/1."));
     assert!(header_text.contains("Date: "));
@@ -82,15 +98,10 @@ async fn http_writer_prefixes_response_without_losing_payload() {
     assert!(header_text.contains("Upgrade: websocket\r\n"));
     assert!(header_text.contains("Connection: Upgrade\r\n"));
     assert!(header_text.contains("Sec-WebSocket-Accept: "));
-    assert!(header_text.ends_with("\r\n\r\n"));
+    assert_eq!(&wire[header_len..], b"salt-and-record");
 
-    let mut wire = vec![0u8; header.len() + 15];
-    client
-        .read_exact(&mut wire)
-        .await
-        .expect("read HTTP response");
-    assert_eq!(&wire[..header.len()], header);
-    assert_eq!(&wire[header.len()..], b"salt-and-record");
+    // Each connection gets its own response (fresh Sec-WebSocket-Accept).
+    assert_ne!(http_server_response(), http_server_response());
 }
 
 fn tls_client_wire(first: &[u8], follow_up: &[u8]) -> Vec<u8> {

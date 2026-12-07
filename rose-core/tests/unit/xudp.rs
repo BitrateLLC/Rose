@@ -264,3 +264,187 @@ async fn reused_session_id_releases_old_global_id() {
     assert_eq!(binding_active(&registry, gid_b), Some(true));
     relay.abort();
 }
+
+/// Xray only reads a GlobalID on `New` + Data UDP frames; bytes after the address of a
+/// Keep frame are padding.
+#[tokio::test]
+async fn keep_frame_trailing_bytes_are_not_a_global_id() {
+    let dest = Destination::new(Address::Ipv4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+    let keep = Frame {
+        session_id: 7,
+        status: SessionStatus::Keep,
+        option: OPTION_DATA,
+        network: Some(Network::Udp),
+        destination: Some(dest.clone()),
+        global_id: Some([9u8; GLOBAL_ID_LEN]),
+        payload: b"x".to_vec(),
+    };
+    let new_no_data = Frame {
+        status: SessionStatus::New,
+        option: 0,
+        payload: Vec::new(),
+        ..keep.clone()
+    };
+    for frame in [keep, new_no_data] {
+        let wire = encode_frame(&frame).unwrap();
+        let parsed = read_frame(&mut Cursor::new(wire)).await.unwrap().unwrap();
+        assert_eq!(parsed.destination, Some(dest.clone()));
+        assert_eq!(parsed.global_id, None, "{:?}", frame.status);
+    }
+}
+
+/// A sub-stream whose target closes first must be freed even though Xray clients never
+/// answer the server's End; otherwise the mux runs out of TCP sub-stream slots.
+#[tokio::test]
+async fn target_closed_substreams_are_released_without_client_end() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = sock.write_all(b"bye").await;
+            });
+        }
+    });
+
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let relay = tokio::spawn(async move {
+        let ctx = SessionContext::default();
+        relay_mux(&ctx, &BlackholeDialer, server_r, server_w, MuxOptions::default()).await
+    });
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+
+    for sid in 1..=(MAX_TCP_SUBSTREAMS as u16 + 8) {
+        write_frame(&mut client_w, &tcp_new(sid, port, b"")).await.unwrap();
+        let mut got_data = false;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut client_r))
+                .await
+                .expect("no frame from relay")
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.session_id, sid);
+            match frame.status {
+                SessionStatus::Keep => got_data = true,
+                SessionStatus::End => {
+                    assert_eq!(frame.option & OPTION_ERROR, 0, "sub-stream {sid} rejected");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_data, "sub-stream {sid} got no data");
+    }
+    relay.abort();
+}
+
+/// When two sessions on one mux share a GlobalID and the bound one ends, replies must be
+/// routed to the surviving session rather than to the ended session id.
+#[tokio::test]
+async fn shared_global_id_rebinds_to_surviving_session() {
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_port = peer.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = peer.recv_from(&mut buf).await {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = peer.send_to(&buf[..n], from).await;
+        }
+    });
+
+    let registry = Arc::new(XudpRegistry::new());
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let relay_registry = Arc::clone(&registry);
+    let relay = tokio::spawn(async move {
+        let ctx = SessionContext::default();
+        let dialer = crate::DefaultDialer::new(None);
+        relay_mux(
+            &ctx,
+            &dialer,
+            server_r,
+            server_w,
+            MuxOptions {
+                allow_tcp: true,
+                registry: Some(relay_registry),
+            },
+        )
+        .await
+    });
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let gid = [3u8; GLOBAL_ID_LEN];
+    write_frame(&mut client_w, &udp_new(1, gid, peer_port, b"first")).await.unwrap();
+    write_frame(&mut client_w, &udp_new(2, gid, peer_port, b"late")).await.unwrap();
+    write_frame(&mut client_w, &end_frame(2, 0)).await.unwrap();
+
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut client_r))
+            .await
+            .expect("delayed reply lost")
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.session_id, 1, "reply {:?} routed to the ended session", frame.payload);
+    }
+    relay.abort();
+}
+
+/// A Keep frame racing with a target-side close must not produce an End(ERROR) for a
+/// sub-stream that already ended normally.
+#[tokio::test]
+async fn keep_after_target_close_does_not_send_second_end() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock.write_all(b"bye").await;
+        }
+    });
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let relay = tokio::spawn(async move {
+        let ctx = SessionContext::default();
+        relay_mux(&ctx, &BlackholeDialer, server_r, server_w, MuxOptions::default()).await
+    });
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+
+    write_frame(&mut client_w, &tcp_new(1, port, b"")).await.unwrap();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut client_r))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if frame.status == SessionStatus::End {
+            assert_eq!(frame.option & OPTION_ERROR, 0);
+            break;
+        }
+    }
+    // Client data still in flight for the ended sub-stream.
+    for _ in 0..4 {
+        write_frame(
+            &mut client_w,
+            &Frame {
+                session_id: 1,
+                status: SessionStatus::Keep,
+                option: OPTION_DATA,
+                network: None,
+                destination: None,
+                global_id: None,
+                payload: b"late".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // Xray answers a Keep for an unknown session with a plain End; an error End would
+    // wrongly report a failure for a sub-stream that closed normally.
+    while let Ok(Ok(Some(frame))) =
+        tokio::time::timeout(Duration::from_millis(300), read_frame(&mut client_r)).await
+    {
+        assert_eq!(frame.status, SessionStatus::End);
+        assert_eq!(frame.option & OPTION_ERROR, 0, "spurious End(ERROR) after close");
+    }
+    relay.abort();
+}

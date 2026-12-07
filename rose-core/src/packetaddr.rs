@@ -80,6 +80,7 @@ where
     let (v4_tx, mut v4_rx) = oneshot::channel::<Arc<UdpSocket>>();
     let (v6_tx, mut v6_rx) = oneshot::channel::<Arc<UdpSocket>>();
 
+    let timer = crate::udp::UdpSessionTimer::default();
     let upload_fut = async {
         let mut v4: Option<Arc<UdpSocket>> = None;
         let mut v6: Option<Arc<UdpSocket>> = None;
@@ -91,6 +92,7 @@ where
                 return Err(Error::PayloadTooLarge(datagram.len()));
             }
             let (destination, payload) = decode_packet(&datagram)?;
+            timer.touch();
             let endpoint = Endpoint::from(destination);
             // Policy or resolution failures drop only this datagram.
             let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
@@ -126,6 +128,11 @@ where
                 }
             }
         }
+        // Keep relaying late replies; `timer` ends the session. Dropping the socket
+        // senders lets the downlink finish at once if no socket was ever bound.
+        drop((v4_tx, v6_tx));
+        timer.finish_uplink();
+        std::future::pending::<()>().await;
         Ok::<(), Error>(())
     };
 
@@ -154,12 +161,14 @@ where
                 }
                 res = async { v4.as_ref().expect("v4 socket bound").recv_from(&mut v4_buf).await }, if v4.is_some() => {
                     if let Ok((len, _)) = &res {
+                        timer.touch();
                         crate::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
                     handle_recv(res, &v4_buf, max_packet, &mut encoded, &mut writer).await?;
                 }
                 res = async { v6.as_ref().expect("v6 socket bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
                     if let Ok((len, _)) = &res {
+                        timer.touch();
                         crate::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
                     handle_recv(res, &v6_buf, max_packet, &mut encoded, &mut writer).await?;
@@ -172,6 +181,7 @@ where
     tokio::select! {
         res = upload_fut => res,
         res = download_fut => res,
+        () = timer.expired() => Ok(()),
     }
 }
 

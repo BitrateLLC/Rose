@@ -136,6 +136,9 @@ impl UploadQueue {
         if rem > 0 {
             state.release_global(rem);
         }
+        drop(state);
+        // Parked packet-up pushers must wake up to observe the conflict.
+        self.inner.space_notify.notify_waiters();
         Ok(StreamUpWriter {
             inner: Arc::clone(&self.inner),
         })
@@ -216,6 +219,9 @@ impl UploadQueue {
             let notified = self.inner.data_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // Set when stale / empty packets were dropped: that frees heap slots too, and
+            // a pusher parked on a full heap must hear about it.
+            let mut freed_slots = false;
 
             {
                 let mut state = self
@@ -241,6 +247,7 @@ impl UploadQueue {
                         if top.seq < state.next_seq {
                             let stale = state.heap.pop().expect("peeked packet").0;
                             state.release_global(stale.payload.len());
+                            freed_slots = true;
                             continue;
                         }
                         if top.seq == state.next_seq {
@@ -249,9 +256,13 @@ impl UploadQueue {
                             state.next_seq = packet.seq.saturating_add(1);
                             if !packet.payload.is_empty() {
                                 drop(state);
-                                self.inner.space_notify.notify_one();
+                                // Wake every parked pusher: one woken by `notify_one` may
+                                // leave without enqueuing (stale seq, global cap), which
+                                // would strand the others.
+                                self.inner.space_notify.notify_waiters();
                                 return Ok(Some(packet.payload));
                             }
+                            freed_slots = true;
                             continue;
                         }
                         if state.heap.len() > state.max_packets {
@@ -273,6 +284,9 @@ impl UploadQueue {
                 }
             }
 
+            if freed_slots {
+                self.inner.space_notify.notify_waiters();
+            }
             notified.await;
         }
     }

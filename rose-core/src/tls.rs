@@ -867,6 +867,7 @@ pub async fn server_handshake(mut stream: TcpStream, config: &TlsConfig) -> Resu
         &config.alpn,
         None,
         true,
+        false,
     )
     .await
 }
@@ -888,6 +889,7 @@ pub async fn complete_tls13_server_handshake(
         server_alpn,
         None,
         false,
+        false,
     )
     .await
 }
@@ -908,16 +910,26 @@ pub(crate) async fn complete_tls13_server_handshake_with_mimic(
         server_alpn,
         mimic,
         false,
+        true,
     )
     .await
 }
 
 async fn read_client_hello_after_hrr(stream: &mut TcpStream) -> Result<ParsedClientHello> {
+    /// ClientHello2 fits in a handful of records; bound the loop against record spam.
+    const MAX_CLIENT_HELLO2_RECORDS: usize = 32;
     let mut handshake_bytes = Vec::new();
     let mut expected_handshake_len: Option<usize> = None;
     let mut skipped_ccs = false;
+    let mut records = 0usize;
 
     loop {
+        records += 1;
+        if records > MAX_CLIENT_HELLO2_RECORDS {
+            return Err(Error::TlsHandshake(
+                "too many TLS records after HelloRetryRequest".to_owned(),
+            ));
+        }
         let mut header = [0u8; 5];
         stream.read_exact(&mut header).await?;
         let content_type = header[0];
@@ -944,6 +956,12 @@ async fn read_client_hello_after_hrr(stream: &mut TcpStream) -> Result<ParsedCli
                 "unexpected TLS record 0x{content_type:02x} after HelloRetryRequest"
             )));
         }
+        // RFC 8446 §5.1: zero-length Handshake fragments MUST NOT be sent.
+        if body.is_empty() {
+            return Err(Error::TlsHandshake(
+                "zero-length handshake record after HelloRetryRequest".to_owned(),
+            ));
+        }
         handshake_bytes.extend_from_slice(&body);
         if handshake_bytes.len() > MAX_CLIENT_HELLO_BYTES {
             return Err(Error::TlsHandshake(
@@ -965,13 +983,14 @@ async fn read_client_hello_after_hrr(stream: &mut TcpStream) -> Result<ParsedCli
             && handshake_bytes.len() >= total
         {
             handshake_bytes.truncate(total);
-            return parse_client_hello_handshake(Vec::new(), handshake_bytes).map_err(|_| {
+            return parse_client_hello_handshake(handshake_bytes, Vec::new()).map_err(|_| {
                 Error::TlsHandshake("malformed ClientHello2 after HelloRetryRequest".to_owned())
             });
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_tls13_server_handshake_inner(
     mut stream: TcpStream,
     initial_client_hello: &ParsedClientHello,
@@ -980,6 +999,7 @@ async fn complete_tls13_server_handshake_inner(
     server_alpn: &[String],
     mimic: Option<&HandshakeMimic>,
     allow_hrr: bool,
+    ignore_client_sig_schemes: bool,
 ) -> Result<TlsStream> {
     if !initial_client_hello.supports_tls13 {
         let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 70]).await;
@@ -1137,8 +1157,15 @@ async fn complete_tls13_server_handshake_inner(
     transcript.update(&certificate_msg);
     let cert_hash = transcript.current_hash();
 
-    let (sig_scheme, signature) =
-        signing_key.sign_tls13_verify(&client_hello.signature_algorithms, &cert_hash)?;
+    // REALITY authenticates the client via its session_id tag and always signs with the
+    // temporary Ed25519 key (xtls/reality hard-codes `sigAlg = Ed25519`), even though
+    // browser fingerprints (Chrome/Firefox/Safari) never offer ed25519 (0x0807).
+    let offered_schemes: &[u16] = if ignore_client_sig_schemes {
+        &[]
+    } else {
+        &client_hello.signature_algorithms
+    };
+    let (sig_scheme, signature) = signing_key.sign_tls13_verify(offered_schemes, &cert_hash)?;
     let cert_verify = build_certificate_verify(sig_scheme, &signature);
 
     transcript.update(&cert_verify);
@@ -1366,6 +1393,29 @@ pub fn build_client_hello_handshake(
     alpn: &[&str],
     x25519_pub: &[u8; 32],
 ) -> Vec<u8> {
+    build_client_hello_handshake_with_sigs(
+        random,
+        session_id,
+        cipher_suites,
+        sni,
+        alpn,
+        x25519_pub,
+        &[SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256],
+    )
+}
+
+/// Like [`build_client_hello_handshake`] with an explicit `signature_algorithms` list
+/// (e.g. Chrome's, which offers no Ed25519).
+#[doc(hidden)]
+pub fn build_client_hello_handshake_with_sigs(
+    random: &[u8; 32],
+    session_id: &[u8],
+    cipher_suites: &[u16],
+    sni: &str,
+    alpn: &[&str],
+    x25519_pub: &[u8; 32],
+    sigs: &[u16],
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
@@ -1400,11 +1450,6 @@ pub fn build_client_hello_handshake(
         exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
         exts.extend_from_slice(&list);
     }
-    let sigs = [
-        SIG_ED25519,
-        SIG_ECDSA_SECP256R1_SHA256,
-        SIG_RSA_PSS_RSAE_SHA256,
-    ];
     exts.extend_from_slice(&EXT_SIGNATURE_ALGORITHMS.to_be_bytes());
     exts.extend_from_slice(&((2 + sigs.len() * 2) as u16).to_be_bytes());
     exts.extend_from_slice(&((sigs.len() * 2) as u16).to_be_bytes());
@@ -1687,12 +1732,16 @@ fn emit_mimic_handshake_records(
         let target_inner_total = ct_len.saturating_sub(17).min(MAX_PLAINTEXT_RECORD);
         let is_last_target = idx + 1 == target_ct_lens.len();
         let remaining = total - offset;
+        // Leave at least one byte for every later target record so a small flight still
+        // reproduces dest's record count (an empty handshake record is illegal).
+        let later_records = target_ct_lens.len() - idx - 1;
+        let budget = remaining.saturating_sub(later_records).max(1);
         let take = if is_last_target {
             remaining.min(MAX_PLAINTEXT_RECORD)
         } else if target_inner_total > 0 {
-            remaining.min(target_inner_total)
+            budget.min(target_inner_total)
         } else {
-            remaining.min(1)
+            budget.min(1)
         };
         let chunk = &encrypted_hs[offset..offset + take];
         offset += take;
@@ -2307,7 +2356,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for TlsReader<R> {
                                 RECORD_HANDSHAKE => {
                                     this.handle_post_handshake_bytes(&plaintext)?;
                                 }
-                                _ => {}
+                                // RFC 8446 §5: an unknown inner content type is an
+                                // `unexpected_message` error, never silently skipped.
+                                other => {
+                                    this.eof = true;
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!("unexpected TLS inner content type 0x{other:02x}"),
+                                    )));
+                                }
                             }
                         }
                         other => {

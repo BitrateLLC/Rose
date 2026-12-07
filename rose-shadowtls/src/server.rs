@@ -20,6 +20,8 @@ use tokio::sync::Semaphore;
 #[path = "../tests/unit/server.rs"]
 mod tests;
 
+/// How many earlier v2 server-stream digests a client tag may match.
+const V2_RECENT_DIGESTS: usize = 8;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REPLAY_MAX_ENTRIES: usize = 65_536;
@@ -618,6 +620,12 @@ impl ShadowTlsServer {
     {
         let mut server_rb = RecordBuffer::new();
         let mut server_hmac = HmacSha1::new(&password);
+        // Digests before the latest server records: sing-shadowtls accepts the previous one
+        // (`LastSum`), since a client may sign before our newest relayed records reached it.
+        // Servers often send several NewSessionTickets back to back, so keep a few. Only
+        // digests that already cover server data are kept (never the static empty-input tag).
+        let mut recent_digests: std::collections::VecDeque<[u8; 8]> =
+            std::collections::VecDeque::with_capacity(V2_RECENT_DIGESTS);
         let mut server_sent_any = false;
         let mut pending_to_server: Vec<u8> = Vec::new();
         let mut pending_to_server_pos: usize = 0;
@@ -657,7 +665,11 @@ impl ShadowTlsServer {
                             && rec.payload.len() >= 8
                         {
                             let expected = server_hmac.digest8();
-                            if constant_time_eq(&expected, &rec.payload[..8]) {
+                            let tag = &rec.payload[..8];
+                            let matches_recent = recent_digests
+                                .iter()
+                                .fold(false, |acc, d| acc | constant_time_eq(d, tag));
+                            if constant_time_eq(&expected, tag) || matches_recent {
                                 return Ok(Some(rec.payload[8..].to_vec()));
                             }
                         }
@@ -677,6 +689,12 @@ impl ShadowTlsServer {
                             Err(e) => return Err(e),
                         };
                         let encoded = rec.encode();
+                        if server_sent_any {
+                            if recent_digests.len() == V2_RECENT_DIGESTS {
+                                recent_digests.pop_front();
+                            }
+                            recent_digests.push_back(server_hmac.digest8());
+                        }
                         server_hmac.update(&encoded);
                         server_sent_any = true;
                         pending_to_client = encoded;
@@ -850,7 +868,10 @@ impl ShadowTlsServer {
                 hmac_s.update(&parsed_sh.server_random);
                 hmac_s.update(b"S");
 
-                // Relay remaining TLS 1.3 handshake records using cancel-safe RecordBuffer
+                // Relay remaining TLS 1.3 handshake records using cancel-safe RecordBuffer.
+                // Like sing-shadowtls, the handshake server closing its side only stops that
+                // relay direction; the client may still authenticate.
+                let mut server_open = true;
                 loop {
                     tokio::select! {
                         c_rec = client_rb.read_record(&mut client) => {
@@ -865,10 +886,23 @@ impl ShadowTlsServer {
                                     ));
                                 }
                             }
-                            write_tls_record(&mut hs_conn, &rec).await?;
+                            // After the handshake server closed, drop in-flight client records
+                            // (CCS/Finished) instead of failing the handshake on a broken pipe.
+                            // A write failure means the handshake server just went away (its
+                            // EOF may not have been read yet): treat it like that EOF.
+                            if server_open && write_tls_record(&mut hs_conn, &rec).await.is_err() {
+                                server_open = false;
+                            }
                         }
-                        s_rec = server_rb.read_record(&mut hs_conn) => {
-                            let rec = s_rec?;
+                        s_rec = server_rb.read_record(&mut hs_conn), if server_open => {
+                            let rec = match s_rec {
+                                Ok(rec) => rec,
+                                Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                    server_open = false;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
                             if rec.content_type == CONTENT_TYPE_APPLICATION_DATA {
                                 // Keep every TLS 1.3 encrypted handshake record intact (never split AEAD
                                 // ciphertext across records!). rec.payload.len() <= 16640, so +4 <= 16644 <= u16::MAX.

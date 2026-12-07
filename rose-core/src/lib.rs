@@ -43,7 +43,7 @@ pub use reality::{parse_short_id, RealityConfig};
 pub use replay::GenerationalReplayFilter;
 pub use tcp::{
     configure_tcp_stream, relay_bidirectional_with_timeouts, relay_tcp_with_timeouts,
-    set_zero_linger, RelayTimeouts, ACCEPT_ERROR_BACKOFF,
+    set_zero_linger, FirstRequestDeadlineIo, RelayTimeouts, ACCEPT_ERROR_BACKOFF,
 };
 #[cfg(feature = "tls")]
 pub use tls::{ServerSigningKey, TlsConfig};

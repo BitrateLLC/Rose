@@ -12,6 +12,7 @@
 
 mod config;
 mod error;
+mod first_request_deadline;
 mod server;
 mod stream;
 mod upload_queue;

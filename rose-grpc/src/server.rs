@@ -424,24 +424,51 @@ impl GrpcServer {
     }
 }
 
-/// Resolves Xray-core compatible Gun / Multi paths, supporting both standard `serviceName`
-/// (`"GunService"` -> `"/GunService/Tun"`, `"/GunService/TunMulti"`) and Xray custom path syntax
-/// (`"/prefix/tun|tunMulti"` -> `"/prefix/tun"`, `"/prefix/tunMulti"`).
+/// Resolves Gun / Multi paths exactly like Xray-core `grpc/config.go`:
+///
+/// * `"GunService"` (no leading `/`) -> `"/GunService/Tun"`, `"/GunService/TunMulti"`
+///   (tun names overridable via config).
+/// * `"/a/b/c"` -> service `"a/b"`, both streams `"c"`.
+/// * `"/a/b|c"` -> service `"a"`, tun `"b"`, multi `"c"`.
+///
+/// Every segment is escaped with Go `url.PathEscape` semantics so the result matches
+/// the `:path` an Xray client sends.
 fn resolve_grpc_paths(service_name: &str, tun_name: &str, tun_multi_name: &str) -> (String, String) {
-    let trimmed = service_name.trim();
-    if let Some(rest) = trimmed.strip_prefix('/')
-        && let Some((prefix, pair)) = rest.rsplit_once('/')
-            && let Some((custom_tun, custom_multi)) = pair.split_once('|')
-                && !prefix.is_empty() && !custom_tun.is_empty() && !custom_multi.is_empty() {
-                    return (
-                        format!("/{prefix}/{custom_tun}"),
-                        format!("/{prefix}/{custom_multi}"),
-                    );
-                }
-    let service = trimmed.trim_matches('/');
-    let tun = tun_name.trim_matches('/');
-    let tun_multi = tun_multi_name.trim_matches('/');
-    (format!("/{service}/{tun}"), format!("/{service}/{tun_multi}"))
+    let name = service_name.trim();
+    if !name.starts_with('/') {
+        let service = path_escape(name);
+        let tun = path_escape(tun_name.trim_matches('/'));
+        let tun_multi = path_escape(tun_multi_name.trim_matches('/'));
+        return (format!("/{service}/{tun}"), format!("/{service}/{tun_multi}"));
+    }
+    let last = name.rfind('/').unwrap_or(0);
+    let service = name[1..last.max(1)]
+        .split('/')
+        .map(path_escape)
+        .collect::<Vec<_>>()
+        .join("/");
+    let ending = &name[last + 1..];
+    let mut streams = ending.split('|');
+    let tun = streams.next().unwrap_or_default();
+    let tun_multi = streams.next().unwrap_or(tun);
+    (
+        format!("/{service}/{}", path_escape(tun)),
+        format!("/{service}/{}", path_escape(tun_multi)),
+    )
+}
+
+/// Go `url.PathEscape`: keeps RFC 3986 unreserved plus `$&+:=@`, escapes the rest
+/// (including `/`, `;`, `,` and `?`).
+fn path_escape(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~$&+:=@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn is_grpc_content_type(ct: &str) -> bool {

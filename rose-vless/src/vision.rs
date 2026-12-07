@@ -25,6 +25,33 @@ const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 /// RFC 8446 `TLS_AES_128_CCM_8_SHA256` is excluded from XTLS direct-copy per Xray-core.
 const TLS13_CIPHER_AES_128_CCM_8_SHA256: u16 = 0x1305;
 
+/// Mirrors Xray's `Tls13CipherSuiteDic` check: only the known TLS 1.3 suites other than
+/// `TLS_AES_128_CCM_8_SHA256` (whose 8-byte tag breaks the record-length heuristics)
+/// enable XTLS splicing; an unknown "old cipher" never does.
+fn xtls_allowed_cipher(cipher: u16) -> bool {
+    matches!(cipher, 0x1301..=0x1304)
+}
+
+/// A well-formed TLS 1.3 ServerHello record (32-byte session id, supported_versions)
+/// for tests.
+#[cfg(test)]
+pub(crate) fn test_tls13_server_hello(cipher: u16) -> Vec<u8> {
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0xaa; 32]);
+    body.push(32);
+    body.extend_from_slice(&[0xbb; 32]);
+    body.extend_from_slice(&cipher.to_be_bytes());
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+    let mut hs = vec![0x02, 0x00];
+    hs.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    hs.extend_from_slice(&body);
+    let mut rec = vec![0x16, 0x03, 0x03];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
 /// Total padded Vision block budget (8192 bytes) minus 16-byte UUID and 5-byte padding header.
 const MAX_PADDED_CONTENT_CHUNK: usize = 8192 - 21;
 const INITIAL_PACKETS_TO_FILTER: u8 = 8;
@@ -156,7 +183,7 @@ impl VisionState {
                 st.capture_server_hello_cipher(sh_slice);
                 if contains_subslice(sh_slice, &TLS13_SUPPORTED_VERSIONS) {
                     st.is_tls13 = true;
-                    if st.cipher != TLS13_CIPHER_AES_128_CCM_8_SHA256 {
+                    if xtls_allowed_cipher(st.cipher) {
                         st.enable_xtls = true;
                     }
                 }
@@ -189,7 +216,7 @@ impl VisionState {
             }
             if matched_tls13 {
                 st.is_tls13 = true;
-                if st.cipher != TLS13_CIPHER_AES_128_CCM_8_SHA256 {
+                if xtls_allowed_cipher(st.cipher) {
                     st.enable_xtls = true;
                 }
             }

@@ -1,7 +1,7 @@
 use crate::policy::with_optional_timeout;
 use crate::tcp::{configure_tcp_stream, relay_bidirectional_with_timeouts, RelayTimeouts};
 use crate::tls::{
-    build_client_hello_handshake, complete_tls13_server_handshake_with_mimic, decode_base64_url,
+    build_client_hello_handshake_with_sigs, complete_tls13_server_handshake_with_mimic, decode_base64_url,
     encode_base64_url_nopad, read_client_hello, CipherSuite, HandshakeMimic, ParsedClientHello,
     ServerSigningKey, TlsStream, RECORD_APPLICATION_DATA, RECORD_CHANGE_CIPHER_SPEC,
     RECORD_HANDSHAKE,
@@ -72,6 +72,16 @@ fn store_dest_record_count(key: String, count: usize) {
         if map.len() >= DEST_RECORD_COUNT_MAX_ENTRIES {
             return;
         }
+    }
+    // Keep the largest count seen within the TTL: a probe cut short by a transient
+    // mid-flight pause would otherwise teach later probes to stop too early. A smaller
+    // or equal count does not refresh the timestamp, so a one-off inflated count (e.g.
+    // an extra NewSessionTicket) expires instead of being renewed forever.
+    if let Some(&(prev, learned)) = map.get(&key)
+        && learned.elapsed() < DEST_RECORD_COUNT_TTL
+        && count <= prev
+    {
+        return;
     }
     map.insert(key, (count, Instant::now()));
 }
@@ -413,7 +423,8 @@ pub(crate) fn verify_client_hello(
         return None;
     }
 
-    if let Some(max_diff) = config.max_time_diff {
+    // Like Xray, a zero `maxTimeDiff` disables the check.
+    if let Some(max_diff) = config.max_time_diff.filter(|d| !d.is_zero()) {
         let client_ts = u64::from(u32::from_be_bytes([
             plaintext[4],
             plaintext[5],
@@ -604,6 +615,12 @@ async fn probe_dest_handshake(
         }
         match rec_type {
             RECORD_HANDSHAKE => {
+                // TLS 1.3 sends nothing but encrypted records after ServerHello; a
+                // plaintext handshake record (Certificate...) means a TLS 1.2 dest, whose
+                // flight cannot be mimicked, so stop instead of reading it to the end.
+                if saw_server_hello {
+                    break;
+                }
                 // Parse ServerHello cipher suite: [0x02, len(3), ver(2), random(32), sid_len(1), sid..., cipher(2)]
                 if !saw_server_hello && body.len() >= 41 && body[0] == 0x02 {
                     // Reject HelloRetryRequest (RFC 8446 §4.1.4 magic random) immediately
@@ -690,13 +707,15 @@ pub fn build_reality_client_hello_for_test(
     getrandom::fill(&mut random).expect("random");
 
     let zero_sid = [0u8; 32];
-    let mut ch = build_client_hello_handshake(
+    // Chrome / uTLS HelloChrome signature_algorithms: no Ed25519 (0x0807).
+    let mut ch = build_client_hello_handshake_with_sigs(
         &random,
         &zero_sid,
         &[0x1301, 0x1303],
         sni,
         &["h2", "http/1.1"],
         &client_pub,
+        &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601],
     );
 
     let shared = client_secret.diffie_hellman(&X25519PublicKey::from(*server_pub));

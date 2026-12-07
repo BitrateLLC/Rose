@@ -261,7 +261,6 @@ where
                     last_incoming = Instant::now();
                     let now_ms = start.elapsed().as_millis() as u32;
                     let prev_snd_una = snd_una;
-                    let mut got_loss = false;
                     let mut send_terminate_reply = false;
                     let mut reply_window_ack = false;
 
@@ -355,7 +354,6 @@ where
                                 if !numbers.is_empty() {
                                     let mut max_ack = 0u32;
                                     let mut has_max = false;
-                                    let mut acked_count = 0u32;
                                     for num in numbers {
                                         if !has_max || num.wrapping_sub(max_ack) < 0x7fff_ffff {
                                             max_ack = num;
@@ -363,20 +361,18 @@ where
                                         }
                                         if let Some(pos) = snd_queue.iter().position(|s| s.number == num) {
                                             snd_queue.remove(pos);
-                                            acked_count += 1;
                                         }
                                     }
-                                    if acked_count > 0 {
-                                        cwnd = cwnd.saturating_add(acked_count).min(params.snd_wnd);
-                                    }
                                     if has_max {
+                                        // Xray HandleFastAck: pull retransmit deadlines of segments
+                                        // older than the highest ACK forward by rto/3. The send clock
+                                        // wraps, so subtract with wrapping arithmetic.
                                         for seg in snd_queue.iter_mut() {
                                             if seg.transmit > 0
                                                 && max_ack.wrapping_sub(seg.number) > 0
                                                 && max_ack.wrapping_sub(seg.number) < 0x7fff_ffff
                                             {
-                                                seg.timeout_ms = seg.timeout_ms.saturating_sub(rto / 3);
-                                                got_loss = true;
+                                                seg.timeout_ms = seg.timeout_ms.wrapping_sub(rto / 3);
                                             }
                                         }
                                     }
@@ -408,10 +404,6 @@ where
                                 break;
                             }
                         }
-                    }
-
-                    if got_loss {
-                        cwnd = (cwnd / 2).max(8);
                     }
 
                     if send_terminate_reply {
@@ -530,7 +522,9 @@ where
                                 });
                             }
                             let now_ms = start.elapsed().as_millis() as u32;
-                            let (pkts, had_retransmit) = build_data_packets(
+                            // Immediate send path: congestion window only adapts on the
+                            // periodic flush, so app writes cannot inflate it without ACKs.
+                            let (pkts, _) = build_data_packets(
                                 conv,
                                 now_ms,
                                 rto,
@@ -542,9 +536,6 @@ where
                                 &mut snd_queue,
                                 &mut pkt_buf,
                             );
-                            if had_retransmit {
-                                cwnd = (cwnd / 2).max(8);
-                            }
                             for p in pkts {
                                 send_packet(peer, p).await;
                             }
@@ -586,7 +577,7 @@ where
                         }
                     }
 
-                    let (pkts, had_retransmit) = build_data_packets(
+                    let (pkts, loss_rate) = build_data_packets(
                         conv,
                         now_ms,
                         rto,
@@ -598,8 +589,8 @@ where
                         &mut snd_queue,
                         &mut pkt_buf,
                     );
-                    if had_retransmit {
-                        cwnd = (cwnd / 2).max(8);
+                    if let Some(rate) = loss_rate {
+                        cwnd = adjust_cwnd_for_loss(cwnd, rate, params.snd_wnd);
                     }
                     for p in pkts {
                         send_packet(peer, p).await;
@@ -749,6 +740,24 @@ fn build_ack_packets(
     out
 }
 
+const MIN_CWND: u32 = 16;
+
+/// Xray `SendingWorker.OnPacketLoss`: shrink to 3/4 at >=15% loss, grow by 1/4 at <=5%,
+/// keeping the window within `[16, 2 * snd_wnd]` (clamped to `snd_wnd` below 16).
+pub(crate) fn adjust_cwnd_for_loss(cwnd: u32, loss_rate: u32, snd_wnd: u32) -> u32 {
+    let next = if loss_rate >= 15 {
+        cwnd.saturating_mul(3) / 4
+    } else if loss_rate <= 5 {
+        cwnd.saturating_add(cwnd / 4)
+    } else {
+        cwnd
+    };
+    let upper = snd_wnd.saturating_mul(2).max(1);
+    next.clamp(MIN_CWND.min(upper), upper)
+}
+
+/// Flushes due segments (Xray `SendingWindow.Flush`). Returns the packets plus, when anything
+/// was sent, the retransmission rate in percent of the send window.
 #[allow(clippy::too_many_arguments)]
 fn build_data_packets(
     conv: u16,
@@ -761,10 +770,11 @@ fn build_data_packets(
     mtu: usize,
     snd_queue: &mut VecDeque<InFlightSeg>,
     pkt_buf: &mut Vec<u8>,
-) -> (Vec<Vec<u8>>, bool) {
+) -> (Vec<Vec<u8>>, Option<u32>) {
     let opt = if opt_close { OPT_CLOSE } else { 0 };
     let mut out = Vec::new();
-    let mut had_retransmit = false;
+    let mut lost = 0u32;
+    let mut new_sent = 0u32;
     let mut in_flight: u32 = snd_queue.iter().filter(|s| s.transmit > 0).count() as u32;
     let mut sent_this_round = 0u32;
     pkt_buf.clear();
@@ -783,8 +793,10 @@ fn build_data_packets(
         } else if now_ms.wrapping_sub(seg.timeout_ms) >= 0x7fff_ffff {
             continue;
         }
-        if !is_new {
-            had_retransmit = true;
+        if is_new {
+            new_sent += 1;
+        } else {
+            lost += 1;
         }
         let seg_size = DATA_SEGMENT_OVERHEAD + seg.payload.len();
         if !pkt_buf.is_empty() && pkt_buf.len() + seg_size > mtu {
@@ -814,7 +826,11 @@ fn build_data_packets(
         out.push(pkt_buf.clone());
         pkt_buf.clear();
     }
-    (out, had_retransmit)
+    // Unlike Xray (which needs new sends), also sample when only retransmissions went
+    // out, so a fully congested window (no room for new data) can still shrink.
+    let loss_rate = ((new_sent > 0 || lost > 0) && !snd_queue.is_empty())
+        .then(|| lost.saturating_mul(100) / snd_queue.len() as u32);
+    (out, loss_rate)
 }
 
 impl AsyncRead for MkcpReader {
