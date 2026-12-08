@@ -12,6 +12,7 @@ use crate::config::get_varint;
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// Why reading a stream stopped short of what was asked for.
@@ -52,13 +53,23 @@ impl<'a> FrameReader<'a> {
         &self.buffer[self.at..]
     }
 
+    /// How many bytes the reader holds, read or not.
+    #[cfg(test)]
+    pub(crate) fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
     /// Reads more of the stream. `false` at its end.
     async fn fill(&mut self) -> Result<bool, ReadFailure> {
         if self.finished {
             return Ok(false);
         }
-        if self.at == self.buffer.len() {
-            self.buffer.clear();
+        // What was handed out is let go of before more is read, so that the buffer
+        // never holds more than what its caller still waits for and one chunk:
+        // a stream of small frames whose ends fall inside a chunk would otherwise
+        // stay in memory from its first byte to its last.
+        if self.at > 0 {
+            self.buffer.drain(..self.at);
             self.at = 0;
         }
         let mut chunk = [0u8; 4096];
@@ -204,14 +215,27 @@ async fn hold_own_streams(connection: Connection, control: Control) {
     control.lock().await.take();
 }
 
-/// Writes a GOAWAY frame that names `stream_id` on the control stream, if it is open.
-pub(crate) async fn send_goaway(control: &Control, stream_id: u64) {
-    if let Some(streams) = &mut *control.lock().await {
-        let _ = streams
-            .control
-            .write_all(&codec::goaway_frame(stream_id))
-            .await;
-    }
+/// Writes a GOAWAY frame that names `stream_id` on the control stream, if it is open,
+/// without waiting for it: the frame is written by a task of its own, which gives up
+/// after `patience`.
+///
+/// Whether the frame can be written is the peer's to decide, by the flow control
+/// credit it gives on that stream and on the connection, and a peer that reads
+/// nothing gives none. Whoever sends the frame is about to end the connection and
+/// must not be kept from that by the peer it ends it for.
+pub(crate) fn send_goaway(control: &Control, stream_id: u64, patience: Duration) {
+    let control = control.clone();
+    tokio::spawn(async move {
+        let write = async {
+            if let Some(streams) = &mut *control.lock().await {
+                let _ = streams
+                    .control
+                    .write_all(&codec::goaway_frame(stream_id))
+                    .await;
+            }
+        };
+        let _ = tokio::time::timeout(patience, write).await;
+    });
 }
 
 #[derive(Default)]

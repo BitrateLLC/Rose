@@ -105,6 +105,10 @@ pub(crate) async fn authenticate(
                 return Err(Error::Http3("a body before the header section"));
             }
             FRAME_DATA => {
+                // As a server counts them: a body may not come in frames without end.
+                unknown = unknown
+                    .checked_sub(2)
+                    .ok_or(Error::Http3("too many frames"))?;
                 if body.len() as u64 + len > MAX_RESPONSE_BODY as u64 {
                     return Err(Error::Http3("the body is too long"));
                 }

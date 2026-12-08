@@ -523,34 +523,38 @@ impl BudConnector {
         )?;
         let connecting =
             endpoint.connect_with(client_config, config.server_addr, &h3.server_name)?;
-        // The attempt is closed when it is dropped, so on every way out of here
-        // before there is a connection.
-        let opened = tokio::time::timeout(config.handshake_timeout, async {
-            let connection = connecting.await?;
-            let settings = crate::h3::client::authenticate(
+        // One limit for the TLS handshake and the request that authenticates.
+        let deadline = tokio::time::Instant::now() + config.handshake_timeout;
+        let connection = match tokio::time::timeout_at(deadline, connecting).await {
+            Ok(connection) => connection?,
+            // The attempt is closed when it is dropped.
+            Err(_) => return Err(Error::HandshakeTimeout),
+        };
+        // From here on the connection is not closed by being dropped: the tasks that
+        // hold its HTTP/3 streams have it for as long as it is open. So it is closed
+        // on every way out of here that is not a tunnel, the time limit among them.
+        let authenticated = tokio::time::timeout_at(
+            deadline,
+            crate::h3::client::authenticate(
                 &connection,
                 &config.server_public_key,
                 &config.user_key,
                 &config.client_hello,
                 h3,
-            )
-            .await;
-            match settings {
-                Ok(settings) => Ok((connection, settings)),
-                Err(error) => {
-                    pass.close(
-                        &connection,
-                        VarInt::from_u32(crate::h3::codec::H3_NO_ERROR),
-                        b"",
-                    );
-                    Err(error)
-                }
+            ),
+        )
+        .await
+        .unwrap_or(Err(Error::HandshakeTimeout));
+        let server_settings = match authenticated {
+            Ok(settings) => settings,
+            Err(error) => {
+                pass.close(
+                    &connection,
+                    VarInt::from_u32(crate::h3::codec::H3_NO_ERROR),
+                    b"",
+                );
+                return Err(error);
             }
-        })
-        .await;
-        let (connection, server_settings) = match opened {
-            Ok(opened) => opened?,
-            Err(_) => return Err(Error::HandshakeTimeout),
         };
         Ok(BudConnection {
             connection,

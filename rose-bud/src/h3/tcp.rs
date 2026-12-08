@@ -322,12 +322,15 @@ fn bad_request() -> Response {
     }
 }
 
-/// Where the head of a request ends in `buffer`: behind its empty line.
-fn head_end(buffer: &[u8]) -> Option<usize> {
-    buffer
+/// Where the head of a request ends in `buffer`: behind its empty line. The first
+/// `scanned` bytes were looked at before and hold no such line, so the search begins
+/// where one could reach into what is new.
+fn head_end(buffer: &[u8], scanned: usize) -> Option<usize> {
+    let from = scanned.saturating_sub(3).min(buffer.len());
+    buffer[from..]
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .map(|at| at + 4)
+        .map(|at| from + at + 4)
 }
 
 /// Serves requests until the client is done, a limit is reached or something
@@ -344,10 +347,13 @@ async fn serve_requests(fallback: &Fallback, tls: &mut TlsStream) -> io::Result<
         if begun {
             deadline = Instant::now() + limits.request_timeout;
         }
+        // A head that arrives a byte at a time is not read from its start each time.
+        let mut scanned = 0;
         let end = loop {
-            if let Some(end) = head_end(&buffer) {
+            if let Some(end) = head_end(&buffer, scanned) {
                 break end;
             }
+            scanned = buffer.len();
             if buffer.len() > MAX_FIELD_SECTION {
                 let head = response_head(&bad_request(), &fallback.alt_svc, false);
                 return tls.write_all(&head).await;

@@ -226,6 +226,79 @@ async fn a_request_is_read_like_any_other_whatever_follows_its_fields() {
     assert_eq!(get(connection, "/").await.undated(), expected);
 }
 
+/// A request may come in many frames, and a frame may be empty: how many there are is
+/// bounded like everything else of a request, and what the reader of a stream holds
+/// does not grow with what went through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_has_so_many_frames_and_a_reader_holds_one_chunk() {
+    let server = TestServer::start();
+    let raw = raw(server.addr).await;
+    let connection = &raw.connection;
+    let expected = get(connection, "/").await.undated();
+    // An empty DATA frame with its type and length at their longest: sixteen bytes.
+    let long_empty = [0xc0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0];
+    let (frame_type, used) = crate::config::get_varint(&long_empty).unwrap();
+    assert_eq!((frame_type, used), (FRAME_DATA, 8));
+
+    // A body in a thousand frames of a byte, an empty frame after each: served.
+    let mut request = request_bytes(&head("GET", "/"), None);
+    for _ in 0..1_000 {
+        request.extend_from_slice(&codec::frame_header(FRAME_DATA, 1));
+        request.push(7);
+        request.extend_from_slice(&long_empty);
+    }
+    assert_eq!(
+        send_raw(connection, &request).await.unwrap().undated(),
+        expected
+    );
+
+    // As many frames as the bound has room for, and one more.
+    let most = (MAX_UNKNOWN_FRAME_BYTES / 2) as usize;
+    let mut request = request_bytes(&head("GET", "/"), None);
+    request.extend_from_slice(&long_empty.repeat(most));
+    assert_eq!(
+        send_raw(connection, &request).await.unwrap().undated(),
+        expected
+    );
+    request.extend_from_slice(&long_empty);
+    let _ = send_raw(connection, &request).await;
+    assert_eq!(closed_with(connection).await, u64::from(H3_EXCESSIVE_LOAD));
+
+    // A reader lets go of what it has handed out: a response of 300 kB read seven
+    // bytes at a time, so that what is read never ends where a chunk ends.
+    let raw = crate::h3::support::raw(server.addr).await;
+    let (mut send, mut recv) = raw.connection.open_bi().await.unwrap();
+    send.write_all(&request_bytes(&head("GET", "/big.bin"), None))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let mut reader = FrameReader::new(&mut recv);
+    let failed = |_| panic!("the response broke off");
+    assert_eq!(
+        reader.varint().await.unwrap_or_else(failed),
+        Some(FRAME_HEADERS)
+    );
+    let len = reader.varint().await.unwrap_or_else(failed).unwrap();
+    reader
+        .bytes(len as usize)
+        .await
+        .unwrap_or_else(|_| panic!("fields"));
+    assert_eq!(
+        reader.varint().await.unwrap_or_else(failed),
+        Some(FRAME_DATA)
+    );
+    let len = reader.varint().await.unwrap_or_else(failed).unwrap() as usize;
+    assert_eq!(len, big().len());
+    let (mut body, mut held) = (Vec::with_capacity(len), 0);
+    while body.len() < len {
+        let take = (len - body.len()).min(7);
+        body.extend_from_slice(&reader.bytes(take).await.unwrap_or_else(|_| panic!("body")));
+        held = held.max(reader.buffered());
+    }
+    assert_eq!(body, big());
+    assert!(held <= 4096 + 7, "the reader held {held} bytes");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frames_out_of_place_end_the_connection() {
     let server = TestServer::start();
@@ -760,6 +833,63 @@ async fn critical_streams_of_a_client_follow_the_rules() {
     until("the places are free", || server.shared().slots.taken() == 0).await;
 }
 
+/// A client that gets no answer within its time closes the connection it made: the
+/// tasks that hold its HTTP/3 streams would otherwise keep it until the server's
+/// idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_gives_up_closes_its_connection() {
+    // A server that completes the TLS handshake and answers no request.
+    let config = rose_core::quic::build_server_config_with_options(
+        &crate::h3::support::tls(),
+        Some(&["h3"]),
+        quinn::TransportConfig::default(),
+        0,
+    )
+    .unwrap();
+    let endpoint = quinn::Endpoint::new(
+        rose_core::quic::build_endpoint_config(),
+        Some(config),
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let silent = tokio::spawn(async move {
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        connection.closed().await
+    });
+
+    let mut config = crate::BudConnectorConfig::new(
+        addr,
+        crate::ServerKeys::generate().public_key(),
+        crate::UserKey::generate(),
+    );
+    config.appearance = crate::ClientAppearance::H3(crate::h3::H3ClientConfig::new(
+        crate::h3::support::SERVER_NAME,
+        crate::h3::H3Verify::Pin(crate::h3::support::pin()),
+        AUTH_PATH,
+    ));
+    config.handshake_timeout = 800 * MS;
+    let started = Instant::now();
+    let error = BudConnector::connect_h3(config)
+        .await
+        .map(|_| ())
+        .expect_err("nobody answered");
+    assert!(matches!(error, Error::HandshakeTimeout), "{error}");
+    assert!(started.elapsed() >= 790 * MS, "{:?}", started.elapsed());
+    // The server hears of it now, not when it has waited long enough.
+    let reason = tokio::time::timeout(2_000 * MS, silent)
+        .await
+        .expect("the connection is closed")
+        .unwrap();
+    match reason {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, VarInt::from_u32(H3_NO_ERROR));
+        }
+        other => panic!("closed otherwise: {other}"),
+    }
+}
+
 // ---- C-5: what a connection that has not authenticated may take ---------------------
 
 #[test]
@@ -915,6 +1045,47 @@ async fn silence_ends_a_connection_whatever_keeps_quic_alive() {
     assert_eq!(closed_with(connection).await, u64::from(H3_NO_ERROR));
     assert!(last_request.elapsed() < 4_000 * MS);
     until("the place is free", || server.shared().slots.taken() == 0).await;
+}
+
+/// The frame that announces the end of a connection needs flow control credit, which
+/// is the visitor's to give. A visitor that gives none, by reading nothing of what
+/// the server sends, is closed when any other is, and gives its place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visitor_without_room_for_goaway_is_closed_all_the_same() {
+    // What a server writes when its streams open: the type and SETTINGS on the
+    // control stream, a type on each of the other two.
+    let preface = codec::control_stream_preface().len() as u32;
+    for per_stream in [true, false] {
+        let server = TestServer::start_with(false, |_, h3| {
+            h3.limits.idle_timeout = 300 * MS;
+            h3.limits.max_age = 1_000 * MS;
+            h3.limits.request_timeout = 500 * MS;
+        });
+        let started = Instant::now();
+        let raw = raw_with(server.addr, |transport| {
+            // The QUIC connection is never idle.
+            transport.keep_alive_interval(Some(50 * MS));
+            // Room for that much and not a byte more, on the stream or on the
+            // connection; nothing here reads, so no more room is ever given.
+            if per_stream {
+                transport.stream_receive_window(preface.into());
+            } else {
+                transport.receive_window((preface + 2).into());
+            }
+        })
+        .await
+        .unwrap();
+        until("the place is taken", || server.shared().slots.taken() == 1).await;
+        assert_eq!(
+            closed_with(&raw.connection).await,
+            u64::from(H3_NO_ERROR),
+            "per stream: {per_stream}"
+        );
+        let took = started.elapsed();
+        assert!(took >= 290 * MS, "per stream: {per_stream}: {took:?}");
+        assert!(took < 3_000 * MS, "per stream: {per_stream}: {took:?}");
+        until("the place is free", || server.shared().slots.taken() == 0).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -57,13 +57,21 @@ fn the_connection_closes_when_asked_to_or_when_a_body_comes() {
 
 #[test]
 fn where_a_head_ends() {
-    assert_eq!(head_end(b""), None);
-    assert_eq!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n"), None);
-    assert_eq!(head_end(b"GET / HTTP/1.1\r\n\r\n"), Some(18));
+    assert_eq!(head_end(b"", 0), None);
+    assert_eq!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n", 0), None);
+    assert_eq!(head_end(b"GET / HTTP/1.1\r\n\r\n", 0), Some(18));
     assert_eq!(
-        head_end(b"GET / HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n"),
+        head_end(b"GET / HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n", 0),
         Some(18)
     );
+    // A search that goes on where the last one stopped finds an empty line that had
+    // begun by then, wherever the head was cut.
+    let head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    for cut in 0..head.len() {
+        assert_eq!(head_end(&head[..cut], 0), None, "{cut}");
+        assert_eq!(head_end(&head[..cut], cut), None, "{cut}");
+        assert_eq!(head_end(head, cut), Some(head.len()), "{cut}");
+    }
 }
 
 #[test]
@@ -165,7 +173,7 @@ impl Https {
     /// Reads one response, or `None` if the connection ends first.
     fn try_answer(&mut self, body: bool) -> Option<Answer> {
         let end = loop {
-            if let Some(end) = head_end(&self.buffered) {
+            if let Some(end) = head_end(&self.buffered, 0) {
                 break end;
             }
             if matches!(self.fill(), Ok(0) | Err(_)) {

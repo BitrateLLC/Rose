@@ -35,7 +35,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-/// The most that is passed over on a request stream in frames of unknown types.
+/// The most that is passed over on a request stream in frames of unknown types,
+/// two bytes counted for each of them and for each DATA frame: a frame can be empty,
+/// and what is bounded here is also how many frames a request may be made of.
 const MAX_UNKNOWN_FRAME_BYTES: u64 = 16 << 10;
 /// How long a connection that is closed with nothing under way is kept so that the
 /// GOAWAY frame before the close can leave: twice the round trip, within these.
@@ -575,7 +577,8 @@ async fn serve_connection(
                     idle = now + limits.idle_timeout;
                     continue;
                 }
-                conn::send_goaway(&control, next_stream).await;
+                // Not waited for: see `send_goaway`.
+                conn::send_goaway(&control, next_stream, limits.request_timeout);
                 draining = Some(now + limits.request_timeout);
             }
             () = in_flight.none.notified(), if draining.is_some() => {
@@ -591,7 +594,7 @@ async fn serve_connection(
                 idle = Instant::now() + limits.idle_timeout;
                 tokio::spawn(session.clone().serve_request(send, recv, in_flight.enter()));
                 if requests >= limits.max_requests {
-                    conn::send_goaway(&control, next_stream).await;
+                    conn::send_goaway(&control, next_stream, limits.request_timeout);
                     draining = Some(Instant::now() + limits.request_timeout);
                 }
             }
@@ -673,6 +676,9 @@ async fn read_request(recv: &mut RecvStream) -> std::result::Result<Received, Re
         match frame_type {
             FRAME_DATA if trailers => return Err(Fault::Connection(H3_FRAME_UNEXPECTED).into()),
             FRAME_DATA => {
+                // The body is bounded by its bytes; the number of frames it comes
+                // in, which may all be empty, by this.
+                pass_over(0)?;
                 if body.len() as u64 + len > MAX_REQUEST_BODY as u64 {
                     break false;
                 }

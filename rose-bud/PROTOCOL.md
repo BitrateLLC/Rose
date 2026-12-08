@@ -1950,8 +1950,11 @@ Section 19.10 says what this appearance hides and what it does not. It is short 
 
 The transport is QUIC version 1 (`0x00000001`) with TLS 1.3 as RFC 9001 has it:
 Initial keys from the public salt, a certificate, ALPN `h3`. This implementation uses
-`quinn` with `rustls` and adds nothing to either and takes nothing away: the Client
-Hello, the transport parameters and the packet sizes are theirs.
+`quinn` with `rustls`: the Client Hello and the transport parameters are theirs, with
+the values this section gives. In two things its packets are not what those
+libraries send unasked, as in the other appearance (section 5): no packet has an ECN
+codepoint, where `quinn` would mark its packets ECT(0), and a full packet has 1232
+bytes until path MTU discovery finds more, where `quinn` would begin at 1200.
 
 * The server MUST NOT accept 0-RTT data and sends no session tickets. A client MUST
   NOT offer resumption or early data. Every connection is a full handshake: the
@@ -2003,7 +2006,9 @@ table and literals.
   value with NUL, CR or LF, or a `content-length` that is no number or not the length
   of the body.
 * On a request stream, frames of unknown types are passed over up to 16384 bytes in
-  all; DATA before HEADERS, a second trailer section, DATA after trailers and the
+  all, two bytes counted for each such frame and for each DATA frame, empty or not
+  (`H3_EXCESSIVE_LOAD` for the connection beyond that: at most 8192 such frames in
+  a request); DATA before HEADERS, a second trailer section, DATA after trailers and the
   frames that belong to control streams are `H3_FRAME_UNEXPECTED` for the connection.
 * A server takes at most 32 unidirectional streams in the life of a connection
   (`H3_EXCESSIVE_LOAD` at the next), tells a stream of an unknown type to stop
@@ -2143,7 +2148,9 @@ settings of a listener):
 
 When the silence, the age or the request count is reached, the server sends GOAWAY
 with the first stream it will not serve, lets the requests under way finish (for at
-most the time of one request), and closes with `H3_NO_ERROR`. A connection gives its
+most the time of one request), and closes with `H3_NO_ERROR`. It does not wait for
+the GOAWAY frame to be taken: a client that gives the control stream no flow control
+credit is closed at the same time, without the frame. A connection gives its
 place back when it authenticates or ends. The QUIC idle timeout is not shortened for
 any of this: it is a transport parameter, visible to the client and the same for
 visitors and tunnels.
@@ -2212,7 +2219,9 @@ property of the server every visitor sees.
 **To somebody who watches the traffic.** The connection is QUIC version 1 with a TLS
 1.3 handshake anybody can read from the Initial packets: server name, ALPN `h3`, and
 a Client Hello with transport parameters that are those of `rustls` and `quinn`, not
-those of any browser. A classifier that asks "is this QUIC with HTTP/3" says yes. A
+those of any browser; its packets carry no ECN codepoint and begin at 1232 bytes
+(section 19.1), which narrows it further. A classifier that asks "is this QUIC with
+HTTP/3" says yes. A
 classifier that asks "is this Chrome" says no, and one that lists the fingerprints of
 client libraries finds this one. Nothing here imitates another implementation, and
 no claim is made that the traffic of a tunnel resembles browsing: it is one
