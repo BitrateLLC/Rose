@@ -48,7 +48,7 @@ pub const MAX_ACK_THRESHOLD: u32 = 100;
 /// packet to send, receive and decrypt and, on the end that receives it, a wake-up of
 /// its own at rates where packets arrive one by one. With the server on one core at
 /// 100 Mbit/s this took 54 % off the server's CPU time for a download and 25 % for an
-/// upload, at the same goodput (`bench/RESULTS.md`).
+/// upload, at the same goodput.
 pub const DEFAULT_ACK_THRESHOLD: u32 = 10;
 
 /// Per-stream receive window towards a peer that may send at a declared rate (Brutal);

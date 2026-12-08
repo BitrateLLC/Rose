@@ -835,7 +835,7 @@ Not implemented in the proxy layer:
   lane would have saved is had with the acknowledgement threshold, one option
   (`ack_threshold` on the inbound, `--ack-threshold` on the client): 13 to 20 % of
   the server CPU per relayed packet here, and 12 to 32 % of the proxy CPU of a TCP
-  download at 100 Mbit/s with the same goodput (`bench/RESULTS.md`).
+  download at 100 Mbit/s with the same goodput.
 * **Two-queue scheduling of datagrams by class.** All relayed UDP shares the QUIC
   library's single datagram queue. Both ends bound it in time rather than by class
   (section 15.6): a flow that offers more than the tunnel sends loses its own excess
@@ -1566,7 +1566,7 @@ controllers above see acknowledgements in larger steps with it, and a controller
 whose window follows the delivery rate has to allow for them (`held` in the window of
 BBR above): without that, one acknowledgement per eleven packets left a download with
 15 % of a line of 20 Mbit/s that has a round trip of 4 ms, and with 32 % of one of
-5 Mbit/s with 10 ms. The measurements of `bench/RESULTS.md` were made with 10. A peer
+5 Mbit/s with 10 ms. The measurements given in this document were made with 10. A peer
 still acknowledges within its `max_ack_delay` (25 ms) and at once when packets
 arrive out of order, so below about 400 packets per second the threshold changes
 nothing.
