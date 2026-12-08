@@ -686,6 +686,16 @@ impl BoundKey {
             let above = packet.saturating_add(1);
             let fresh = self.next.fetch_max(above, Ordering::Relaxed) < above;
             self.binding.authenticated(&tag, fresh, false);
+            // A server is kicked for every such packet, not only for the one
+            // that came to another port: the peer has still not heard of the
+            // new keys, so whatever was sent to it under them was lost, the
+            // probe of an earlier kick as well, and quinn sends again only
+            // when its probe timer fires, which backs off. A kick is good for
+            // one probe in 250 ms at most (`PathKick::kick`), and only the
+            // peer makes packets that are new and open under the old key.
+            if fresh && let Binding::Server { kick, .. } = &self.binding {
+                kick.kick();
+            }
         }
         copy.zeroize();
     }

@@ -707,7 +707,8 @@ pub fn controller_kind(connection: &quinn::Connection) -> Option<CongestionContr
 ///
 /// A kick opens the window for [`KICK_PACKETS`] datagrams beyond what is in flight. On
 /// a client it is given when the acknowledgement rule asks for another port, on a
-/// server when a client is heard on another port than before.
+/// server when a client is heard on another port than before, or under keys the
+/// server left by itself and the client has not heard of (`crate::packet`).
 #[derive(Default)]
 pub(crate) struct PathKick {
     /// Packets that may still leave past the window.

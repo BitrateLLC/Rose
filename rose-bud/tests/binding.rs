@@ -627,6 +627,16 @@ async fn ports_change_after_a_key_update_as_before() {
     assert_eq!(server.accepted().len(), 1);
 }
 
+/// 3000 bytes to an echoing destination and back, through a TCP stream of the
+/// tunnel.
+async fn round(send: &mut BudSendStream, recv: &mut BudRecvStream, seed: u8) {
+    let data = pattern(3000, seed);
+    send.write_all(&data).await.expect("write");
+    let mut back = vec![0u8; data.len()];
+    recv.read_exact(&mut back).await.expect("read");
+    assert_eq!(back, data);
+}
+
 /// The port in use stops carrying anything in the moment the server changes its
 /// 1-RTT keys, so the client hears nothing of the change and goes on to another
 /// port with packets under the keys before. quinn-proto 0.11.19 has dropped those
@@ -643,14 +653,6 @@ async fn ports_change_after_a_key_update_as_before() {
 /// change as it should.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_port_is_left_while_the_server_changes_its_keys() {
-    async fn round(send: &mut BudSendStream, recv: &mut BudRecvStream, seed: u8) {
-        let data = pattern(3000, seed);
-        send.write_all(&data).await.expect("write");
-        let mut back = vec![0u8; data.len()];
-        recv.read_exact(&mut back).await.expect("read");
-        assert_eq!(back, data);
-    }
-
     let silence = Duration::from_secs(1);
     let server = ProxyServer::start_ports(4, |_| {}).await;
     let relay = HopRelay::start(server.ports.clone(), Nat::Plain, DELAY).await;
@@ -707,6 +709,130 @@ async fn a_dead_port_is_left_while_the_server_changes_its_keys() {
     assert_eq!(reply_ports_since(&relay, since), [now]);
     assert_eq!(client.hop_stats().unwrap().changes(), 1);
     assert_eq!(server.connection_count(), 1);
+}
+
+/// As before, with two ports, and the port the client goes to carries nothing
+/// towards the client at first: the server's probe is lost there, and what its
+/// probe timer sends after it. The server sends a probe again for the client's
+/// next packet under the old keys, although that one came to the port the client
+/// is answered from already, and the client changes its keys on it. It has not
+/// left the second port for that, which would have been back to the dead one.
+///
+/// One lost probe is not enough for this test: the probe asks for an
+/// acknowledgement, so the library sends again one probe timeout later, 50 ms
+/// here, and that packet does as well. The way down of the second port is
+/// therefore dead until the client sends there a second time, a second or so
+/// after the first. By then the server's probe timer has backed off to 800 ms,
+/// and what answers that datagram at once is the probe or nothing.
+///
+/// A connection changes its keys by itself once, after 10 to 1000 packets of
+/// either end, and the library refuses a forced change while it still holds the
+/// keys of before that one. Then there is nothing to test: such an attempt is
+/// known by a packet of the client that the library opened while the server's
+/// packets could not reach the client, and the test begins again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_that_was_lost_is_sent_again_while_the_server_changes_its_keys() {
+    for _ in 0..4 {
+        if a_lost_probe_is_sent_again().await {
+            return;
+        }
+    }
+    panic!("four connections had changed their keys before the server was told to");
+}
+
+/// One attempt of the test above. `false`: the server did not change its keys
+/// when it was told to.
+async fn a_lost_probe_is_sent_again() -> bool {
+    let silence = Duration::from_secs(1);
+    let server = ProxyServer::start_ports(2, |_| {}).await;
+    let relay = HopRelay::start(server.ports.clone(), Nat::Plain, DELAY).await;
+    let target = TcpTarget::start(TargetMode::Echo).await;
+    let mut config = server.client_config_via(relay.addr);
+    config.hop = Some(hop(&relay, silence, None));
+    let client = BudClient::new(config).expect("client");
+    let stream = within("connect_tcp", client.connect_tcp(&target.destination()))
+        .await
+        .expect("connect_tcp");
+    let (mut send, mut recv) = stream.into_split();
+    for seed in 0..5 {
+        within("round", round(&mut send, &mut recv, seed)).await;
+    }
+    let server_side = server.connection(0).await;
+    tokio::time::sleep(millis(40)).await;
+    assert_eq!(client.hop_stats().unwrap().changes(), 0);
+    assert_eq!(server_side.stats().frame_tx.datagram, 0);
+
+    let dead = relay.block_current(Block::Both);
+    let other = 1 - dead;
+    // Longer than the 250 ms between two kicks of a connection.
+    relay.mute(other, millis(300));
+    server_side.force_key_update();
+    let (started, since) = (Instant::now(), relay.elapsed());
+    // What the library opened of the client's so far.
+    tokio::time::sleep(4 * DELAY).await;
+    let opened = format!("{:?}", server_side.stats().frame_rx);
+
+    let echo = tokio::spawn(async move {
+        round(&mut send, &mut recv, 9).await;
+        (send, recv)
+    });
+    // The answer to the client's second datagram on the other port.
+    let answered = |relay: &HopRelay| {
+        relay.log().iter().any(|seen| {
+            seen.at >= since && seen.way == Way::Down && seen.port == other && seen.forwarded
+        })
+    };
+    let waited = tokio::time::timeout(5 * silence, async {
+        while !answered(&relay) {
+            tokio::time::sleep(millis(2)).await;
+        }
+    })
+    .await;
+    // Nothing of the client reaches the server since that datagram: time for the
+    // server to have sent what it sends for it.
+    tokio::time::sleep(10 * DELAY).await;
+    let stats = server_side.stats();
+    if format!("{:?}", stats.frame_rx) != opened {
+        return false;
+    }
+    let seen = seen_since(&relay, since);
+    assert!(waited.is_ok(), "no answer on port {other}: {seen}");
+    // The first probe was lost with what followed it, and the second one was
+    // sent for a packet that moved no reply port.
+    let lost = relay
+        .log()
+        .iter()
+        .filter(|seen| {
+            seen.at >= since && seen.way == Way::Down && seen.port == other && !seen.forwarded
+        })
+        .count();
+    assert!(lost >= 1, "{seen}");
+    assert_eq!(stats.frame_tx.datagram, 2, "{seen}");
+    assert_eq!(server.listener.stats().reply_ports, u64::from(other != 0));
+
+    relay.unmute();
+    let (mut send, mut recv) = within("the echo", echo).await.expect("echo");
+    let resumed = started.elapsed();
+    assert!(resumed >= silence, "resumed after {resumed:?}");
+    assert!(resumed < 5 * silence, "resumed after {resumed:?}");
+    // The client left the dead port and stayed where it went.
+    let stats = client.hop_stats().unwrap();
+    assert_eq!(
+        (stats.silence + stats.unacked, stats.scheduled),
+        (1, 0),
+        "{stats:?}"
+    );
+    assert_eq!(relay.index_of(stats.current_port), other);
+
+    let since = relay.elapsed();
+    for seed in 10..30 {
+        within("round", round(&mut send, &mut recv, seed)).await;
+    }
+    assert_eq!(reply_ports_since(&relay, since), [other]);
+    assert_eq!(client.hop_stats().unwrap().changes(), 1);
+    assert_eq!(server_side.stats().frame_tx.datagram, 2);
+    assert_eq!(server.connection_count(), 1);
+    true
 }
 
 /// The first port answers into nothing: the client's first flight arrives, and the

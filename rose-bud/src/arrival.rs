@@ -93,7 +93,9 @@ impl<V: Copy> ArrivalTable<V> {
     /// Leaves `value` under `tag`, unless a note is there already: the first arrival
     /// of a packet is the one that counts, and a copy of the datagram that comes
     /// later, before the packet was decrypted, must not put its own port in place of
-    /// it. In a full bucket the note left longest ago goes.
+    /// it. In a full bucket the slots give way in turn, one for each note that
+    /// finds the bucket full: that is the note left longest ago as long as the
+    /// bucket stays full, and need not be once a slot was read and taken again.
     pub(crate) fn insert(&self, tag: &[u8; TAG_LEN], value: V, stamp: u16) {
         let (fingerprint, shard, bucket) = self.place(tag);
         let mut shard = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());

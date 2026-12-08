@@ -530,6 +530,9 @@ impl<D: Dialer + 'static> BudServer<D> {
         // carrying one direction. A probe goes after the packets the kick let out: its
         // acknowledgement tells this side what of its own was lost on the old port,
         // also when it has nothing more to send (section 15.2 of `PROTOCOL.md`).
+        // The same kick comes for a packet of the client that only the keys of
+        // before a key update of this side open (`crate::packet`): the probe is
+        // then the packet under the new keys that the client waits for.
         //
         // The reply table knows the client by its address. quinn follows a client
         // whose address changes without a word to the application; its controllers

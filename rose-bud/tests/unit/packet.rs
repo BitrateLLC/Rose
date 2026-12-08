@@ -767,6 +767,83 @@ fn bound_keys_know_a_packet_under_the_keys_before_an_own_update() {
     }
 }
 
+/// A server is kicked for a new packet that only the keys before its own update
+/// open, whatever port it came to: the peer has still not heard of the new keys,
+/// so the probe of the kick before did not reach it either. Nothing else that
+/// does not open kicks, and what opens the usual way kicks for a change of port
+/// only.
+#[test]
+fn a_packet_under_the_keys_before_an_own_update_kicks_a_server() {
+    use std::time::Duration;
+    for cipher in CIPHERS {
+        let replies = Arc::new(ReplyPorts::new(Duration::from_secs(60), 16));
+        let kick = Arc::new(PathKick::default());
+        let bound = Bound::new(Binding::Server {
+            replies: replies.clone(),
+            kick: kick.clone(),
+            began: "198.51.100.7:4000".parse().unwrap(),
+        });
+        let secrets = [[5u8; 32], next_secret(&[5u8; 32])];
+        let third = next_secret(&secrets[1]);
+        let send = BudPacketKey::new(cipher, &secrets[0]);
+        let stranger = BudPacketKey::new(cipher, &[9u8; 32]);
+        let mut keys = vec![
+            bound.data_key(cipher, &secrets[0]),
+            bound.data_key(cipher, &secrets[1]),
+        ];
+        // Every datagram comes to the port in use and leaves no note, as nearly
+        // every datagram does.
+        let opens = |local: &BudPacketKey, key: &dyn PacketKey, number: u64| -> bool {
+            let (header, mut payload) = sealed(local, number);
+            key.decrypt(number, &header, &mut payload).is_ok()
+        };
+
+        assert!(opens(&send, &*keys[0], 4));
+        assert!(!opens(&send, &*keys[1], 5));
+        assert!(!kick.open());
+
+        // The endpoint goes on to phase 1 by itself. A packet of before, a packet
+        // again and a stranger's are nothing.
+        keys.push(bound.data_key(cipher, &third));
+        assert!(!opens(&send, &*keys[2], 3));
+        assert!(!opens(&send, &*keys[2], 4));
+        assert!(!opens(&stranger, &*keys[2], 6));
+        assert!(!kick.open());
+        // The peer's next packet under the keys of phase 0 is.
+        assert!(!opens(&send, &*keys[2], 6));
+        assert!(kick.open());
+        assert_eq!(replies.arrivals_pending(), 0);
+        // One kick at a time: the next packet a moment later finds it given.
+        assert!(!opens(&send, &*keys[2], 7));
+        assert!(!kick.kick());
+    }
+
+    // A client has nobody to kick, and counts the packet as before.
+    use crate::hop::{Hop, HopConfig, random_below};
+    use crate::ports::PortSet;
+    let mut config = HopConfig::new(PortSet::parse("4001,4002").unwrap());
+    config.interval = None;
+    let hop = Hop::new(
+        "192.0.2.1:4001".parse().unwrap(),
+        config,
+        Arc::default(),
+        Arc::default(),
+        std::time::Instant::now(),
+        &mut random_below,
+    );
+    let shared = hop.shared().clone();
+    let bound = Bound::new(Binding::Client(shared.clone()));
+    let cipher = BudCipher::Aes128Gcm;
+    let secrets = [[5u8; 32], next_secret(&[5u8; 32])];
+    let send = BudPacketKey::new(cipher, &secrets[0]);
+    let _first = bound.data_key(cipher, &secrets[0]);
+    let _second = bound.data_key(cipher, &secrets[1]);
+    let third = bound.data_key(cipher, &next_secret(&secrets[1]));
+    let (header, mut payload) = sealed(&send, 1);
+    assert!(third.decrypt(1, &header, &mut payload).is_err());
+    assert!(!shared.kick().open());
+}
+
 /// The receive keys of a client with a port set: its current port has answered
 /// when a packet from there opened and was new.
 #[test]

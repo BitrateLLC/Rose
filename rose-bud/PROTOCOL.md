@@ -623,7 +623,16 @@ Server:
   longer (section 12). To such a library the packet is lost, and nothing is
   acknowledged for it: the packet under the new keys that the client waits for is
   the probe a server sends when it hears a client on another port (below), or
-  whatever else the server has to send.
+  whatever else the server has to send. That probe can be lost like any datagram,
+  and the library sends again only when its probe timer runs out, which has
+  backed off by then. So a server SHOULD send the probe for every such packet, on
+  whatever port it arrived, within the bound given below. Where the change of
+  port also changed the address the server sees the client at (a symmetric
+  address mapping, below), none of this reaches the client: a packet that is lost
+  to the library does not move it to the new address, and everything the server
+  sends still goes to the old address, from the port that address was heard on.
+  Such a connection ends with the idle timeout, unless the port it left carries
+  again.
 * A packet under (a) says which connection it belongs to and not where it came from:
   the addresses of a datagram are not under any key. So a server MUST NOT take such
   a packet for hearing an address when another connection, whose handshake
@@ -706,7 +715,10 @@ So both sides send at once, past the congestion window:
   packet of that connection, SHOULD at once send what that connection has to send
   (acknowledgements included), and a probe after it. The acknowledgement of that
   probe is what tells a server with nothing left to send that its last packets were
-  lost. No other connection is touched, and a first flight makes nobody send.
+  lost. No other connection is touched, and a first flight makes nobody send. A
+  packet that only the keys of before a key update open (above) makes a server
+  send in the same way, also when it came to the port the client is answered
+  from.
 
 Each of the two is bounded to a few datagrams (this implementation: 2 beyond what is
 in flight, at most once in 250 ms per connection), since somebody on the path can
@@ -839,8 +851,14 @@ than the amplification limit of section 8 allows.
   - a datagram that was held back while later ones went through, and sent on
     afterwards: its packet opens for the first time, with a number below theirs;
   - what somebody makes who has the server public key and nothing else: Initial
-    packets, which do not count apart from a verified first flight, and a copy of an
-    earlier datagram of such a flight, which comes under a number that is not new;
+    packets, which do not count apart from a verified first flight, and a datagram
+    of such a flight sent again as it was, which comes under an Initial packet
+    number that is not new. (Who has that key and saw the flight on the path can
+    do more, as said of Initial packets above: seal the same message 1 into an
+    Initial packet with a higher number. That is a first flight under (b) of
+    section 8.3, with an address that nothing verified. It moves nothing where a
+    connection whose handshake completed is known, and no packet with a short
+    header; what it does to a handshake that still runs is in the list below);
   - 0-RTT packets, which a server that lost its table of first flights accepts a
     second time (section 9);
   - a user of the server who writes another client's address on packets of his own
@@ -884,7 +902,9 @@ than the amplification limit of section 8 allows.
     like his own, and the address of a client whose handshake still runs: a first
     flight of his with that address on it has the server answer the client's flight
     from another port, until the client's Handshake packet or its next
-    retransmission arrives.
+    retransmission arrives. The client's own flight, sealed again under a higher
+    Initial packet number by somebody who has the server public key and saw it on
+    the path, does the same to that one handshake, for as long.
   - *A user of the server, for an address he was at first.* A user who stretches
     the probe timeouts of a connection of his as described above, and keeps
     writing an address on its packets, has a connection that stayed at that
@@ -1254,9 +1274,14 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   was asked opens the packet under it in a copy and takes the note of its arrival
   out as for any other. To the library the packet stays lost, so nothing answers
   it but what the server sends of its own: the probe of the proxy layer, section
-  15.2 (somebody who uses `BudListener` without that layer is not told that a
+  15.2, which every such packet asks for again, at most once in 250 ms, since the
+  one before may have been lost and the library's own probe timer has backed off
+  (somebody who uses `BudListener` without that layer is not told that a
   client changed port, and a server of his that has nothing in flight then stays
-  silent until it has something to send). The old key is let go with the first
+  silent until it has something to send). Nor does the library move to another
+  address for a packet it lost: a client behind a symmetric address mapping that
+  left a dead port in that time is heard at its new address and answered at the
+  old one (section 8.3). The old key is let go with the first
   packet the peer sends in a later phase. One key is kept: an endpoint that
   changes its keys a second time before the peer followed the first has left
   that peer behind. RFC 9001 section 6.1 forbids the second change; the library

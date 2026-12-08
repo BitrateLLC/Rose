@@ -100,6 +100,20 @@ struct State {
     kept: Vec<Kept>,
     hold: Option<Hold>,
     held: Vec<Kept>,
+    mute: Option<Mute>,
+}
+
+/// A port that carries nothing towards the client until the client was heard on
+/// it a second time, and from then on nothing more towards the server.
+struct Mute {
+    port: usize,
+    /// How long after the client's first datagram to the port the second one
+    /// comes at the earliest.
+    after: Duration,
+    /// When the first one came.
+    first: Option<Duration>,
+    /// The second one came.
+    again: bool,
 }
 
 struct Shared {
@@ -121,6 +135,14 @@ impl Shared {
             && !state.blocked[port].is_some_and(|block| block.covers(way))
             && !(way == Way::Down && self.nat == Nat::Restricted && !state.opened[port]);
         let at = self.started.elapsed();
+        if let Some(mute) = state.mute.as_mut().filter(|mute| mute.port == port) {
+            match (way, mute.first) {
+                (Way::Down, _) => forwarded &= mute.again,
+                (Way::Up, _) if mute.again => forwarded = false,
+                (Way::Up, None) => mute.first = Some(at),
+                (Way::Up, Some(first)) => mute.again = at - first >= mute.after,
+            }
+        }
         if forwarded {
             let kept = || Kept {
                 way,
@@ -379,6 +401,25 @@ impl HopRelay {
             left: count,
             pick: Box::new(pick),
         });
+    }
+
+    /// Drops what goes down on the port with index `port` from now on, until the
+    /// client sends to that port again `after` or more after its first datagram
+    /// there. That datagram goes up and what answers it comes down, but nothing
+    /// more goes up on the port until [`HopRelay::unmute`]: what the server made
+    /// of that one datagram can be looked at in peace.
+    pub fn mute(&self, port: usize, after: Duration) {
+        self.shared.state.lock().unwrap().mute = Some(Mute {
+            port,
+            after,
+            first: None,
+            again: false,
+        });
+    }
+
+    /// The port of [`HopRelay::mute`] carries everything again.
+    pub fn unmute(&self) {
+        self.shared.state.lock().unwrap().mute = None;
     }
 
     /// The datagrams held back so far.
