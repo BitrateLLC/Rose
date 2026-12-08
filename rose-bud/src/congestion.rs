@@ -806,12 +806,17 @@ impl PathKick {
 
     /// `datagrams` were sent.
     fn sent(&self, datagrams: u32) {
-        if self.open() {
-            let _ = self
-                .packets
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |packets| {
-                    Some(packets.saturating_sub(datagrams))
-                });
+        if !self.open() {
+            return;
+        }
+        let mut packets = self.left();
+        while let Err(now) = self.packets.compare_exchange_weak(
+            packets,
+            packets.saturating_sub(datagrams),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            packets = now;
         }
     }
 }
