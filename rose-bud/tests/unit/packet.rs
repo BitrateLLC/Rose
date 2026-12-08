@@ -237,6 +237,104 @@ fn chacha_header_protection_known_answer() {
     assert_eq!(key.mask(&sample)[..5], [0xae, 0xfe, 0xfe, 0x7d, 0x03]);
 }
 
+/// One block of ChaCha20 (RFC 8439 section 2.3), written out here so that the mask
+/// has something to be compared with that does not seek in a key stream.
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    fn quarter(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(16);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(12);
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(8);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(7);
+    }
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+    let mut initial = [0u32; 16];
+    initial[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+    for i in 0..8 {
+        initial[4 + i] = word(&key[4 * i..4 * i + 4]);
+    }
+    initial[12] = counter;
+    for i in 0..3 {
+        initial[13 + i] = word(&nonce[4 * i..4 * i + 4]);
+    }
+    let mut state = initial;
+    for _ in 0..10 {
+        quarter(&mut state, 0, 4, 8, 12);
+        quarter(&mut state, 1, 5, 9, 13);
+        quarter(&mut state, 2, 6, 10, 14);
+        quarter(&mut state, 3, 7, 11, 15);
+        quarter(&mut state, 0, 5, 10, 15);
+        quarter(&mut state, 1, 6, 11, 12);
+        quarter(&mut state, 2, 7, 8, 13);
+        quarter(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let sum = state[i].wrapping_add(initial[i]);
+        out[4 * i..4 * i + 4].copy_from_slice(&sum.to_le_bytes());
+    }
+    out
+}
+
+/// The block counter of the ChaCha20 header mask is taken from the packet: four bytes
+/// anybody chooses. Every value has to give the mask of that block, the last one
+/// (`0xffffffff`, the end of the key stream of a 32-bit counter) included, and none
+/// may overflow or panic.
+#[test]
+fn chacha_header_protection_at_the_ends_of_the_counter() {
+    let hp: [u8; 32] = crypto::random_array();
+    let key = BudHeaderKey {
+        cipher: HeaderCipher::ChaCha(hp),
+        pad_base: HP_SAMPLE_LEN,
+        pad_current: AtomicUsize::new(HP_SAMPLE_LEN),
+    };
+    let nonce: [u8; 12] = crypto::random_array();
+    for counter in [0u32, 1, 2, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+        let mut sample = [0u8; 16];
+        sample[..4].copy_from_slice(&counter.to_le_bytes());
+        sample[4..].copy_from_slice(&nonce);
+        let block = chacha20_block(&hp, counter, &nonce);
+        assert_eq!(key.mask(&sample), block[..16], "counter {counter:#x}");
+    }
+    assert_eq!(
+        key.mask(&[0xff; 16]),
+        chacha20_block(&hp, u32::MAX, &[0xff; 12])[..16]
+    );
+    // The reference agrees with RFC 9001 appendix A.5 as well.
+    let hp: [u8; 32] = [
+        0x25, 0xa2, 0x82, 0xb9, 0xe8, 0x2f, 0x06, 0xf2, 0x1f, 0x48, 0x89, 0x17, 0xa4, 0xfc, 0x8f,
+        0x1b, 0x73, 0x57, 0x36, 0x85, 0x60, 0x85, 0x97, 0xd0, 0xef, 0xcb, 0x07, 0x6b, 0x0a, 0xb7,
+        0xa7, 0xa4,
+    ];
+    let nonce = [
+        0x41, 0xf6, 0x90, 0x80, 0x57, 0x5d, 0x79, 0x99, 0xc2, 0x5a, 0x5b, 0xfb,
+    ];
+    let counter = u32::from_le_bytes([0x5e, 0x5c, 0xd5, 0x5c]);
+    assert_eq!(
+        chacha20_block(&hp, counter, &nonce)[..5],
+        [0xae, 0xfe, 0xfe, 0x7d, 0x03]
+    );
+
+    // A whole packet whose sample begins with `ff ff ff ff`, through the key as quinn
+    // uses it: protected, and opened again.
+    for first in [0xc3u8, 0x43] {
+        let (mut packet, pn_offset) = fake_packet(first, 20);
+        packet[pn_offset + 4..pn_offset + 8].fill(0xff);
+        let original = packet.clone();
+        let secret: [u8; HASH_LEN] = crypto::random_array();
+        let sender = BudHeaderKey::new(BudCipher::ChaCha20Poly1305, &secret, Padding::None);
+        let receiver = BudHeaderKey::new(BudCipher::ChaCha20Poly1305, &secret, Padding::None);
+        sender.encrypt(pn_offset, &mut packet);
+        assert_ne!(packet, original);
+        assert_eq!(packet[pn_offset + 4..pn_offset + 8], [0xff; 4]);
+        receiver.decrypt(pn_offset, &mut packet);
+        assert_eq!(packet, original);
+    }
+}
+
 #[test]
 fn padding_requests() {
     for cipher in CIPHERS {

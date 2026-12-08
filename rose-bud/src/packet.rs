@@ -11,8 +11,9 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit as BlockKeyInit};
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::AeadInOut;
 use bytes::BytesMut;
-use chacha20::ChaCha20;
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::cipher::{Block, KeyIvInit, StreamCipherCore};
+use chacha20::variants::Ietf;
+use chacha20::{ChaChaCore, R20};
 use chacha20poly1305::ChaCha20Poly1305;
 use quinn::crypto::{CryptoError, HeaderKey, KeyPair, Keys, PacketKey};
 use quinn_proto::Side;
@@ -284,12 +285,19 @@ impl BudHeaderKey {
             }
             HeaderCipher::ChaCha(key) => {
                 // RFC 9001 section 5.4.4: counter = sample[0..4] (little endian),
-                // nonce = sample[4..16].
+                // nonce = sample[4..16]. The block comes from the cipher core: the stream
+                // interface of the crate counts the key stream that is left and takes the
+                // last block of the 32-bit counter for its end, so that it panics for a
+                // sample that begins with `ff ff ff ff`, and those bytes are the peer's
+                // (or anybody's, before the packet is authenticated).
                 let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
                 let nonce: &[u8; 12] = sample[4..16].try_into().expect("12-byte nonce");
-                let mut cipher = ChaCha20::new(key.into(), nonce.into());
-                cipher.seek(u64::from(counter) * 64);
-                cipher.apply_keystream(&mut mask);
+                let mut core = ChaChaCore::<R20, Ietf>::new(key.into(), nonce.into());
+                core.set_block_pos(counter);
+                let mut block = Block::<ChaChaCore<R20, Ietf>>::default();
+                core.write_keystream_block(&mut block);
+                mask.copy_from_slice(&block[..16]);
+                block.zeroize();
             }
         }
         mask
