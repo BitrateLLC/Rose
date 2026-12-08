@@ -271,7 +271,7 @@ pub(crate) struct ServerShared {
     settings: ServerSettings,
     cid: CidAuthenticator,
     /// The key that message 1 of an unknown user id is opened under
-    /// ([`ServerHandshake::read`]): random, of this process alone, never sent or
+    /// ([`ServerHandshake::read`]): random, of this listener alone, never sent or
     /// shown. Nobody outside can seal anything under it.
     stand_in: Zeroizing<[u8; 32]>,
     counters: FilterCounters,

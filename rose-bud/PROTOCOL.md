@@ -154,9 +154,9 @@ long as it runs). It MUST NOT be a constant or anything else a sender can comput
 An AEAD implementation as a rule checks the tag first and decrypts only when the tag
 is right; under a stand-in key the sender knows, a `sealed1` made with that key would
 be decrypted for a `uid` nobody has and rejected at its tag for a `uid` somebody has,
-and the time of the decryption would tell the two apart again. The client's transport parameters MUST contain
-`initial_source_connection_id` with a zero-length value and MUST NOT contain
-parameters reserved for servers.
+and the time of the decryption would tell the two apart again. The client's
+transport parameters MUST contain `initial_source_connection_id` with a zero-length
+value and MUST NOT contain parameters reserved for servers.
 
 ### 4.3 Message 2 (server to client)
 
