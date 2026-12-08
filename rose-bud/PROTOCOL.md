@@ -1046,13 +1046,13 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
 
   Not covered is one connection of a server, and one that is held without a
   `BudClient` (`BudConnecting`, `BudConnection`), when it is closed by the library's
-  own `close`, by the library itself, or by dropping its last handle. The window of a server's
-  connections is opened for all connections of a listener at once, so it cannot be
-  opened for one. A server closes one connection in two places: one whose handshake
-  was not confirmed in time, and one that it cannot hand out because the accept
-  backlog is full, which it drops. Where the close of a server's connection is held
-  back, a client learns of it by the server's silence (section 5.6), or by its idle
-  timeout when it sends nothing.
+  own `close`, by the library itself, or by dropping its last handle. The window of
+  a server's connections is opened for all connections of a listener at once, so it
+  cannot be opened for one. A server closes one connection in two places: one whose
+  handshake was not confirmed in time, and one that it cannot hand out because the
+  accept backlog is full, which it drops. Where the close of a server's connection
+  is held back, a client learns of it by the server's silence (section 5.6), or by
+  its idle timeout when it sends nothing.
 
   The window is opened after the library has the connection as closed, so that
   nothing but that packet leaves past it. A listener closes its connections by a
