@@ -5,6 +5,8 @@ const NOW: u32 = 1_800_000_000;
 struct Fixture {
     server: ServerKeys,
     user: UserKey,
+    /// The server's stand-in for the key of a user nobody knows.
+    stand_in: [u8; 32],
 }
 
 impl Fixture {
@@ -12,6 +14,7 @@ impl Fixture {
         Self {
             server: ServerKeys::generate(),
             user: UserKey::generate(),
+            stand_in: crypto::random_array(),
         }
     }
 
@@ -29,7 +32,7 @@ impl Fixture {
 
     fn read(&self, message: &[u8]) -> Result<ServerHandshake> {
         let parsed = Message1::parse(message)?;
-        ServerHandshake::read(&self.server, &parsed, |uid| {
+        ServerHandshake::read(&self.server, &parsed, &self.stand_in, |uid| {
             (*uid == self.user.uid(&self.server.public_key())).then(|| self.user.clone())
         })
     }
@@ -260,14 +263,16 @@ fn wrong_keys_fail() {
     let parsed = Message1::parse(&message1).unwrap();
 
     // Unknown user id.
-    let unknown = ServerHandshake::read(&fixture.server, &parsed, |_| None);
+    let unknown = ServerHandshake::read(&fixture.server, &parsed, &fixture.stand_in, |_| None);
     assert!(matches!(unknown, Err(Error::UnknownUser)));
     // Known id, wrong key.
-    let wrong_key = ServerHandshake::read(&fixture.server, &parsed, |_| Some(UserKey::generate()));
+    let wrong_key = ServerHandshake::read(&fixture.server, &parsed, &fixture.stand_in, |_| {
+        Some(UserKey::generate())
+    });
     assert!(matches!(wrong_key, Err(Error::HandshakeAuth)));
     // The server sees the right id before it looks anything up.
     let mut seen = None;
-    let _ = ServerHandshake::read(&fixture.server, &parsed, |uid| {
+    let _ = ServerHandshake::read(&fixture.server, &parsed, &fixture.stand_in, |uid| {
         seen = Some(*uid);
         None
     });
@@ -281,7 +286,7 @@ fn wrong_keys_fail() {
     // Another server cannot even open the hint, and never calls the lookup.
     let other_server = ServerKeys::generate();
     let mut called = false;
-    let result = ServerHandshake::read(&other_server, &parsed, |_| {
+    let result = ServerHandshake::read(&other_server, &parsed, &fixture.stand_in, |_| {
         called = true;
         Some(fixture.user.clone())
     });
@@ -312,7 +317,7 @@ fn an_unknown_user_costs_what_a_wrong_key_costs() {
     let (_, message1) = fixture.start(0, b"payload");
     let parsed = Message1::parse(&message1).unwrap();
     let mut calls = 0;
-    let result = ServerHandshake::read(&fixture.server, &parsed, |_| {
+    let result = ServerHandshake::read(&fixture.server, &parsed, &fixture.stand_in, |_| {
         calls += 1;
         None
     });
@@ -325,18 +330,21 @@ fn an_unknown_user_costs_what_a_wrong_key_costs() {
         let mut bad = message1.clone();
         bad[i] ^= 0x01;
         let parsed = Message1::parse(&bad).unwrap();
-        let result = ServerHandshake::read(&fixture.server, &parsed, |_| None);
+        let result = ServerHandshake::read(&fixture.server, &parsed, &fixture.stand_in, |_| None);
         assert!(matches!(result, Err(Error::UnknownUser)), "byte {i}");
         // The known user with that damage is told apart from it only by the error.
         assert!(matches!(fixture.read(&bad), Err(Error::HandshakeAuth)));
     }
 
-    // The stand-in key is public (it is in this file). A message 1 made with it, for
-    // an id nobody has, opens under it and is refused all the same.
-    let nobody = UserKey::from_bytes(NO_USER_KEY);
+    // The stand-in key is the server's secret, and it has to be: the AEAD decrypts
+    // only what its tag passes, so a message 1 sealed under a key the sender knows
+    // would open for an id nobody has and not for one somebody has, and the time of
+    // the decryption would say which. The key of earlier versions, 32 zero bytes
+    // that everybody knew, was such a key.
+    let zero = UserKey::from_bytes([0u8; 32]);
     let (_, forged) = ClientHandshake::start(
         &fixture.server.public_key(),
-        &nobody,
+        &zero,
         0,
         NOW,
         b"payload",
@@ -344,12 +352,38 @@ fn an_unknown_user_costs_what_a_wrong_key_costs() {
     )
     .unwrap();
     let parsed = Message1::parse(&forged).unwrap();
-    let result = ServerHandshake::read(&fixture.server, &parsed, |_| None);
+    let read = |stand_in: &[u8; 32], user: Option<&UserKey>| {
+        ServerHandshake::read(&fixture.server, &parsed, stand_in, |_| user.cloned())
+    };
+    // Nobody has the id: unknown user.
+    assert!(matches!(
+        read(&fixture.stand_in, None),
+        Err(Error::UnknownUser)
+    ));
+    // The message is a good one for whoever has that key ...
+    assert!(read(&fixture.stand_in, Some(&zero)).is_ok());
+    // ... and it does not open under the stand-in key: the work an unknown id costs
+    // is that of this failure, the same as for any wrong key.
+    let as_user = UserKey::from_bytes(fixture.stand_in);
+    assert!(matches!(
+        read(&fixture.stand_in, Some(&as_user)),
+        Err(Error::HandshakeAuth)
+    ));
+
+    // A message 1 made with the stand-in key itself, which nobody outside the server
+    // can make, would open; it is nobody's all the same.
+    let (_, inside) = ClientHandshake::start(
+        &fixture.server.public_key(),
+        &as_user,
+        0,
+        NOW,
+        b"payload",
+        crypto::random_array(),
+    )
+    .unwrap();
+    let parsed = Message1::parse(&inside).unwrap();
+    let result = ServerHandshake::read(&fixture.server, &parsed, &fixture.stand_in, |_| None);
     assert!(matches!(result, Err(Error::UnknownUser)));
-    // Somebody who is given that very key as a user's is another matter, and nothing
-    // this function can help.
-    let result = ServerHandshake::read(&fixture.server, &parsed, |_| Some(nobody.clone()));
-    assert!(result.is_ok());
 }
 
 #[test]

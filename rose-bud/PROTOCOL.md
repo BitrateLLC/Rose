@@ -145,10 +145,16 @@ The length of `sealed1` MUST be between 16 and 1040 (a payload of at most 1024 b
 
 The server computes the same values with `DH(S_priv, e_c)`, opens `hint`, looks `UK` up
 by `uid`, and opens `sealed1`. A server that finds no user for `uid` MUST do the work
-it does for a user whose key is wrong, before it drops the message: `kdf3` with a fixed
-key in place of `UK` (this implementation: 32 zero bytes) and the attempt to open
-`sealed1`. Otherwise the time until the message is dropped tells whoever has `S_pub`
-whether a `uid` exists. The client's transport parameters MUST contain
+it does for a user whose key is wrong, before it drops the message: `kdf3` with a
+stand-in key in place of `UK`, and the attempt to open `sealed1`. Otherwise the time
+until the message is dropped tells whoever has `S_pub` whether a `uid` exists. The
+stand-in key MUST be a secret of the server that nobody outside can know: 32 random
+bytes (this implementation makes them when a listener starts and keeps them for as
+long as it runs). It MUST NOT be a constant or anything else a sender can compute.
+An AEAD implementation as a rule checks the tag first and decrypts only when the tag
+is right; under a stand-in key the sender knows, a `sealed1` made with that key would
+be decrypted for a `uid` nobody has and rejected at its tag for a `uid` somebody has,
+and the time of the decryption would tell the two apart again. The client's transport parameters MUST contain
 `initial_source_connection_id` with a zero-length value and MUST NOT contain
 parameters reserved for servers.
 
@@ -747,7 +753,8 @@ than the amplification limit of section 8 allows.
   somebody sends (it costs the server one X25519 each). The 16 bytes of section 3 keep
   out what is typed as a password; they do not make a guessable secret safe.
 * **Whether a user id exists** is not told by the time a first flight takes: for an
-  unknown `uid` a server does the work of a wrong key (section 4.2). The lookup itself
+  unknown `uid` a server does the work of a wrong key, under a key nobody outside
+  it knows (section 4.2). The lookup itself
   is a table lookup by 8 bytes that the sender needed `S_pub` to seal and that only
   the holder of `S_priv` reads.
 * **Identity hiding** rests on `S_priv` alone: with `S_priv`, recorded `hint`s reveal

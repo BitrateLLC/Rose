@@ -29,7 +29,8 @@ fn sample() -> (Sample, Box<Verified>) {
     )
     .unwrap();
     let parsed = Message1::parse(&message).unwrap();
-    let handshake = ServerHandshake::read(&server, &parsed, |_| Some(user.clone())).unwrap();
+    let handshake =
+        ServerHandshake::read(&server, &parsed, &[7u8; 32], |_| Some(user.clone())).unwrap();
     let ephemeral = parsed.ephemeral;
     let flight = Arc::new(Flight::new(
         Arc::new(BudUser::new("user", user)),

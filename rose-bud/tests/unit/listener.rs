@@ -42,6 +42,7 @@ fn fixture_waiting(
         ),
         settings,
         cid: CidAuthenticator::random(),
+        stand_in: Zeroizing::new(crypto::random_array()),
         counters: FilterCounters::default(),
         closed: AtomicBool::new(false),
     });
@@ -1720,8 +1721,10 @@ fn a_client_refuses_settings_that_are_too_long() {
         client.write_handshake(&mut message1);
         // A server that does not hold itself to the bound.
         let parsed = Message1::parse(&message1).unwrap();
-        let handshake =
-            ServerHandshake::read(&f.shared.keys, &parsed, |_| Some(f.user.clone())).unwrap();
+        let handshake = ServerHandshake::read(&f.shared.keys, &parsed, &f.shared.stand_in, |_| {
+            Some(f.user.clone())
+        })
+        .unwrap();
         let params = encoded(&server_params());
         let mut payload2 = vec![0u8];
         payload2.extend_from_slice(&(params.len() as u16).to_be_bytes());
@@ -2017,6 +2020,33 @@ fn too_many_waiting_flights_turn_new_ones_away() {
     assert!(!admit_at(&f, &flight(&f).1, later, wall));
     assert_eq!(f.shared.cache.pending(), 3);
     assert_eq!(f.shared.cache.len(), 7);
+}
+
+/// The key that stands in for an unknown user's is each listener's own, made when the
+/// listener is: not a constant, and not what another listener has. With it in the
+/// place of a user's key, a first flight sealed under the constant of earlier
+/// versions (32 zero bytes) for an id nobody has is one more that fails to open.
+#[tokio::test]
+async fn every_listener_has_a_stand_in_key_of_its_own() {
+    let bind = || {
+        let config = BudListenerConfig::new(
+            ServerKeys::generate(),
+            vec![BudUser::new("a", UserKey::generate())],
+        );
+        BudListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap()
+    };
+    let (one, other) = (bind(), bind());
+    assert_ne!(*one.shared.stand_in, [0u8; 32]);
+    assert_ne!(*other.shared.stand_in, [0u8; 32]);
+    assert_ne!(*one.shared.stand_in, *other.shared.stand_in);
+
+    let f = fixture();
+    let nobody = UserKey::from_bytes([0u8; 32]);
+    let dcid: [u8; 16] = crypto::random_array();
+    let message = message1(&f, &nobody, clock(), 0, &payload(b""));
+    assert!(!admit(&f, &first_flight(&f, &dcid, &message)));
+    assert_eq!(count(&f.shared.counters.unauthenticated), 1);
+    assert_eq!(f.shared.cache.len(), 0);
 }
 
 /// A listener lets twice its backlog of verified flights wait.

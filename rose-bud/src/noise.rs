@@ -29,10 +29,6 @@ const LABEL_FINISH_SERVER: &[u8] = b"bud fin s";
 /// Length of a finish tag: what each side sends as its Handshake-level CRYPTO data.
 pub(crate) const FINISH_LEN: usize = 16;
 
-/// What stands in for the key of a user nobody knows, so that a message 1 with an
-/// unknown user id costs what one with a known id and a wrong key costs.
-const NO_USER_KEY: [u8; 32] = [0u8; 32];
-
 /// Accepted clock difference between client and server, in seconds.
 pub const TIMESTAMP_WINDOW_SECS: u32 = 120;
 
@@ -103,9 +99,10 @@ impl Symmetric {
 
     /// `MixKeyAndHash` (the `psk` token): returns the fresh cipher key.
     fn mix_key_and_hash(&mut self, input: &[u8]) -> [u8; HASH_LEN] {
-        let (ck, temp_h, key) = crypto::kdf3(&self.ck, input);
+        let (ck, mut temp_h, key) = crypto::kdf3(&self.ck, input);
         self.ck = ck;
         self.mix_hash(&temp_h);
+        temp_h.zeroize();
         key
     }
 
@@ -339,9 +336,18 @@ impl ServerHandshake {
     /// `lookup` maps the user id from the hint to that user's key. This function does not
     /// check the timestamp window or replays; the caller does that before paying for the
     /// X25519 operation.
+    ///
+    /// `stand_in` is the key that takes the place of a user's when `lookup` finds
+    /// nobody, so that an unknown user id costs what a known one with a wrong key
+    /// costs. It has to be a secret of the server: random, and never told to anybody.
+    /// The AEAD checks the tag first and decrypts only when it is right, so under a
+    /// key the sender knows (a constant, say) a message 1 could be made that opens for
+    /// an id nobody has and fails for every id somebody has, and the time of the
+    /// decryption would tell the two apart again.
     pub(crate) fn read(
         server: &ServerKeys,
         message: &Message1<'_>,
+        stand_in: &[u8; 32],
         lookup: impl FnOnce(&[u8; UID_LEN]) -> Option<UserKey>,
     ) -> Result<Self> {
         let mut sym = Symmetric::new(server.public_bytes(), message.timestamp);
@@ -361,19 +367,18 @@ impl ServerHandshake {
         uid.copy_from_slice(&hint_plain[..UID_LEN]);
         let flags = u16::from_be_bytes([hint_plain[UID_LEN], hint_plain[UID_LEN + 1]]);
         // psk. For a user id nobody knows the same work is done with a key that opens
-        // nothing: what the answer to "is there such a user" costs must not depend on
-        // the answer, or whoever holds the server public key reads it off the time a
-        // server takes for a first flight.
+        // nothing the sender can make: what the answer to "is there such a user" costs
+        // must not depend on the answer, or whoever holds the server public key reads
+        // it off the time a server takes for a first flight.
         let user_key = lookup(&uid);
         let mut k2 = sym.mix_key_and_hash(match &user_key {
             Some(key) => key.as_bytes(),
-            None => &NO_USER_KEY,
+            None => stand_in,
         });
         let payload = crypto::open(&k2, &sym.h, message.sealed);
         k2.zeroize();
         if user_key.is_none() {
-            // Whatever the opening said: a message sealed under the stand-in key is
-            // nobody's.
+            // Whatever the opening said: nobody has this id.
             return Err(Error::UnknownUser);
         }
         let payload = payload.ok_or(Error::HandshakeAuth)?;

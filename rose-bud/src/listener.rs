@@ -5,6 +5,7 @@ use crate::config::{
     BUD_VERSION, BudTransport, MAX_CLIENT_HELLO, MAX_SERVER_SETTINGS, has_empty_initial_source_cid,
 };
 use crate::congestion::{AckWitness, ClosePass, PathKick};
+use crate::crypto;
 use crate::flight::{Flight, INITIAL_DCID_LEN, Record, ReplayCache, Seen, Verified};
 use crate::keys::{Deployment, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 use crate::mask::{Mask, Shape};
@@ -28,6 +29,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 /// Smallest UDP datagram that may start a connection (RFC 9000 section 14.1).
 const MIN_FIRST_DATAGRAM: usize = 1200;
@@ -268,6 +270,10 @@ pub(crate) struct ServerShared {
     users: RwLock<UserTable>,
     settings: ServerSettings,
     cid: CidAuthenticator,
+    /// The key that message 1 of an unknown user id is opened under
+    /// ([`ServerHandshake::read`]): random, of this process alone, never sent or
+    /// shown. Nobody outside can seal anything under it.
+    stand_in: Zeroizing<[u8; 32]>,
     counters: FilterCounters,
     /// Set when the listener is closed or dropped: nothing that could start a connection
     /// is passed to quinn any more, because a closed quinn endpoint refuses new
@@ -360,7 +366,7 @@ impl ServerShared {
 
         // 5. X25519, hint, user key.
         let mut user = None;
-        let handshake = ServerHandshake::read(&self.keys, &message, |uid| {
+        let handshake = ServerHandshake::read(&self.keys, &message, &self.stand_in, |uid| {
             user = self.lookup_user(uid);
             user.as_ref().map(|u| u.key.clone())
         });
@@ -726,6 +732,7 @@ impl BudListener {
             users: RwLock::new(users),
             settings: config.settings,
             cid: cid.clone(),
+            stand_in: Zeroizing::new(crypto::random_array()),
             counters: FilterCounters::default(),
             closed: AtomicBool::new(false),
         });
