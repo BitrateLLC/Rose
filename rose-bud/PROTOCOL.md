@@ -620,7 +620,10 @@ Server:
   leaves it under the old keys, and has to be heard at the port it goes to for that
   packet ever to reach it. An endpoint MUST count such a packet, new by its number
   like any other, also when its QUIC library opens packets under those keys no
-  longer (section 12).
+  longer (section 12). To such a library the packet is lost, and nothing is
+  acknowledged for it: the packet under the new keys that the client waits for is
+  the probe a server sends when it hears a client on another port (below), or
+  whatever else the server has to send.
 * A packet under (a) says which connection it belongs to and not where it came from:
   the addresses of a datagram are not under any key. So a server MUST NOT take such
   a packet for hearing an address when another connection, whose handshake
@@ -1249,8 +1252,15 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   use, which does not open it; the receive keys keep the key of a phase they
   were taken on from before the peer was heard in a later one, and the key that
   was asked opens the packet under it in a copy and takes the note of its arrival
-  out as for any other. To the library the packet stays lost. The old key is let
-  go with the first packet the peer sends in a later phase. Nearly every datagram leaves no note: a server
+  out as for any other. To the library the packet stays lost, so nothing answers
+  it but what the server sends of its own: the probe of the proxy layer, section
+  15.2 (somebody who uses `BudListener` without that layer is not told that a
+  client changed port, and a server of his that has nothing in flight then stays
+  silent until it has something to send). The old key is let go with the first
+  packet the peer sends in a later phase. One key is kept: an endpoint that
+  changes its keys a second time before the peer followed the first (the library
+  does not; an application can ask for it with `force_key_update`) has left that
+  peer behind, as in any QUIC. Nearly every datagram leaves no note: a server
   asks for one only when the address is not known on that socket already or was
   not heard there in this second, a client only while its current port has not
   answered since it last sent. A listener on one port and a client without a port

@@ -661,6 +661,9 @@ impl BoundKey {
     /// its datagram arrived is known all the same, and the client that leaves a
     /// dead port in that silence has to be answered at the port it went to: there
     /// the first packet under the new keys reaches it, and it changes its own.
+    /// quinn acknowledges nothing for a packet it lost; that first packet is what
+    /// the server sends of its own, such as the probe of the proxy layer for a
+    /// client that changed port (`crate::server`).
     /// So the packet is opened here, in a copy, under the key of two phases ago
     /// that [`Phases`] kept, and counts like one that this key opened.
     fn missed(&self, packet: u64, header: &[u8], payload: &[u8], tag: Option<[u8; TAG_LEN]>) {

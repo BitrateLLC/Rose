@@ -631,58 +631,82 @@ async fn ports_change_after_a_key_update_as_before() {
 /// 1-RTT keys, so the client hears nothing of the change and goes on to another
 /// port with packets under the keys before. quinn-proto 0.11.19 has dropped those
 /// keys on the server by then, with the 0-RTT keys and on their timer, and opens
-/// none of the client's packets; the server follows the client all the same, and
-/// its answer under the new keys is what the client changes its own keys on.
+/// none of the client's packets. The server hears the client at its new port all
+/// the same, and its probe (section 15.2 of `PROTOCOL.md`), under the new keys,
+/// is what the client changes its own keys on.
+///
+/// Through the proxy layer, which sends that probe: to quinn the client's packets
+/// are lost, so a server that has nothing of its own in flight sends nothing by
+/// itself. The pause before the port dies is for the client's acknowledgements to
+/// arrive; it is shorter than the three probe timeouts after which the server
+/// would drop its 0-RTT keys with nothing else, and keep the keys of before the
+/// change as it should.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_port_is_left_while_the_server_changes_its_keys() {
-    let silence = Duration::from_secs(1);
-    let server = EchoServer::start_ports(4, |_| {});
-    let relay = HopRelay::start(server.ports.clone(), Nat::Plain, DELAY).await;
-    let mut config = server.client_config(relay.addr);
-    config.hop = Some(hop(&relay, silence, None));
-    let client = connect(config).await;
-    let server_side = server.connection(0);
-    let data = pattern(2000, 12);
-    for _ in 0..5 {
-        assert_eq!(echo(&client.connection, &data).await, data);
+    async fn round(send: &mut BudSendStream, recv: &mut BudRecvStream, seed: u8) {
+        let data = pattern(3000, seed);
+        send.write_all(&data).await.expect("write");
+        let mut back = vec![0u8; data.len()];
+        recv.read_exact(&mut back).await.expect("read");
+        assert_eq!(back, data);
     }
+
+    let silence = Duration::from_secs(1);
+    let server = ProxyServer::start_ports(4, |_| {}).await;
+    let relay = HopRelay::start(server.ports.clone(), Nat::Plain, DELAY).await;
+    let target = TcpTarget::start(TargetMode::Echo).await;
+    let mut config = server.client_config_via(relay.addr);
+    config.hop = Some(hop(&relay, silence, None));
+    let client = BudClient::new(config).expect("client");
+    let stream = within("connect_tcp", client.connect_tcp(&target.destination()))
+        .await
+        .expect("connect_tcp");
+    let (mut send, mut recv) = stream.into_split();
+    for seed in 0..5 {
+        within("round", round(&mut send, &mut recv, seed)).await;
+    }
+    let server_side = server.connection(0).await;
+    tokio::time::sleep(millis(40)).await;
+    assert_eq!(client.hop_stats().unwrap().changes(), 0);
+    assert_eq!(server_side.stats().frame_tx.datagram, 0);
 
     let dead = relay.block_current(Block::Both);
     server_side.force_key_update();
     let (started, since) = (Instant::now(), relay.elapsed());
-    let echoed = tokio::time::timeout(15 * silence, echo(&client.connection, &data)).await;
-    let Ok(echoed) = echoed else {
+    let echoed = tokio::time::timeout(15 * silence, round(&mut send, &mut recv, 9)).await;
+    if echoed.is_err() {
         panic!(
-            "no echo; port {dead} is dead; client {:?}, closed {:?}; server {:?}; relay {}",
+            "no echo; port {dead} is dead; client {:?}; server {:?}, {:?}; relay {}",
             client.hop_stats(),
-            client.connection.close_reason(),
             server.listener.stats(),
+            server_side.stats().frame_tx,
             seen_since(&relay, since),
         );
-    };
-    assert_eq!(echoed, data);
+    }
     let resumed = started.elapsed();
     assert!(resumed >= silence, "resumed after {resumed:?}");
     assert!(resumed < 5 * silence, "resumed after {resumed:?}");
     let stats = client.hop_stats().unwrap();
+    // Left once, by whichever of the two rules was first; and the server sent its
+    // probe, the one DATAGRAM frame of a connection that relays a TCP stream.
     assert_eq!(
-        (stats.silence, stats.unacked, stats.scheduled),
-        (1, 0, 0),
+        (stats.silence + stats.unacked, stats.scheduled),
+        (1, 0),
         "{stats:?}"
     );
+    assert_eq!(server_side.stats().frame_tx.datagram, 1);
     let now = relay.index_of(stats.current_port);
     assert_ne!(now, dead);
 
     // Both sides are under the new keys, and the server answers from the port
     // the client went to.
     let since = relay.elapsed();
-    for _ in 0..20 {
-        assert_eq!(echo(&client.connection, &data).await, data);
+    for seed in 10..30 {
+        within("round", round(&mut send, &mut recv, seed)).await;
     }
     assert_eq!(reply_ports_since(&relay, since), [now]);
     assert_eq!(client.hop_stats().unwrap().changes(), 1);
-    assert_eq!(server.accepted().len(), 1);
-    assert!(client.connection.close_reason().is_none());
+    assert_eq!(server.connection_count(), 1);
 }
 
 /// The first port answers into nothing: the client's first flight arrives, and the
