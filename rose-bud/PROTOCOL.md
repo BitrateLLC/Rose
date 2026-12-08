@@ -1258,9 +1258,11 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   client changed port, and a server of his that has nothing in flight then stays
   silent until it has something to send). The old key is let go with the first
   packet the peer sends in a later phase. One key is kept: an endpoint that
-  changes its keys a second time before the peer followed the first (the library
-  does not; an application can ask for it with `force_key_update`) has left that
-  peer behind, as in any QUIC. Nearly every datagram leaves no note: a server
+  changes its keys a second time before the peer followed the first has left
+  that peer behind. RFC 9001 section 6.1 forbids the second change; the library
+  makes none by itself, but lets an application's `force_key_update` through,
+  since it knows an update is under way only by the keys it kept, which the same
+  timer drops. Nearly every datagram leaves no note: a server
   asks for one only when the address is not known on that socket already or was
   not heard there in this second, a client only while its current port has not
   answered since it last sent. A listener on one port and a client without a port
