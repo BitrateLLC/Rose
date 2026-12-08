@@ -646,6 +646,127 @@ fn bound_keys_move_the_reply_port_for_new_packets_only() {
     }
 }
 
+/// Nothing is decrypted before the tag was compared: what did not open is as it
+/// arrived, and can be given to another key.
+#[test]
+fn a_packet_that_does_not_open_is_left_as_it_was() {
+    for cipher in CIPHERS {
+        let (right, wrong) = (
+            BudPacketKey::new(cipher, &[5u8; 32]),
+            BudPacketKey::new(cipher, &[6u8; 32]),
+        );
+        let (header, mut payload) = sealed(&right, 7);
+        let arrived = payload.clone();
+        assert!(wrong.decrypt(7, &header, &mut payload).is_err());
+        assert!(right.decrypt(8, &header, &mut payload).is_err());
+        assert_eq!(payload, arrived);
+        assert!(right.decrypt(7, &header, &mut payload).is_ok());
+        assert_eq!(&payload[..], b"frames of a packet");
+    }
+}
+
+/// An endpoint changed its 1-RTT keys, and the peer, who has not heard of it,
+/// sends under the keys before. quinn gives such a packet to the key of the next
+/// phase once it dropped the old keys: it does not open there, and where it
+/// arrived counts all the same, until the peer was heard in the new phase.
+#[test]
+fn bound_keys_know_a_packet_under_the_keys_before_an_own_update() {
+    use std::time::Duration;
+    for cipher in CIPHERS {
+        let replies = Arc::new(ReplyPorts::new(Duration::from_secs(60), 16));
+        let kick = Arc::new(PathKick::default());
+        let client: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let bound = Bound::new(Binding::Server {
+            replies: replies.clone(),
+            kick: kick.clone(),
+            began: client,
+        });
+        // The secrets of four key phases, and the keys as quinn asks for them:
+        // those of a phase when the phase before it begins.
+        let mut secrets = vec![[5u8; 32]];
+        for phase in 1..4 {
+            secrets.push(next_secret(&secrets[phase - 1]));
+        }
+        let send: Vec<BudPacketKey> = secrets
+            .iter()
+            .map(|secret| BudPacketKey::new(cipher, secret))
+            .collect();
+        let stranger = BudPacketKey::new(cipher, &[9u8; 32]);
+        let mut keys = vec![
+            bound.data_key(cipher, &secrets[0]),
+            bound.data_key(cipher, &secrets[1]),
+        ];
+        let arrives =
+            |local: &BudPacketKey, key: &dyn PacketKey, number: u64, index: usize| -> bool {
+                let (header, mut payload) = sealed(local, number);
+                replies.arrived(&tag_of(&payload), index, client, 0);
+                key.decrypt(number, &header, &mut payload).is_ok()
+            };
+
+        assert!(arrives(&send[0], &*keys[0], 4, 1));
+        assert_eq!((replies.get(client), replies.arrivals_pending()), (1, 0));
+        // Before any change of keys there are no keys before: what the key of
+        // the next phase does not open is nothing, whoever made it.
+        assert!(!arrives(&send[0], &*keys[1], 5, 2));
+        assert!(!arrives(&stranger, &*keys[1], 6, 2));
+        assert_eq!((replies.get(client), replies.arrivals_pending()), (1, 2));
+
+        assert!(!bound.keeps_a_key());
+
+        // The endpoint goes on to phase 1 by itself.
+        keys.push(bound.data_key(cipher, &secrets[2]));
+        assert!(bound.keeps_a_key());
+        // The peer's packet under the keys of phase 0, with the keys of phase 0
+        // gone, does not open and moves the reply port; the note of its arrival
+        // went with it.
+        assert!(!arrives(&send[0], &*keys[2], 7, 3));
+        assert_eq!((replies.get(client), replies.arrivals_pending()), (3, 2));
+        // Not the same packet again, not one that was held back, and nothing
+        // that the old keys do not open either.
+        assert!(!arrives(&send[0], &*keys[2], 7, 2));
+        assert!(!arrives(&send[0], &*keys[2], 6, 2));
+        assert!(!arrives(&stranger, &*keys[2], 8, 2));
+        assert!(!arrives(&send[3], &*keys[2], 9, 2));
+        assert_eq!((replies.get(client), replies.arrivals_pending()), (3, 4));
+        // What a key opens itself counts on from there.
+        assert!(arrives(&send[0], &*keys[0], 7, 2));
+        assert!(arrives(&send[0], &*keys[0], 8, 2));
+        assert_eq!(replies.get(client), 2);
+        assert!(!arrives(&send[0], &*keys[2], 9, 1));
+        assert_eq!(replies.get(client), 1);
+
+        // The peer follows: from its first packet in phase 1 on, one under the
+        // keys of phase 0 is what it is to quinn, lost.
+        assert!(arrives(&send[1], &*keys[1], 10, 2));
+        assert_eq!(replies.get(client), 2);
+        assert!(!bound.keeps_a_key());
+        let pending = replies.arrivals_pending();
+        assert!(!arrives(&send[0], &*keys[2], 11, 3));
+        assert_eq!(
+            (replies.get(client), replies.arrivals_pending()),
+            (2, pending + 1)
+        );
+
+        // The same again one phase on: the endpoint goes to phase 2 by itself,
+        // and the peer is in phase 1 still.
+        keys.push(bound.data_key(cipher, &secrets[3]));
+        assert!(!arrives(&send[0], &*keys[3], 12, 3));
+        assert_eq!(replies.get(client), 2);
+        assert!(!arrives(&send[1], &*keys[3], 13, 3));
+        assert_eq!(replies.get(client), 3);
+        assert!(arrives(&send[2], &*keys[2], 14, 1));
+        assert!(!arrives(&send[1], &*keys[3], 15, 2));
+        assert_eq!(replies.get(client), 1);
+        assert_eq!(replies.withheld(), 0);
+
+        // A change of keys that the peer began leaves nothing to keep: its
+        // packet in phase 3 opened before the keys of phase 4 are asked for.
+        assert!(arrives(&send[3], &*keys[3], 16, 2));
+        let _phase_4 = bound.data_key(cipher, &next_secret(&secrets[3]));
+        assert!(!bound.keeps_a_key());
+    }
+}
+
 /// The receive keys of a client with a port set: its current port has answered
 /// when a packet from there opened and was new.
 #[test]
@@ -716,5 +837,16 @@ fn bound_keys_take_new_packets_for_the_answer_of_a_port() {
     assert!(arrives(&send_hs, &*handshake, 7, 4002));
     assert!(!shared.answered(4002));
     assert!(arrives(&send_data, &*data, 4, 4002));
+    assert!(shared.answered(4002));
+    looks();
+
+    // The client changed its keys by itself, and the server answers under the
+    // keys before: an answer, also when only the key of the next phase is asked.
+    let _phase_1 = bound.data_key(cipher, &next_secret(&data_secret));
+    let phase_2 = bound.data_key(cipher, &next_secret(&next_secret(&data_secret)));
+    assert!(!arrives(&stranger, &*phase_2, 5, 4002));
+    assert!(!arrives(&send_data, &*phase_2, 4, 4002));
+    assert!(!shared.answered(4002));
+    assert!(!arrives(&send_data, &*phase_2, 5, 4002));
     assert!(shared.answered(4002));
 }

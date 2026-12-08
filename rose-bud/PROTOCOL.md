@@ -612,6 +612,15 @@ Server:
   other Initial packet counts, and no 0-RTT packet. When datagrams with the same
   packet arrive on several ports before the packet was opened, the port of the first
   one counts.
+* The keys of a connection, in (a) and in the datagram rule of a client below,
+  include the 1-RTT keys an endpoint used before it last changed them of its own
+  accord, until it opened a packet under the new ones. The peer hears of the change
+  with the first packet under the new keys that reaches it, and sends under the old
+  ones until then: when the port in use carries nothing in that time, a client
+  leaves it under the old keys, and has to be heard at the port it goes to for that
+  packet ever to reach it. An endpoint MUST count such a packet, new by its number
+  like any other, also when its QUIC library opens packets under those keys no
+  longer (section 12).
 * A packet under (a) says which connection it belongs to and not where it came from:
   the addresses of a datagram are not under any key. So a server MUST NOT take such
   a packet for hearing an address when another connection, whose handshake
@@ -896,6 +905,9 @@ than the amplification limit of section 8 allows.
     costs a keyed hash and a short lock on one sixty-fourth of the table, and the
     table is looked through every 2 seconds; whoever keeps such datagrams coming
     (with a connection id read from the path, or his own) keeps that cost up.
+    Between a key update of an endpoint and the first packet of its peer under
+    the new keys, a packet that the keys do not open can be tried under the keys
+    of before as well: twice the work for such a packet, for that time.
   The acknowledgement rule rests on authenticated packets as before.
 * **Port sets: the table of reply ports can be filled.** A user of the server can
   write any source address on the packets of a connection of his own and on first
@@ -1225,7 +1237,20 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   touch), and the receive keys of those two packet number spaces, also the ones
   `next_1rtt_keys` makes, take the note out when a packet opened. They count packet
   numbers themselves: the library looks for a duplicate after it decrypted
-  (`Connection::handle_packet`). Nearly every datagram leaves no note: a server
+  (`Connection::handle_packet`). And they open what the library does not, in one
+  case. After a key update of its own the library keeps the keys of before until
+  the peer acknowledged the update, but it drops them with the 0-RTT keys of a
+  server, on one timer (`Timer::KeyDiscard`), which every 1-RTT packet that arrives
+  sets anew while the 0-RTT keys are there and which runs out three probe timeouts
+  after the last of them: a server whose first key update (the library makes it
+  after 10 to 1000 packets sent) falls into a silence of its client opens none of
+  the client's packets from then on, until the client heard of the update. The
+  library gives such a packet to the receive key of the key phase after the one in
+  use, which does not open it; the receive keys keep the key of a phase they
+  were taken on from before the peer was heard in a later one, and the key that
+  was asked opens the packet under it in a copy and takes the note of its arrival
+  out as for any other. To the library the packet stays lost. The old key is let
+  go with the first packet the peer sends in a later phase. Nearly every datagram leaves no note: a server
   asks for one only when the address is not known on that socket already or was
   not heard there in this second, a client only while its current port has not
   answered since it last sent. A listener on one port and a client without a port

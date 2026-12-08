@@ -21,8 +21,8 @@ use chacha20poly1305::ChaCha20Poly1305;
 use quinn::crypto::{CryptoError, HeaderKey, KeyPair, Keys, PacketKey};
 use quinn_proto::Side;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
 
 const LABEL_KEY: &[u8] = b"bud key";
@@ -501,6 +501,49 @@ pub(crate) struct Bound {
     /// One more than the highest packet number authenticated in the 1-RTT space,
     /// whatever the key phase; 0: none yet.
     data_next: Arc<AtomicU64>,
+    data_phases: Arc<Phases>,
+    made: Mutex<Made>,
+}
+
+/// The 1-RTT receive keys [`Bound::data_key`] made so far.
+#[derive(Default)]
+struct Made {
+    /// How many: the number of the key phase of the next one.
+    count: u64,
+    /// The last one, and the one before it.
+    last: [Option<Arc<BudPacketKey>>; 2],
+}
+
+/// Where the two ends of a connection are in the key phases of the 1-RTT space,
+/// as its receive keys see it.
+#[derive(Default)]
+struct Phases {
+    /// One more than the number of the latest key phase a packet of the peer
+    /// opened in; 0: in none yet.
+    heard: AtomicU64,
+    /// The receive key of a phase this endpoint went on from before the peer was
+    /// heard in a later one, with the number of that phase: the peer may still
+    /// send under it ([`BoundKey::missed`]). Let go once the peer is heard in a
+    /// later phase.
+    left: Mutex<Option<(u64, Arc<BudPacketKey>)>>,
+    /// Whether `left` holds a key.
+    has_left: AtomicBool,
+}
+
+impl Phases {
+    /// A packet of the peer opened in phase `phase`.
+    fn heard_in(&self, phase: u64) {
+        if self.heard.load(Ordering::Relaxed) > phase {
+            return;
+        }
+        // The first packet of a phase: once per key update.
+        self.heard.fetch_max(phase + 1, Ordering::Relaxed);
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        if left.as_ref().is_some_and(|(before, _)| *before < phase) {
+            *left = None;
+            self.has_left.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Bound {
@@ -508,7 +551,15 @@ impl Bound {
         Self {
             binding,
             data_next: Arc::default(),
+            data_phases: Arc::default(),
+            made: Mutex::default(),
         }
+    }
+
+    /// Whether the key of a phase this endpoint went on from is kept.
+    #[cfg(test)]
+    pub(crate) fn keeps_a_key(&self) -> bool {
+        self.data_phases.has_left.load(Ordering::Relaxed)
     }
 
     /// The receive key of the Handshake space for `secret`; `seen` as for
@@ -520,33 +571,59 @@ impl Bound {
         seen: Arc<AtomicBool>,
     ) -> Box<dyn PacketKey> {
         Box::new(BoundKey {
-            inner: BudPacketKey::new(cipher, secret),
+            inner: Arc::new(BudPacketKey::new(cipher, secret)),
             seen: Some(seen),
             next: Arc::default(),
             later: Some(self.data_next.clone()),
             binding: self.binding.clone(),
+            phase: 0,
+            phases: Arc::default(),
         })
     }
 
-    /// A receive key of the 1-RTT space for `secret`.
+    /// The receive key of the next key phase of the 1-RTT space, for `secret`: the
+    /// keys are asked for in the order of their phases, the one of a phase when
+    /// the phase before it begins.
     pub(crate) fn data_key(
         &self,
         cipher: BudCipher,
         secret: &[u8; HASH_LEN],
     ) -> Box<dyn PacketKey> {
+        let inner = Arc::new(BudPacketKey::new(cipher, secret));
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let phase = made.count;
+        made.count += 1;
+        let [last, before] = std::mem::take(&mut made.last);
+        made.last = [Some(inner.clone()), last];
+        // The keys of phase `n` are asked for when phase `n - 1` begins, and
+        // phase `n - 2` ends. When that is not the peer's doing (it was not heard
+        // in phase `n - 1` yet), the key of phase `n - 2` is kept.
+        if let Some(before) = before
+            && self.data_phases.heard.load(Ordering::Relaxed) < phase
+        {
+            let mut left = self
+                .data_phases
+                .left
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *left = Some((phase - 2, before));
+            self.data_phases.has_left.store(true, Ordering::Relaxed);
+        }
         Box::new(BoundKey {
-            inner: BudPacketKey::new(cipher, secret),
+            inner,
             seen: None,
             next: self.data_next.clone(),
             later: None,
             binding: self.binding.clone(),
+            phase,
+            phases: self.data_phases.clone(),
         })
     }
 }
 
 /// A receive key that tells a [`Binding`] of every packet it authenticates.
 struct BoundKey {
-    inner: BudPacketKey,
+    inner: Arc<BudPacketKey>,
     /// Handshake key: set by the first packet, as [`WitnessKey`] does.
     seen: Option<Arc<AtomicBool>>,
     /// One more than the highest packet number this key's packet number space has
@@ -555,6 +632,60 @@ struct BoundKey {
     /// Handshake key: `next` of the 1-RTT space.
     later: Option<Arc<AtomicU64>>,
     binding: Binding,
+    /// 1-RTT key: the number of its key phase.
+    phase: u64,
+    /// 1-RTT key: what the keys of the space know of the key phases.
+    phases: Arc<Phases>,
+}
+
+impl BoundKey {
+    /// A packet did not open under this key. Nearly always that is all: one load.
+    ///
+    /// Not so while this endpoint has changed its 1-RTT keys of its own accord and
+    /// no packet of the peer under the new keys has arrived. The peer, who may
+    /// not have heard of the change, goes on sending under the keys before, and
+    /// quinn is meant to open such packets with the keys it kept for that. But
+    /// quinn-proto 0.11.19 drops those on the timer that drops the 0-RTT keys of
+    /// a server (`Timer::KeyDiscard`, set anew by every 1-RTT packet as long as
+    /// the 0-RTT keys are there, and due three probe timeouts after the last of
+    /// them), whether or not the peer acknowledged the change: a server whose
+    /// first change of keys (after 10 to 1000 packets it sent) falls into a
+    /// silence of its client opens none of the client's packets from then on,
+    /// until the client has heard a packet under the new keys. quinn gives such a
+    /// packet, whose key phase bit is not that of the keys in use, to the key of
+    /// the phase after them: this one, and the keys the packet is under are those
+    /// of two phases before this one.
+    ///
+    /// For quinn the packet is lost, and stays lost (it cannot be handed over as
+    /// opened: quinn would take it for a change of keys by the peer). But where
+    /// its datagram arrived is known all the same, and the client that leaves a
+    /// dead port in that silence has to be answered at the port it went to: there
+    /// the first packet under the new keys reaches it, and it changes its own.
+    /// So the packet is opened here, in a copy, under the key of two phases ago
+    /// that [`Phases`] kept, and counts like one that this key opened.
+    fn missed(&self, packet: u64, header: &[u8], payload: &[u8], tag: Option<[u8; TAG_LEN]>) {
+        if !self.phases.has_left.load(Ordering::Relaxed) {
+            return;
+        }
+        let before = self
+            .phases
+            .left
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(phase, _)| phase + 2 == self.phase)
+            .map(|(_, key)| key.clone());
+        let (Some(before), Some(tag)) = (before, tag) else {
+            return;
+        };
+        let mut copy = payload.to_vec();
+        if before.open(packet, header, &mut copy).is_ok() {
+            let above = packet.saturating_add(1);
+            let fresh = self.next.fetch_max(above, Ordering::Relaxed) < above;
+            self.binding.authenticated(&tag, fresh, false);
+        }
+        copy.zeroize();
+    }
 }
 
 impl PacketKey for BoundKey {
@@ -583,9 +714,18 @@ impl PacketKey for BoundKey {
         // changed the first byte and the packet number, which lie at least twenty
         // bytes before the end, and opening the packet cuts the tag off.
         let tag = payload.last_chunk::<TAG_LEN>().copied();
-        self.inner.decrypt(packet, header, payload)?;
+        if let Err(error) = self.inner.decrypt(packet, header, payload) {
+            // The bytes are as they arrived: the tag is compared before anything
+            // is decrypted.
+            self.missed(packet, header, payload, tag);
+            return Err(error);
+        }
         if let Some(seen) = &self.seen {
             seen.store(true, Ordering::Release);
+        }
+        // A 1-RTT key: the peer is in this key phase, or was.
+        if self.later.is_none() {
+            self.phases.heard_in(self.phase);
         }
         let above = packet.saturating_add(1);
         let fresh = self.next.fetch_max(above, Ordering::Relaxed) < above

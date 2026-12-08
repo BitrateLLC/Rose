@@ -627,6 +627,64 @@ async fn ports_change_after_a_key_update_as_before() {
     assert_eq!(server.accepted().len(), 1);
 }
 
+/// The port in use stops carrying anything in the moment the server changes its
+/// 1-RTT keys, so the client hears nothing of the change and goes on to another
+/// port with packets under the keys before. quinn-proto 0.11.19 has dropped those
+/// keys on the server by then, with the 0-RTT keys and on their timer, and opens
+/// none of the client's packets; the server follows the client all the same, and
+/// its answer under the new keys is what the client changes its own keys on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_port_is_left_while_the_server_changes_its_keys() {
+    let silence = Duration::from_secs(1);
+    let server = EchoServer::start_ports(4, |_| {});
+    let relay = HopRelay::start(server.ports.clone(), Nat::Plain, DELAY).await;
+    let mut config = server.client_config(relay.addr);
+    config.hop = Some(hop(&relay, silence, None));
+    let client = connect(config).await;
+    let server_side = server.connection(0);
+    let data = pattern(2000, 12);
+    for _ in 0..5 {
+        assert_eq!(echo(&client.connection, &data).await, data);
+    }
+
+    let dead = relay.block_current(Block::Both);
+    server_side.force_key_update();
+    let (started, since) = (Instant::now(), relay.elapsed());
+    let echoed = tokio::time::timeout(15 * silence, echo(&client.connection, &data)).await;
+    let Ok(echoed) = echoed else {
+        panic!(
+            "no echo; port {dead} is dead; client {:?}, closed {:?}; server {:?}; relay {}",
+            client.hop_stats(),
+            client.connection.close_reason(),
+            server.listener.stats(),
+            seen_since(&relay, since),
+        );
+    };
+    assert_eq!(echoed, data);
+    let resumed = started.elapsed();
+    assert!(resumed >= silence, "resumed after {resumed:?}");
+    assert!(resumed < 5 * silence, "resumed after {resumed:?}");
+    let stats = client.hop_stats().unwrap();
+    assert_eq!(
+        (stats.silence, stats.unacked, stats.scheduled),
+        (1, 0, 0),
+        "{stats:?}"
+    );
+    let now = relay.index_of(stats.current_port);
+    assert_ne!(now, dead);
+
+    // Both sides are under the new keys, and the server answers from the port
+    // the client went to.
+    let since = relay.elapsed();
+    for _ in 0..20 {
+        assert_eq!(echo(&client.connection, &data).await, data);
+    }
+    assert_eq!(reply_ports_since(&relay, since), [now]);
+    assert_eq!(client.hop_stats().unwrap().changes(), 1);
+    assert_eq!(server.accepted().len(), 1);
+    assert!(client.connection.close_reason().is_none());
+}
+
 /// The first port answers into nothing: the client's first flight arrives, and the
 /// server's answer is lost. Somebody sends the first datagram of the flight again
 /// to another port with the client's address on it. The answer goes on leaving
