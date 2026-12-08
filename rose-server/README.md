@@ -90,7 +90,7 @@ rose bud pubkey <server-private-key>   # the public key again, from a private ke
 | `zero_rtt` | Accept requests sent with the first datagram (default `true`). With `false`, what a client sent in its first flight is refused; clients send it again by themselves once the handshake is done, at the cost of a round trip (`--no-zero-rtt` on the client avoids the wasted first attempt). |
 | `quic` | Advice to clients on QUIC flows to port 443 inside the tunnel: `auto` (default), `block` or `tunnel`. |
 
-A `tls`, `reality` or `transport` block is rejected. Destinations are dialled through the shared `routing` rules like for every other inbound, and get the time `routing.connect_timeout_secs` allows (15 s when it is not set). Unknown fields of the inbound or of a user are rejected, and so is `max_connections`, which a Bud inbound does not have.
+A `tls`, `reality` or `transport` block is rejected (`tls` belongs to the second appearance, below). Destinations are dialled through the shared `routing` rules like for every other inbound, and get the time `routing.connect_timeout_secs` allows (15 s when it is not set). Unknown fields of the inbound or of a user are rejected, and so is `max_connections`, which a Bud inbound does not have.
 
 The same binary is the client, a local SOCKS5 server (CONNECT and UDP ASSOCIATE):
 
@@ -101,6 +101,43 @@ rose bud --help      # all options: --congestion, --up-mbps, --down-mbps, --quic
 ```
 
 A client whose key, server key or clock (more than 120 s off) is wrong gets no answer at all. Its applications get a SOCKS5 failure, and the client says on standard error that the server did not answer and what to check. `--server` may be a name with several addresses: the client moves on to the next one when one does not answer, and stays with the one that did. An address that does not answer costs the first requests a handshake timeout (10 s), so a name should only carry addresses the inbound listens on: an inbound on `0.0.0.0` is not reachable through the name's IPv6 address.
+
+### The HTTP/3 appearance
+
+`"appearance": "h3"` gives the inbound the other of Bud's two appearances: standard QUIC with TLS 1.3 and HTTP/3 on a server that is a web site to everybody who does not authenticate, for networks that only let through what they recognise. It needs a certificate and a site. What it hides and what it does not is section 19.10 of [`PROTOCOL.md`](../rose-bud/PROTOCOL.md): a network sees the TLS handshake of `rustls` and `quinn`, not that of a browser.
+
+```json
+{
+  "tag": "bud-h3",
+  "type": "bud",
+  "listen": "0.0.0.0",
+  "port": 443,
+  "appearance": "h3",
+  "private_key": "<server-private-key>",
+  "users": [{ "name": "alice", "key": "<user-key>" }],
+  "tls": { "cert_path": "/etc/rose/fullchain.pem", "key_path": "/etc/rose/privkey.pem" },
+  "site_dir": "/var/www/site",
+  "auth_path": "/api/v2/session",
+  "tcp_fallback": true
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `appearance` | `stealth` (default: everything above) or `h3`. |
+| `tls` | Required with `h3`. The certificate and key the server shows, as for the other inbounds (`cert_path` and `key_path`, or `cert_pem` and `key_pem`; `server_names`, when set, are the only names answered). `alpn` is rejected: the appearance speaks `h3` over QUIC and `http/1.1` over TCP. |
+| `site_dir` | Required with `h3`. The directory of the web site everybody gets, with an `index.html`. It is read into memory when the inbound starts: at most 1024 files of at most 16 MiB, 32 MiB in all. |
+| `auth_path` | Required with `h3`. The path clients authenticate at (`--auth-path` on the client), such as `/api/v2/session`: it begins with a slash and has no query. Only the users know it; to everybody else it is a path like any other. |
+| `tcp_fallback` | Also serve the site over HTTPS (TLS 1.3, HTTP/1.1) on the TCP port of the same number, with an `alt-svc` field that announces HTTP/3, as a web server that offers HTTP/3 does (default `true`). The inbound does not start when that port is taken. If a real web server has it, let that one serve the site and announce HTTP/3, and set this to `false`. |
+
+`private_key`, `users`, `congestion`, `max_send_mbps`, `recv_mbps`, `ack_threshold`, `idle_timeout_secs`, `udp` and `quic` mean what they mean above; `handshake_timeout_secs` is the time a TLS handshake gets. `"zero_rtt": true`, `hop_ports` and a `reality` block are rejected with `h3`: the appearance has no 0-RTT and listens on one port. `site_dir`, `auth_path` and `tcp_fallback` are rejected without it. With `"congestion": "brutal"` every connection of the inbound sends one datagram per system call, also those that run BBR because their client declared no rate.
+
+```bash
+rose bud client --listen 127.0.0.1:1080 --server www.example.com:443 --appearance h3 \
+    --auth-path /api/v2/session --server-key <server-public-key> --user-key <user-key>
+```
+
+The client checks the certificate against the roots of the system; `--ca-cert FILE` names other CA certificates, `--cert-pin HEX` takes exactly one certificate (its SHA-256 fingerprint, as `openssl x509 -noout -fingerprint -sha256` prints it and as `rose check` and the start of the server show it next to the inbound), and `--sni NAME` asks for another name than the host of `--server`. A client with a wrong key or path is told so at once (the server answers `405`, as it answers every request that is no GET or HEAD) instead of running into a timeout.
 
 ## License
 

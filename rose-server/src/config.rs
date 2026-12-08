@@ -202,9 +202,13 @@ fn build_inbounds(
     let listen_port = req_u16(obj, "port", path)?;
     let listen = Endpoint::new(listen_host, listen_port);
 
-    // Bud has no TLS layer at all; say so before a certificate is looked for.
+    // Bud has a TLS layer in one of its two appearances only; say so before a
+    // certificate is looked for.
     if proto_type == "bud" {
-        reject_tls_fields(obj, path, "bud")?;
+        match bud_appearance(obj, path)? {
+            BudAppearance::Stealth => reject_tls_fields(obj, path, "bud")?,
+            BudAppearance::H3 => reject_bud_h3_reality(obj, path)?,
+        }
     }
     let tls = match obj.get("tls") {
         Some(v) if !matches!(v, JsonValue::Null) => Some(parse_tls(v, &format!("{path}.tls"))?),
@@ -305,13 +309,37 @@ fn build_inbounds(
                     "{path}.max_connections: inbound type 'bud' has no connection limit"
                 ));
             }
-            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout)?;
+            let cfg = bud_config(obj, path, listen.clone(), handshake_timeout, tls)?;
             let more_ports = cfg.listen_ports().len() - 1;
+            // What `rose check` and the start of the server say of the `h3`
+            // appearance: whether TCP is served too, and the pin of the certificate,
+            // which is what a client passes as `--cert-pin`.
+            let h3 = match &cfg.appearance {
+                rose_bud::ServerAppearance::H3(h3) => {
+                    let pin: String = h3
+                        .tls
+                        .certificate_chain
+                        .first()
+                        .map(|leaf| rose_core::quic::certificate_pin(leaf))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    let tcp = if h3.tcp_fallback {
+                        ", https on tcp"
+                    } else {
+                        ""
+                    };
+                    Some(format!("{tcp}, certificate pin {pin}"))
+                }
+                rose_bud::ServerAppearance::Stealth => None,
+            };
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
-            let summary = match more_ports {
-                0 => format!("{tag} (bud @ {listen})"),
-                more => format!("{tag} (bud @ {listen} +{more} ports)"),
+            let summary = match (h3, more_ports) {
+                (Some(h3), _) => format!("{tag} (bud h3 @ {listen}{h3})"),
+                (None, 0) => format!("{tag} (bud @ {listen})"),
+                (None, more) => format!("{tag} (bud @ {listen} +{more} ports)"),
             };
             return Ok(vec![(Arc::new(BudInbound::new(tag, server)), summary)]);
         }
@@ -1368,13 +1396,116 @@ fn parse_tuic_users(
 /// that every idle connection would end between two of them.
 const BUD_MIN_IDLE_TIMEOUT_SECS: u64 = 30;
 
-/// Reads the options of a Bud inbound.
+/// What a Bud inbound looks like from outside: `"appearance"` in its JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudAppearance {
+    /// `"stealth"`, and what an inbound without the field has.
+    Stealth,
+    /// `"h3"`: a web server with a certificate.
+    H3,
+}
+
+fn bud_appearance(obj: &BTreeMap<String, JsonValue>, path: &str) -> ConfigResult<BudAppearance> {
+    match opt_str(obj, "appearance", path)? {
+        None | Some("stealth") => Ok(BudAppearance::Stealth),
+        Some("h3") => Ok(BudAppearance::H3),
+        Some(other) => Err(format!(
+            "{path}.appearance: unknown appearance \"{other}\" (expected \"stealth\" or \"h3\")"
+        )),
+    }
+}
+
+/// The fields of a Bud inbound that only the `h3` appearance has, besides `tls`.
+const BUD_H3_FIELDS: [&str; 3] = ["site_dir", "auth_path", "tcp_fallback"];
+
+fn reject_bud_h3_reality(obj: &BTreeMap<String, JsonValue>, path: &str) -> ConfigResult<()> {
+    if obj
+        .get("reality")
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+    {
+        return Err(format!(
+            "{path}.reality: the \"h3\" appearance of 'bud' shows a certificate of its own ('tls') and does not accept a 'reality' block"
+        ));
+    }
+    Ok(())
+}
+
+/// Reads what the `h3` appearance of a Bud inbound needs, and refuses what it cannot
+/// have: nothing here is taken and then ignored.
+fn bud_h3_config(
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    tls: Option<TlsConfig>,
+) -> ConfigResult<rose_bud::H3ServerConfig> {
+    let h3 = "the \"h3\" appearance";
+    let tls = tls.ok_or_else(|| format!("{path}.tls is required for {h3} of 'bud'"))?;
+    // The appearance speaks `h3` over QUIC and `http/1.1` over TCP, whatever a
+    // configuration says.
+    if let Some(JsonValue::Object(tls)) = obj.get("tls")
+        && tls
+            .get("alpn")
+            .is_some_and(|v| !matches!(v, JsonValue::Null))
+    {
+        return Err(format!(
+            "{path}.tls.alpn: {h3} of 'bud' sets its ALPN protocols itself; remove the field"
+        ));
+    }
+    if opt_bool(obj, "zero_rtt", path)? == Some(true) {
+        return Err(format!(
+            "{path}.zero_rtt: {h3} has no 0-RTT; remove the field or set it to false"
+        ));
+    }
+    if obj
+        .get("hop_ports")
+        .is_some_and(|v| !matches!(v, JsonValue::Null))
+    {
+        return Err(format!(
+            "{path}.hop_ports: {h3} listens on one port, as a web server does; remove the field"
+        ));
+    }
+    let site_dir = opt_str(obj, "site_dir", path)?.ok_or_else(|| {
+        format!("{path}.site_dir is required for {h3}: the web site everybody gets")
+    })?;
+    let auth_path = opt_str(obj, "auth_path", path)?.ok_or_else(|| {
+        format!("{path}.auth_path is required for {h3}: the path clients authenticate at")
+    })?;
+    // Found now and not when the inbound starts. The directory is read again then.
+    let site = std::path::Path::new(site_dir);
+    if !site.is_dir() {
+        return Err(format!("{path}.site_dir: {site_dir} is not a directory"));
+    }
+    if !site.join("index.html").is_file() {
+        return Err(format!("{path}.site_dir: {site_dir} has no index.html"));
+    }
+    let mut config = rose_bud::H3ServerConfig::new(tls, site_dir, auth_path);
+    if let Some(tcp_fallback) = opt_bool(obj, "tcp_fallback", path)? {
+        config.tcp_fallback = tcp_fallback;
+    }
+    Ok(config)
+}
+
+/// Reads the options of a Bud inbound. `tls` is the inbound's `tls` block, which
+/// only the `h3` appearance has.
 fn bud_config(
     obj: &BTreeMap<String, JsonValue>,
     path: &str,
     listen: Endpoint,
     handshake_timeout: Option<Duration>,
+    tls: Option<TlsConfig>,
 ) -> ConfigResult<rose_bud::BudServerConfig> {
+    let h3 = match bud_appearance(obj, path)? {
+        BudAppearance::H3 => Some(bud_h3_config(obj, path, tls)?),
+        BudAppearance::Stealth => {
+            for key in BUD_H3_FIELDS {
+                if obj.get(key).is_some_and(|v| !matches!(v, JsonValue::Null)) {
+                    return Err(format!(
+                        "{path}.{key}: belongs to \"appearance\": \"h3\"; the \"stealth\" appearance has no web site"
+                    ));
+                }
+            }
+            None
+        }
+    };
     let keys = rose_bud::ServerKeys::from_base64(req_str(obj, "private_key", path)?)
         .map_err(|e| format!("{path}.private_key: {e}"))?;
     let users = parse_bud_users(obj, path)?;
@@ -1446,10 +1577,19 @@ fn bud_config(
         }
         cfg.handshake_timeout = ht;
     }
+    if let Some(mut h3) = h3 {
+        // The one handshake a connection of this appearance has is that of TLS.
+        h3.limits.handshake_timeout = cfg.handshake_timeout;
+        cfg = cfg
+            .with_accept_zero_rtt(false)
+            .with_appearance(rose_bud::ServerAppearance::H3(h3));
+    }
     if let Some(udp) = opt_bool(obj, "udp", path)? {
         cfg = cfg.with_udp_enabled(udp);
     }
-    if let Some(zero_rtt) = opt_bool(obj, "zero_rtt", path)? {
+    if let Some(zero_rtt) = opt_bool(obj, "zero_rtt", path)?
+        && matches!(cfg.appearance, rose_bud::ServerAppearance::Stealth)
+    {
         cfg = cfg.with_accept_zero_rtt(zero_rtt);
     }
     if let Some(quic) = opt_str(obj, "quic", path)? {
@@ -1732,6 +1872,10 @@ fn validate_inbound_keys(
         "bud" => &[
             "private_key",
             "users",
+            "appearance",
+            "site_dir",
+            "auth_path",
+            "tcp_fallback",
             "congestion",
             "max_send_mbps",
             "recv_mbps",
@@ -2169,7 +2313,14 @@ mod tests {
         );
         let parsed = json::parse(&raw).unwrap();
         let inbound = expect_object(&parsed, "inbound").unwrap();
-        bud_config(inbound, "inbound", Endpoint::new("127.0.0.1", 4433), None).unwrap()
+        bud_config(
+            inbound,
+            "inbound",
+            Endpoint::new("127.0.0.1", 4433),
+            None,
+            None,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2318,5 +2469,355 @@ mod tests {
                 .expect("config must be rejected");
             assert!(message.contains(expect), "{body}: {message}");
         }
+    }
+
+    /// A directory for the web site of a Bud inbound, removed with the value.
+    struct SiteDir(std::path::PathBuf);
+
+    impl SiteDir {
+        fn new(name: &str, index: bool) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rose-config-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if index {
+                std::fs::write(
+                    dir.join("index.html"),
+                    "<!doctype html><title>a site</title>",
+                )
+                .unwrap();
+            }
+            Self(dir)
+        }
+
+        /// The path as it stands inside a JSON string.
+        fn json(&self) -> String {
+            json_path(&self.0)
+        }
+    }
+
+    impl Drop for SiteDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn json_path(path: &std::path::Path) -> String {
+        path.to_str().unwrap().replace('\\', "\\\\")
+    }
+
+    /// A `tls` block with the certificate the tests of `rose-bud` use.
+    fn bud_tls(more: &str) -> String {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rose-bud/tests/common/h3");
+        format!(
+            r#""tls": {{ "cert_path": "{}", "key_path": "{}"{more} }}"#,
+            json_path(&fixtures.join("leaf.pem")),
+            json_path(&fixtures.join("leaf.key")),
+        )
+    }
+
+    /// The body of a Bud inbound of the `h3` appearance: one user, the certificate,
+    /// `site`, an authentication path and `more`.
+    fn bud_h3_body(site: &SiteDir, more: &str) -> String {
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        format!(
+            r#""users": [{{ "name": "alice", "key": "{user_key}" }}], "appearance": "h3", {},
+               "site_dir": "{}", "auth_path": "/api/v1/sync"{more}"#,
+            bud_tls(""),
+            site.json(),
+        )
+    }
+
+    /// The options of a Bud inbound of the `h3` appearance as the server would run
+    /// with them.
+    fn bud_h3_options(site: &SiteDir, more: &str) -> rose_bud::BudServerConfig {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let raw = format!(
+            r#"{{ "private_key": "{private_key}", {} }}"#,
+            bud_h3_body(site, more)
+        );
+        let parsed = json::parse(&raw).unwrap();
+        let inbound = expect_object(&parsed, "inbound").unwrap();
+        let tls = parse_tls(inbound.get("tls").unwrap(), "inbound.tls").unwrap();
+        bud_config(
+            inbound,
+            "inbound",
+            Endpoint::new("127.0.0.1", 4433),
+            Some(Duration::from_secs(7)),
+            Some(tls),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bud_inbound_takes_the_h3_appearance() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let site = SiteDir::new("h3-loads", true);
+
+        let loaded = load_str(&bud_inbound(&private_key, &bud_h3_body(&site, ""))).unwrap();
+        // The summary has the pin of the certificate, as `openssl x509 -noout
+        // -fingerprint -sha256` prints it for the certificate of these tests.
+        let pin = "77f41fd7653664fd51b3c8feb90f343e737df7213e4d441d06a4289af64478c2";
+        assert_eq!(
+            loaded.inbound_summaries,
+            [format!(
+                "bud-in (bud h3 @ 127.0.0.1:4433, https on tcp, certificate pin {pin})"
+            )]
+        );
+        let without = bud_h3_body(&site, r#", "tcp_fallback": false"#);
+        let loaded = load_str(&bud_inbound(&private_key, &without)).unwrap();
+        assert_eq!(
+            loaded.inbound_summaries,
+            [format!(
+                "bud-in (bud h3 @ 127.0.0.1:4433, certificate pin {pin})"
+            )]
+        );
+
+        // Everything the appearance can be given, and what says nothing either way.
+        let full = bud_h3_body(
+            &site,
+            r#", "tcp_fallback": true, "congestion": "brutal", "max_send_mbps": 100,
+               "recv_mbps": 50, "ack_threshold": 4, "idle_timeout_secs": 300,
+               "handshake_timeout_secs": 5, "udp": false, "zero_rtt": false, "quic": "block",
+               "hop_ports": null, "reality": null, "transport": null"#,
+        );
+        let loaded = load_str(&bud_inbound(&private_key, &full)).unwrap();
+        assert_eq!(loaded.inbound_summaries.len(), 1);
+
+        let cfg = bud_h3_options(&site, "");
+        let rose_bud::ServerAppearance::H3(h3) = &cfg.appearance else {
+            panic!("the inbound has the stealth appearance");
+        };
+        assert_eq!(h3.auth_path, "/api/v1/sync");
+        assert_eq!(h3.site_dir, site.0);
+        assert!(
+            h3.tcp_fallback,
+            "the fallback is on unless it is turned off"
+        );
+        // The handshake of this appearance is that of TLS: one limit for both.
+        assert_eq!(h3.limits.handshake_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.handshake_timeout, Duration::from_secs(7));
+        assert!(!cfg.accept_zero_rtt, "the appearance has no 0-RTT");
+        assert_eq!(cfg.hop_ports, None);
+        assert_eq!(cfg.congestion, rose_bud::CongestionControl::Bbr);
+        assert!(cfg.udp_enabled);
+
+        let cfg = bud_h3_options(&site, r#", "tcp_fallback": false, "zero_rtt": false"#);
+        let rose_bud::ServerAppearance::H3(h3) = &cfg.appearance else {
+            panic!("the inbound has the stealth appearance");
+        };
+        assert!(!h3.tcp_fallback && !cfg.accept_zero_rtt);
+    }
+
+    #[test]
+    fn bud_h3_appearance_rejects_what_it_cannot_have() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+        let site = SiteDir::new("h3-rejects", true);
+        let bare = SiteDir::new("h3-no-index", false);
+        let err = |body: String| {
+            load_str(&bud_inbound(&private_key, &body))
+                .err()
+                .expect("config must be rejected")
+        };
+
+        for (more, expect) in [
+            (
+                r#", "zero_rtt": true"#,
+                ".zero_rtt: the \"h3\" appearance has no 0-RTT",
+            ),
+            (r#", "zero_rtt": 1"#, ".zero_rtt: expected boolean"),
+            (
+                r#", "hop_ports": "20000-20063""#,
+                ".hop_ports: the \"h3\" appearance listens on one port",
+            ),
+            (
+                r#", "reality": { "dest": "example.com:443" }"#,
+                ".reality: the \"h3\" appearance of 'bud' shows a certificate of its own",
+            ),
+            (
+                r#", "tcp_fallback": "yes""#,
+                ".tcp_fallback: expected boolean",
+            ),
+            (
+                r#", "transport": { "type": "ws", "path": "/" }"#,
+                "does not accept a 'transport' block",
+            ),
+            (
+                r#", "max_connections": 100"#,
+                ".max_connections: inbound type 'bud'",
+            ),
+            (r#", "site": "/srv/www""#, ".site: unknown"),
+            (
+                r#", "handshake_timeout_secs": 0"#,
+                ".handshake_timeout_secs:",
+            ),
+        ] {
+            let message = err(bud_h3_body(&site, more));
+            assert!(message.contains(expect), "{more}: {message}");
+        }
+
+        // The three things the appearance does not work without.
+        let tls = bud_tls("");
+        let site_dir = format!(r#""site_dir": "{}""#, site.json());
+        let auth_path = r#""auth_path": "/api/v1/sync""#;
+        let h3 = r#""appearance": "h3""#;
+        for (body, expect) in [
+            (
+                format!("{users}, {h3}, {site_dir}, {auth_path}"),
+                ".tls is required for the \"h3\" appearance",
+            ),
+            (
+                format!(r#"{users}, {h3}, "tls": null, {site_dir}, {auth_path}"#),
+                ".tls is required for the \"h3\" appearance",
+            ),
+            (
+                format!("{users}, {h3}, {tls}, {auth_path}"),
+                ".site_dir is required",
+            ),
+            (
+                format!("{users}, {h3}, {tls}, {site_dir}"),
+                ".auth_path is required",
+            ),
+            (
+                format!(r#"{users}, {h3}, {tls}, {site_dir}, "auth_path": null"#),
+                ".auth_path is required",
+            ),
+            (
+                format!(r#"{users}, {h3}, {tls}, "site_dir": 7, {auth_path}"#),
+                ".site_dir: expected string",
+            ),
+        ] {
+            let message = err(body.clone());
+            assert!(message.contains(expect), "{body}: {message}");
+        }
+
+        // A site that is not there, and one without a first page.
+        let missing = format!("{}/nothing-here", site.json());
+        for (dir, expect) in [
+            (missing.as_str(), "is not a directory"),
+            (
+                &*format!("{}/index.html", site.json()),
+                "is not a directory",
+            ),
+            (&*bare.json(), "has no index.html"),
+        ] {
+            let body = format!(r#"{users}, {h3}, {tls}, "site_dir": "{dir}", {auth_path}"#);
+            let message = err(body);
+            assert!(
+                message.contains(".site_dir:") && message.contains(expect),
+                "{dir}: {message}"
+            );
+        }
+
+        // A path a request cannot have.
+        for bad in [
+            "",
+            "/",
+            "api/v1/sync",
+            "/api?x=1",
+            "/a b",
+            "/a#b",
+            "/\u{e9}",
+        ] {
+            let body = format!(r#"{users}, {h3}, {tls}, {site_dir}, "auth_path": "{bad}""#);
+            let message = err(body);
+            assert!(message.contains("auth_path must"), "{bad:?}: {message}");
+        }
+
+        // The appearance sets the protocols itself.
+        let body = format!(
+            r#"{users}, {h3}, {}, {site_dir}, {auth_path}"#,
+            bud_tls(r#", "alpn": ["h3", "h2"]"#)
+        );
+        assert!(err(body).contains(".tls.alpn: the \"h3\" appearance of 'bud' sets its ALPN"));
+        // A certificate that is not there is said to be so, as for any inbound.
+        let body = format!(
+            r#"{users}, {h3}, "tls": {{ "cert_path": "no-cert.pem", "key_path": "no-key.pem" }}, {site_dir}, {auth_path}"#
+        );
+        assert!(err(body).contains(".tls:"));
+
+        // An appearance there is not.
+        for (appearance, expect) in [
+            (r#""http3""#, ".appearance: unknown appearance \"http3\""),
+            (r#""H3""#, ".appearance: unknown appearance \"H3\""),
+            (r#""""#, ".appearance: unknown appearance \"\""),
+            ("3", ".appearance: expected string"),
+            ("true", ".appearance: expected string"),
+        ] {
+            let body =
+                format!(r#"{users}, "appearance": {appearance}, {tls}, {site_dir}, {auth_path}"#);
+            let message = err(body);
+            assert!(message.contains(expect), "{appearance}: {message}");
+        }
+    }
+
+    /// What belongs to the web server of the `h3` appearance is not taken and then
+    /// ignored by an inbound that has none.
+    #[test]
+    fn bud_stealth_appearance_rejects_the_fields_of_h3() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+        let site = SiteDir::new("stealth-rejects", true);
+        let tls = bud_tls("");
+        let site_dir = format!(r#""site_dir": "{}""#, site.json());
+
+        for appearance in [
+            "",
+            r#""appearance": "stealth", "#,
+            r#""appearance": null, "#,
+        ] {
+            for (option, expect) in [
+                (tls.as_str(), "does not accept a 'tls' block"),
+                (
+                    site_dir.as_str(),
+                    ".site_dir: belongs to \"appearance\": \"h3\"",
+                ),
+                (
+                    r#""auth_path": "/api/v1/sync""#,
+                    ".auth_path: belongs to \"appearance\": \"h3\"",
+                ),
+                (
+                    r#""tcp_fallback": true"#,
+                    ".tcp_fallback: belongs to \"appearance\": \"h3\"",
+                ),
+                (
+                    r#""tcp_fallback": false"#,
+                    ".tcp_fallback: belongs to \"appearance\": \"h3\"",
+                ),
+                (
+                    r#""reality": { "dest": "example.com:443" }"#,
+                    "does not accept a 'reality' block",
+                ),
+            ] {
+                let raw = bud_inbound(&private_key, &format!("{appearance}{users}, {option}"));
+                let message = load_str(&raw).err().expect("config must be rejected");
+                assert!(message.contains(expect), "{appearance}{option}: {message}");
+            }
+
+            // What the appearance has always taken, it takes when it is named.
+            let raw = bud_inbound(
+                &private_key,
+                &format!(
+                    r#"{appearance}{users}, "zero_rtt": true, "hop_ports": "20000-20003",
+                       "tls": null, "site_dir": null, "auth_path": null, "tcp_fallback": null"#
+                ),
+            );
+            let loaded = load_str(&raw).unwrap();
+            assert_eq!(
+                loaded.inbound_summaries,
+                ["bud-in (bud @ 127.0.0.1:4433 +4 ports)"]
+            );
+        }
+
+        let cfg = bud_options(r#", "appearance": "stealth""#);
+        assert!(matches!(
+            cfg.appearance,
+            rose_bud::ServerAppearance::Stealth
+        ));
+        assert!(cfg.accept_zero_rtt);
     }
 }
