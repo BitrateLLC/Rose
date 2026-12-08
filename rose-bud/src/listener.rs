@@ -1,11 +1,12 @@
 //! The Bud server: socket filter, replay cache and accept loop.
 
 use crate::cid::{BudCidGenerator, CidAuthenticator, SERVER_CID_LEN};
-use crate::config::{BUD_VERSION, BudTransport, MAX_SERVER_SETTINGS, has_empty_initial_source_cid};
+use crate::config::{
+    BUD_VERSION, BudTransport, MAX_CLIENT_HELLO, MAX_SERVER_SETTINGS, has_empty_initial_source_cid,
+};
 use crate::congestion::{AckWitness, ClosePass, PathKick};
-use crate::crypto;
-use crate::flight::{Flight, INITIAL_DCID_LEN, ReplayCache, Seen, Verified};
-use crate::keys::{Deployment, ServerKeys, UID_LEN, UserKey};
+use crate::flight::{Flight, INITIAL_DCID_LEN, Record, ReplayCache, Seen, Verified};
+use crate::keys::{Deployment, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 use crate::mask::{Mask, Shape};
 use crate::noise::{self, Message1, ServerHandshake};
 use crate::packet::{self, BudCipher};
@@ -115,6 +116,13 @@ pub struct BudListenerConfig {
     /// full, new connection attempts are dropped until entries expire.
     pub replay_cache_capacity: usize,
     /// Connections queued for [`BudListener::accept`] before new ones are closed.
+    ///
+    /// Twice this number of verified first flights may wait for their connection at
+    /// one time; while that many wait, new connection attempts are dropped. A flight
+    /// waits a moment as a rule, and 15 seconds at most: the handshake state kept
+    /// for it is wiped then. That bounds what first flights can make a server hold
+    /// when their connections are not made (somebody with a user's key who sends
+    /// first flights faster than connections are accepted).
     pub accept_backlog: usize,
     /// Per-connection choice of the congestion controller; see [`CongestionSelector`].
     pub congestion_selector: Option<CongestionSelector>,
@@ -192,7 +200,8 @@ pub struct BudStats {
     pub flights_replayed: u64,
     /// First flights rejected because the hint, the user id or the user key was wrong.
     pub flights_unauthenticated: u64,
-    /// First flights dropped because the replay cache was full.
+    /// First flights dropped because the replay cache was full, or because too many
+    /// verified flights waited for their connection.
     pub flights_overflow: u64,
     /// Connections QUIC offered that the accept loop ignored without a reply because no
     /// verified first flight stands behind them. This happens for Initial packets that
@@ -232,13 +241,18 @@ struct FilterCounters {
 
 type UserTable = HashMap<[u8; UID_LEN], Arc<BudUser>>;
 
-pub(crate) fn build_user_table(users: Vec<BudUser>) -> Result<UserTable> {
+/// The users by their id, which belongs to this server's key (`server_public`).
+pub(crate) fn build_user_table(
+    users: Vec<BudUser>,
+    server_public: &ServerPublicKey,
+) -> Result<UserTable> {
     if users.is_empty() {
         return Err(Error::MissingUsers);
     }
     let mut table = HashMap::with_capacity(users.len());
     for user in users {
-        if table.insert(user.key.uid(), Arc::new(user)).is_some() {
+        let uid = user.key.uid(server_public);
+        if table.insert(uid, Arc::new(user)).is_some() {
             return Err(Error::DuplicateUser);
         }
     }
@@ -278,6 +292,19 @@ impl ServerShared {
         header: &LongHeader<'_>,
         remote: SocketAddr,
     ) -> bool {
+        self.admit_first_flight_at(datagram, header, remote, Instant::now(), unix_now())
+    }
+
+    /// [`ServerShared::admit_first_flight`] at the time `now`, with `wall` on the
+    /// clock that timestamps are compared with (`None`: that clock gives no time).
+    fn admit_first_flight_at(
+        &self,
+        datagram: &[u8],
+        header: &LongHeader<'_>,
+        remote: SocketAddr,
+        now: Instant,
+        wall: Option<u32>,
+    ) -> bool {
         let counters = &self.counters;
         let malformed = || {
             counters.malformed.fetch_add(1, Ordering::Relaxed);
@@ -306,14 +333,18 @@ impl ServerShared {
             return malformed();
         };
 
-        // 2. Coarse timestamp.
-        if !noise::timestamp_fresh(message.timestamp, unix_now()) {
+        // 2. Coarse timestamp. A clock that gives no time (it is set before 1970) lets
+        // nobody in: no timestamp can be judged by it.
+        if !wall.is_some_and(|wall| noise::timestamp_fresh(message.timestamp, wall)) {
             counters.stale.fetch_add(1, Ordering::Relaxed);
             return false;
         }
 
         // 3. Replay cache, read-only.
-        match self.cache.check(&message.ephemeral, &dcid, remote) {
+        match self
+            .cache
+            .check(&message.ephemeral, &dcid, remote, &crypto_stream, now)
+        {
             Seen::New => {}
             // QUIC retransmitting its own first flight: quinn deduplicates by packet number.
             Seen::Retransmission => return true,
@@ -354,25 +385,35 @@ impl ServerShared {
         if !has_empty_initial_source_cid(raw_params) {
             return malformed();
         }
+        if client_hello.len() > MAX_CLIENT_HELLO {
+            return malformed();
+        }
         let settings = match &self.settings {
             ServerSettings::Static(bytes) => bytes.clone(),
             ServerSettings::Dynamic(provider) => provider(&user, client_hello),
         };
+        // With that bound message 2 fits whatever the transport parameters are
+        // (`MAX_SERVER_PARAMETERS`): the session cannot fail over its size, which would
+        // be answered with an error.
         if settings.len() > MAX_SERVER_SETTINGS {
             return malformed();
         }
 
         let ephemeral = *handshake.client_ephemeral();
         let flight = Arc::new(Flight::new(user, client_hello.to_vec(), cipher, remote));
-        let verified = Box::new(Verified {
-            handshake,
-            transport_parameters,
-            settings,
-        });
-        if !self
-            .cache
-            .insert(ephemeral, dcid, flight, verified, Instant::now())
-        {
+        let record = Record {
+            ephemeral,
+            dcid,
+            message: &crypto_stream,
+            timestamp: message.timestamp,
+            flight,
+            verified: Box::new(Verified {
+                handshake,
+                transport_parameters,
+                settings,
+            }),
+        };
+        if !self.cache.insert(record, now, wall) {
             counters.overflow.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -419,7 +460,7 @@ impl ServerShared {
             // elsewhere if it had dropped the first one, as it does when too many
             // connections wait to be accepted.
             LongType::ZeroRtt => <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
-                .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote)),
+                .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote, Instant::now())),
             // Clients never send Retry.
             LongType::Retry => false,
         }
@@ -474,7 +515,7 @@ impl Admission for ServerShared {
             && LongHeader::parse(datagram).is_some_and(|header| {
                 header.ty == LongType::Initial
                     && <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
-                        .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote))
+                        .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote, Instant::now()))
             })
     }
 
@@ -551,8 +592,9 @@ pub struct BudIncoming {
 
 impl BudIncoming {
     /// Resolves once the handshake completed (`true`) or the connection failed before
-    /// that (`false`). Completion proves the client holds the ephemeral key of its first
-    /// flight, i.e. that the connection is not a replay.
+    /// that (`false`). Completion means that the client's finish tag was accepted: the
+    /// client holds the ephemeral key of its first flight, i.e. the connection is not a
+    /// replay, and it has the server's reply.
     pub async fn handshake_confirmed(&mut self) -> bool {
         match self.state.wait_for(|s| *s != HandshakeState::Pending).await {
             Ok(state) => *state == HandshakeState::Confirmed,
@@ -666,17 +708,20 @@ impl BudListener {
         let mut transport = config.transport.clone();
         transport.congestion = Some(pass.wrap(transport.congestion.take()));
         let transport = Arc::new(transport.build()?);
-        let users = build_user_table(config.users)?;
+        let users = build_user_table(config.users, &config.keys.public_key())?;
         let deployment = Deployment::new(&config.keys.public_key());
         let mask = Mask::new(deployment.mask_key());
         // The connection id key is private to this process and unrelated to the
         // deployment key.
-        let cid = CidAuthenticator::new(&crypto::random_array());
+        let cid = CidAuthenticator::random();
 
         let shared = Arc::new(ServerShared {
             keys: config.keys,
             deployment,
-            cache: ReplayCache::new(config.replay_cache_capacity),
+            cache: ReplayCache::new(
+                config.replay_cache_capacity,
+                config.accept_backlog.saturating_mul(2),
+            ),
             accept_zero_rtt: config.accept_zero_rtt,
             users: RwLock::new(users),
             settings: config.settings,
@@ -767,8 +812,16 @@ impl BudListener {
     }
 
     /// Replaces the set of users. Established connections are not affected.
+    ///
+    /// Taking a user out ends what that user's key opens, and nothing else. The
+    /// server public key stays with whoever had it, and it is all it takes to
+    /// recognise the protocol, remove the mask and read Initial packets (section 10
+    /// of `PROTOCOL.md`). So when a user is removed because the user, or what the
+    /// user was given, is no longer trusted, the server key has to be replaced as
+    /// well ([`ServerKeys::generate`], a new listener, and the new public key to
+    /// every remaining user).
     pub fn set_users(&self, users: Vec<BudUser>) -> Result<()> {
-        let table = build_user_table(users)?;
+        let table = build_user_table(users, &self.shared.keys.public_key())?;
         *self.shared.users.write().unwrap_or_else(|e| e.into_inner()) = table;
         Ok(())
     }
@@ -1014,7 +1067,7 @@ async fn accept_loop(
     while let Some(incoming) = endpoint.accept().await {
         let dcid = incoming.orig_dst_cid();
         // Only a first flight the socket filter verified, and only once.
-        let Some((ephemeral, flight)) = shared.cache.begin_accept(&dcid) else {
+        let Some((ephemeral, flight)) = shared.cache.begin_accept(&dcid, Instant::now()) else {
             shared.counters.ignored.fetch_add(1, Ordering::Relaxed);
             incoming.ignore();
             continue;
@@ -1042,10 +1095,15 @@ async fn accept_loop(
                 let shared = shared.clone();
                 let flight = flight.clone();
                 tokio::spawn(async move {
-                    // Resolves when the handshake completes or the connection is lost.
+                    // Resolves when the handshake completes or the connection is lost,
+                    // and does not say which (on a server its value is always
+                    // `false`). The session does: it has accepted the client's finish
+                    // tag or it has not. A Handshake packet that authenticated is not
+                    // enough, since a connection can be lost after one that carried
+                    // something else.
                     established.await;
                     shared.cache.finish(&ephemeral);
-                    let confirmed = flight.is_confirmed();
+                    let confirmed = flight.is_complete();
                     if let Some((kick, socket)) = watched.filter(|_| confirmed) {
                         confirm_path(&kick, &socket, flight.remote);
                     }

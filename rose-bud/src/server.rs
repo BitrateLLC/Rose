@@ -293,7 +293,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             ));
         }
         // Now rather than when the first listener is bound.
-        crate::listener::build_user_table(config.users.clone())?;
+        crate::listener::build_user_table(config.users.clone(), &config.keys.public_key())?;
         if config.listen_ports().len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(
                 "more than 1024 listening ports; for a larger set listen on one port and \
@@ -313,11 +313,13 @@ impl<D: Dialer + 'static> BudServer<D> {
     }
 
     /// Replaces the set of users, for this server's listeners and for future ones.
-    /// Established connections are not affected.
+    /// Established connections are not affected. A user who is removed keeps the
+    /// server public key: see [`BudListener::set_users`] on what that means when the
+    /// user is removed for being no longer trusted.
     pub fn update_users(&self, users: Vec<BudUser>) -> Result<()> {
         // Checked before any listener gets them: without a listener nothing else
         // would, until the next one is bound.
-        crate::listener::build_user_table(users.clone())?;
+        crate::listener::build_user_table(users.clone(), &self.inner.config.keys.public_key())?;
         let mut listeners = self
             .inner
             .listeners

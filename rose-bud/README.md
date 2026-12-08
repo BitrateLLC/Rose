@@ -138,7 +138,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | `--hop-interval TIME` | with several ports: seconds on one port. `30` (the default) means 24 to 36 s, drawn for every change; `20-60` gives the range; `off` changes port only when the one in use stops answering. At least 5 |
 | `--hop-silence SECONDS` | with several ports: leave a port that did not answer for this long (default 2, at least 1; keep it above the round-trip time of the path) |
 | `--server-key KEY` | the server's public key |
-| `--user-key KEY` / `--user-secret TEXT` | the user's key, or a high-entropy secret to derive it from |
+| `--user-key KEY` / `--user-secret TEXT` | the user's key, or a high-entropy secret to derive it from (a UUID or random text of at least 16 bytes; a shorter one is refused, and a password that can be guessed is no key) |
 | `--congestion bbr\|cubic\|brutal` | congestion control of the upload direction (default `bbr`) |
 | `--up-mbps N`, `--down-mbps N` | line rates in Mbit/s, at least 0.525: the Brutal upload rate (required for `brutal`), and the rate declared to the server for its Brutal |
 | `--quic auto\|block\|tunnel` | QUIC to port 443 (default: the server's advice) |

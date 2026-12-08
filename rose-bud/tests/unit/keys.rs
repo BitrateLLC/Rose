@@ -64,16 +64,53 @@ fn user_keys_and_ids() {
     assert_eq!(UserKey::from_base64(&key.to_base64()).unwrap(), key);
     assert_eq!(UserKey::from_bytes(*key.as_bytes()), key);
 
-    let digest = crypto::hash(&[key.as_bytes(), b"bud uid"]);
-    assert_eq!(key.uid(), digest[..UID_LEN]);
-    assert_ne!(key.uid(), UserKey::generate().uid());
+    // The id belongs to a user key and a server key: the same user has another id
+    // at another server, so ids do not link a user across servers.
+    let server = ServerKeys::generate().public_key();
+    let other_server = ServerKeys::generate().public_key();
+    let digest = crypto::hash(&[key.as_bytes(), server.as_bytes(), b"bud uid"]);
+    assert_eq!(key.uid(&server), digest[..UID_LEN]);
+    assert_eq!(key.uid(&server), key.uid(&server));
+    assert_ne!(key.uid(&server), key.uid(&other_server));
+    assert_ne!(key.uid(&server), UserKey::generate().uid(&server));
+    assert_ne!(
+        key.uid(&server),
+        crypto::hash(&[key.as_bytes(), b"bud uid"])[..UID_LEN]
+    );
 
-    let derived = UserKey::from_secret("correct horse battery staple");
+    let derived = UserKey::from_secret("correct horse battery staple").unwrap();
     assert_eq!(
         derived,
-        UserKey::from_secret("correct horse battery staple")
+        UserKey::from_secret("correct horse battery staple").unwrap()
     );
-    assert_ne!(derived, UserKey::from_secret("correct horse battery stapl"));
+    assert_ne!(
+        derived,
+        UserKey::from_secret("correct horse battery stapl").unwrap()
+    );
+
+    // A secret shorter than a random 128-bit value is refused, whatever it is made of.
+    assert_eq!(MIN_USER_SECRET_LEN, 16);
+    for short in [
+        "",
+        "hunter2",
+        "p@ssw0rd",
+        "fifteen bytes !",
+        "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+    ] {
+        assert!(short.len() < MIN_USER_SECRET_LEN);
+        assert!(
+            matches!(UserKey::from_secret(short), Err(Error::WeakSecret)),
+            "{short:?}"
+        );
+    }
+    // Sixteen bytes, counted as bytes: the length of the text that both ends hash.
+    assert!(UserKey::from_secret("sixteen bytes !!").is_ok());
+    assert!(UserKey::from_secret("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_ok());
+    assert!(UserKey::from_secret("0b9c3c0e-5f0a-4b53-9d7e-6d9f3d1a2b4c").is_ok());
+    assert!(
+        Error::WeakSecret.to_string().contains("at least 16 bytes"),
+        "the message names the bound"
+    );
     assert_eq!(
         derived.as_bytes(),
         &crypto::hash(&[b"bud user key", &[0], b"correct horse battery staple"])

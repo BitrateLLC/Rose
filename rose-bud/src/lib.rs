@@ -131,7 +131,7 @@ pub use congestion::{Brutal, BrutalFactory, BrutalHandle, CongestionControl, MIN
 pub use connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
 pub use error::{Error, Result};
 pub use hop::{HopConfig, HopStats};
-pub use keys::{ServerKeys, ServerPublicKey, UID_LEN, UserKey};
+pub use keys::{MIN_USER_SECRET_LEN, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 pub use listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
     MAX_LISTEN_PORTS, ServerSettings, SettingsProvider,

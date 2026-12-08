@@ -399,7 +399,7 @@ async fn flags_are_understood() {
     let server = ProxyServer::start_with(|config| {
         config
             .users
-            .push(BudUser::new("carol", UserKey::from_secret(secret)));
+            .push(BudUser::new("carol", UserKey::from_secret(secret).unwrap()));
     })
     .await;
     let target = TcpTarget::start(TargetMode::Echo).await;

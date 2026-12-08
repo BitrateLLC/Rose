@@ -59,8 +59,15 @@ nonce is constant.
 * **User key.** `UK`, 32 bytes, one per user, known to that user and the server. It
   SHOULD be random. This crate also offers a derivation from a high-entropy secret
   string (a UUID, a generated password): `UK = H("bud user key" || 0x00 || secret)`.
-  This is a plain hash, so `secret` MUST NOT be a low-entropy password.
-* **User id.** `uid = H(UK || "bud uid")[0..8]`. The server finds `UK` by `uid`.
+  This is a plain hash, so `secret` MUST NOT be a low-entropy password, and an
+  implementation MUST refuse a `secret` of fewer than 16 bytes. The length is a floor,
+  not a measure: whoever has `S_priv` and a recorded message 1 tests guesses of
+  `secret` offline, as fast as a hash and one AEAD run, and whoever has `S_pub` tests
+  them against the server, which answers a right guess and nothing else (section 10).
+* **User id.** `uid = H(UK || S_pub || "bud uid")[0..8]`. The server finds `UK` by
+  `uid`. The server key is part of it so that the same user key has unrelated ids at
+  two servers, and so that no table of ids can be computed before a server's key is
+  known.
 * **Deployment key.** `DK = H(S_pub || "bud deploy")`. Everybody who has `S_pub` can
   compute it. From it:
   * mask key `MK = kdf1(DK, "bud mask")[0..16]`;
@@ -137,7 +144,11 @@ A server MUST drop a message 1 with any other value.
 The length of `sealed1` MUST be between 16 and 1040 (a payload of at most 1024 bytes).
 
 The server computes the same values with `DH(S_priv, e_c)`, opens `hint`, looks `UK` up
-by `uid`, and opens `sealed1`. The client's transport parameters MUST contain
+by `uid`, and opens `sealed1`. A server that finds no user for `uid` MUST do the work
+it does for a user whose key is wrong, before it drops the message: `kdf3` with a fixed
+key in place of `UK` (this implementation: 32 zero bytes) and the attempt to open
+`sealed1`. Otherwise the time until the message is dropped tells whoever has `S_pub`
+whether a `uid` exists. The client's transport parameters MUST contain
 `initial_source_connection_id` with a zero-length value and MUST NOT contain
 parameters reserved for servers.
 
@@ -164,6 +175,14 @@ Wire format: `e_s` (32 bytes), the length of `sealed2` (2 bytes), `sealed2`.
 | p | the server's QUIC transport parameters |
 | rest | server settings: application bytes, at most 512 |
 
+The length of `sealed2` MUST be between 16 and 1040, as for `sealed1`, and a client
+MUST fail the handshake when the server settings are longer than 512 bytes. A server
+MUST NOT begin a handshake whose `payload2` would not fit: the transport parameters a
+server sends have 509 bytes at most (1024, less the three bytes in front of them and
+512 bytes of settings; what QUIC version 1 defines for a server encodes in less than
+half of that), and a server whose parameters are longer has to be refused when it is
+configured, not found out after a first flight was let in.
+
 ### 4.4 Secrets
 
 After message 2, with the final `ck` and `h`:
@@ -174,7 +193,19 @@ handshake_server = kdf1(ck, h || "bud hs s")
 app_client       = kdf1(ck, h || "bud app c")
 app_server       = kdf1(ck, h || "bud app s")
 exporter         = kdf1(ck, h || "bud exp")
+finish_client    = kdf1(ck, h || "bud fin c")[0..16]
+finish_server    = kdf1(ck, h || "bud fin s")[0..16]
 ```
+
+`finish_client` and `finish_server` are the *finish tags* of section 4.6: what each
+side sends to show that it holds the final `ck` and `h`.
+
+Once the 1-RTT keys were made, an endpoint MUST erase `handshake_client`,
+`handshake_server`, `app_client`, `app_server`, `ck` and `h`, and keep only what is
+still needed: `exporter` (section 5.4), the secrets of the next key update (section
+5.3) and the peer's finish tag until it was compared. A server MUST erase
+`early_secret` when the handshake completes. Whoever reads the memory of a connection
+later then finds nothing that opens packets of before the last key update.
 
 `early_secret` depends on `S_priv`, `UK` and `e_c` only; it has no forward secrecy and
 does not depend on any connection id. All other secrets also depend on both ephemeral
@@ -192,8 +223,9 @@ re-stamped.
 * Message 1 is the whole CRYPTO stream of the client's Initial packet number space,
   starting at offset 0. It MUST fit in the client's first Initial packet.
 * Message 2 is the whole CRYPTO stream of the server's Initial space.
-* Each side additionally sends exactly one byte, `0x01` (the *finish byte*), as the
-  CRYPTO stream of its Handshake space.
+* Each side additionally sends its finish tag, 16 bytes (`finish_server` from the
+  server, `finish_client` from the client; section 4.4), as the whole CRYPTO stream of
+  its Handshake space.
 * No CRYPTO data is sent in the application space. Receiving any is a
   PROTOCOL_VIOLATION.
 
@@ -202,22 +234,35 @@ Key availability, in order:
 | Side | Event | Keys that become available |
 |---|---|---|
 | client | message 1 written | 0-RTT send keys |
-| server | message 1 verified | 0-RTT receive keys (unless 0-RTT is refused); writes message 2; Handshake keys; writes its finish byte; 1-RTT keys |
+| server | message 1 verified | 0-RTT receive keys (unless 0-RTT is refused); writes message 2; Handshake keys; writes its finish tag; 1-RTT keys |
 | client | message 2 processed | Handshake keys |
-| client | server's finish byte received | writes its own finish byte; 1-RTT keys; handshake complete |
-| server | client's finish byte received | handshake complete; sends HANDSHAKE_DONE |
+| client | server's finish tag accepted | writes its own finish tag; 1-RTT keys; handshake complete |
+| server | client's finish tag accepted | handshake complete; sends HANDSHAKE_DONE |
 
-The client MUST NOT send its finish byte before it has received the server's. As with
-the TLS Finished messages this ordering lets the server take the client's finish byte
+The client MUST NOT send its finish tag before it has accepted the server's. As with
+the TLS Finished messages this ordering lets the server take the client's finish tag
 as proof that its own Handshake flight arrived, and stop retransmitting it.
 
-A finish byte is only accepted after at least one Handshake packet from the peer has
-been authenticated. CRYPTO bytes that arrive after the handshake message but before
-that are Initial-level data, which is not authenticated (section 10), and are ignored.
+A finish tag is read only after at least one Handshake packet from the peer has been
+authenticated. CRYPTO bytes that arrive after the handshake message but before that
+are Initial-level data, which is not authenticated (section 10), and are ignored.
+From then on the receiver collects the CRYPTO bytes of the Handshake space, in however
+many pieces they arrive, until it has 16; it compares them with the tag it expects
+in constant time, and erases what it expected. A seventeenth byte, a tag that differs,
+or any byte after the tag was accepted is a PROTOCOL_VIOLATION. In particular the
+single byte `0x01` with which earlier drafts of this protocol ended the handshake is
+not a finish tag.
 
-The server considers the client *confirmed* (not a replay) as soon as it has
-authenticated one Handshake packet from it: the Handshake keys cannot be derived
-without the private key of `e_c` and `UK`.
+The tag adds nothing against somebody without the Handshake keys, who cannot make a
+Handshake packet at all. It is there so that the end of the handshake is a statement
+about the keys and not a constant: a byte that reaches the handshake layer by a path
+the receiver did not expect (another packet number space, a fault in the QUIC library)
+ends nothing.
+
+The server considers the client *confirmed* (not a replay) once the client's finish
+tag was accepted, that is once the handshake completed. An authenticated Handshake
+packet without it (an acknowledgement, say) confirms nothing an application may act
+on: a handshake that fails after such a packet was never confirmed.
 
 ## 5. Packet protection
 
@@ -238,6 +283,12 @@ number (as a 12-byte big-endian value, i.e. XORed into the last 8 bytes), the
 associated data is the packet header, and header protection is AES-128-ECB
 (RFC 9001 section 5.4.3) or ChaCha20 (section 5.4.4) of the 16 bytes that start 4
 bytes after the start of the packet number field.
+
+For ChaCha20 the first four of those bytes are the block counter, and all 2^32 values
+occur: they are ciphertext, or whatever a sender chose. An implementation MUST produce
+the mask for every one of them, `0xffffffff` included. ChaCha20 libraries that count
+the key stream they have left treat that block as the end of the stream and fail or
+panic there; the mask has to be taken from the block function itself.
 
 | Packets | Sender's secret | AEAD |
 |---|---|---|
@@ -461,17 +512,23 @@ In order; any failure drops the datagram:
    connection id, with zero reserved bits. Its frames are only PADDING, PING and
    CRYPTO; the CRYPTO frames are contiguous from offset 0 and contain exactly one
    well-formed message 1 (section 4.2), nothing less and nothing more.
-3. `ts` is within the window (section 4.5).
+3. `ts` is within the window (section 4.5). A server whose own clock cannot be read
+   as a time since the Unix epoch drops every first flight; it MUST NOT take a made-up
+   time (zero, say) in its place.
 4. Replay check (section 9), by `e_c`:
    * unknown: continue with step 5;
    * known with the same destination connection id, handshake still in progress, from
-     the address and port the flight was verified from: this is QUIC retransmitting
-     the flight; pass it on without further checks;
+     the address and port the flight was verified from, and with a message 1 that is
+     byte for byte the one on record (compared by its hash, in constant time): this is
+     QUIC retransmitting the flight; pass it on without further checks;
    * otherwise: drop.
-5. `DH(S_priv, e_c)`, open `hint`, find the user, open `sealed1`.
+5. `DH(S_priv, e_c)`, open `hint`, find the user, open `sealed1`. For a `uid` without a
+   user the server does the same work before it drops (section 4.2).
 6. `flags` names a known AEAD; the transport parameters parse and satisfy section 4.2;
-   the server settings for this connection are at most 512 bytes.
-7. Record the flight (section 9). If it cannot be recorded, drop.
+   the client hello is at most 512 bytes; the server settings for this connection are
+   at most 512 bytes.
+7. Record the flight (section 9). If it cannot be recorded (the table is full, or too
+   many recorded flights are still waiting for their connection), drop.
 
 Steps 1 to 4 need no public-key operation. Step 2 fails for everybody who does not
 know `S_pub`.
@@ -501,14 +558,19 @@ whose source port is not the server's port or, for a client with a port set (sec
 or behind other packets, a long-header packet that does not parse or lacks the fixed
 bit, whose version is not `0x42756401`, whose type is neither Initial nor Handshake (a
 server sends no 0-RTT packets and, in this version, no Retry), or whose destination
-connection id is not empty. A short-header packet MUST have the fixed bit set, and it
-ends the check: it is the rest of the datagram. The check covers all packets because
+connection id is not empty, or whose source connection id is not 8 bytes long (the
+length of every connection id a server issues). An Initial packet MUST have an empty
+token, and MUST NOT stand behind a Handshake packet in a datagram: a server puts its
+packets in the order of their spaces, and an Initial packet that somebody with `S_pub`
+made and appended to a recorded datagram would otherwise reach the connection behind
+the packet that gave it the Handshake keys, and end it. A short-header packet MUST
+have the fixed bit set, and it ends the check: it is the rest of the datagram. The check covers all packets because
 a Version Negotiation packet (version 0) behind a harmless one would otherwise end a
 handshake that has not authenticated anything yet.
 
 A client is as silent as a server towards anything that is not its connection:
 
-* Once the handshake completed (the finish byte of section 4.6 was read), a client
+* Once the handshake completed (the finish tag of section 4.6 was accepted), a client
   MUST drop every Initial packet. The server sends none from then on, so what arrives
   is a replay or made up.
 * Once its connection ended, for whatever reason, a client MUST drop every datagram
@@ -603,13 +665,37 @@ destination connection id of the flight and a state:
 
 * *pending*: verified, connection not yet created;
 * *active*: the handshake is in progress;
-* *finished*: the handshake completed or failed.
+* *finished*: the handshake completed or failed, or the connection was not created in
+  time.
 
 An entry is created in step 7 of section 8.1, and only then, so that parties without a
 valid user key cannot fill the table. A destination connection id that is already in
-the table cannot be recorded again. Each entry creates at most one connection. Entries
-are kept for 300 seconds, which is more than twice the timestamp window: by the time an
-entry is forgotten, its message 1 is rejected by its timestamp.
+the table cannot be recorded again. Each entry creates at most one connection. With the
+entry the server keeps the hash of message 1 (for step 4 of section 8.1), its `ts`,
+and, while the entry is pending, the state the handshake continues from: `ck`, `h`,
+`early_secret`, the client's transport parameters and its hello.
+
+A pending entry waits for the QUIC library to create its connection, and the library
+does not always do so: it ignores Initial packets while too many connections wait to
+be accepted, and says nothing about it. So a pending entry has a time of its own, 15
+seconds. After that it becomes *finished*: the handshake state is erased, the flight
+no longer counts as one in progress (its retransmissions and 0-RTT packets are
+dropped, step 4 of section 8.1 and section 8), and only what the replay check needs
+stays. A server also bounds the number of pending entries (this implementation: twice
+its accept backlog, 2048 by default) and drops new first flights while that many wait.
+Without both, a user who floods a server with first flights keeps the state of every
+one of them in memory for the whole lifetime of an entry. The handshake state of an
+entry is erased likewise when its connection takes it over or ends.
+
+Entries are kept for 300 seconds, which is more than twice the timestamp window: by the
+time an entry is forgotten, its message 1 is rejected by its timestamp. That holds
+while the server's clock runs forward. The 300 seconds are measured on a clock that
+cannot be set, the timestamp window on the clock of the day, which can: set back by
+more than the difference, it makes a message 1 fresh again whose entry is gone. An
+entry whose 300 seconds are over is therefore forgotten only if its `ts` is also more
+than 120 seconds behind the server's clock of the day at that moment; otherwise, and
+whenever that clock cannot be read, it stays for another 300 seconds and is looked at
+again. (A `ts` ahead of the clock stays as well: it is acceptable for a while yet.)
 
 When the table is full, new first flights are dropped until entries expire.
 
@@ -642,7 +728,28 @@ than the amplification limit of section 8 allows.
 * **Initial packets are not authenticated against holders of `S_pub`.** Such a party
   who also observes a handshake can inject Initial packets into it (a CONNECTION_CLOSE,
   or CRYPTO data that makes QUIC abort the connection) and so prevent it from
-  completing. It cannot make a handshake succeed with wrong keys.
+  completing. It cannot make a handshake succeed with wrong keys, and it cannot end
+  one: the end is the finish tag of section 4.6, in a Handshake packet. The time for
+  such packets is short. An endpoint discards the Initial keys with its first Handshake
+  packet (a client when it sends one, a server when it receives one), and a client
+  takes no Initial packet behind a Handshake packet of the same datagram (section 8.2).
+* **Removing a user does not remove what the user knows.** `S_pub`, and with it `DK`,
+  the mask and the Initial keys, belongs to everybody who ever was a user. A server
+  that drops a user's key no longer answers that user, but the user still recognises
+  the protocol on the wire, removes the mask, reads message 1 and message 2 of others
+  and can disturb their handshakes as described above. When a user is removed because
+  the user is no longer trusted, or a user's configuration may have leaked, the server
+  key MUST be replaced as well, and every remaining client given the new `S_pub`.
+* **User secrets can be guessed.** `UK` derived from a `secret` is as strong as the
+  secret. With `S_priv` and one recorded message 1, guesses are tested offline. With
+  `S_pub` alone they are tested against the server: a first flight made with the right
+  guess is answered, any other is met with silence, and nothing limits how many
+  somebody sends (it costs the server one X25519 each). The 16 bytes of section 3 keep
+  out what is typed as a password; they do not make a guessable secret safe.
+* **Whether a user id exists** is not told by the time a first flight takes: for an
+  unknown `uid` a server does the work of a wrong key (section 4.2). The lookup itself
+  is a table lookup by 8 bytes that the sender needed `S_pub` to seal and that only
+  the holder of `S_priv` reads.
 * **Identity hiding** rests on `S_priv` alone: with `S_priv`, recorded `hint`s reveal
   which user made which connection. `UK` and the traffic stay protected by the
   ephemeral keys.
@@ -765,7 +872,12 @@ than the amplification limit of section 8 allows.
 |---|---|
 | version | `0x42756401` |
 | timestamp window | 120 s either way |
-| replay table entry lifetime | 300 s |
+| replay table entry lifetime | 300 s, and until `ts` is 120 s behind the clock |
+| replay table: a flight waits for its connection | 15 s |
+| replay table: flights that wait at a time | twice the accept backlog (this implementation; 2048 by default) |
+| user secret | at least 16 bytes |
+| `sealed1`, `sealed2` | 16 to 1040 bytes |
+| server transport parameters | at most 509 bytes |
 | client hello, server settings | at most 512 bytes each |
 | handshake payload (`payload1`, `payload2`) | at most 1024 bytes |
 | first destination connection id | 16 bytes |
@@ -774,7 +886,7 @@ than the amplification limit of section 8 allows.
 | minimum datagram | 32 bytes (short header), 48 bytes (long header) |
 | minimum first datagram | 1200 bytes |
 | initial UDP payload size | 1232 bytes |
-| finish byte | `0x01` |
+| finish tag | 16 bytes |
 | port set: datagram rule | 3 datagrams, then 2 s without an answer (default) |
 | port set: acknowledgement rule | 2 s without a newly acknowledged packet (default) |
 | port set: scheduled change | every 24 to 36 s (default) |
@@ -782,9 +894,9 @@ than the amplification limit of section 8 allows.
 | port set: ports a server listens on | at most 1024 (this implementation) |
 
 Labels, all ASCII: `Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s`, `bud prologue`, `bud 0rtt`,
-`bud hs c`, `bud hs s`, `bud app c`, `bud app s`, `bud exp`, `bud key`, `bud iv`,
-`bud hp`, `bud ku`, `bud deploy`, `bud mask`, `bud initial`, `bud init c`, `bud init s`,
-`bud retry`, `bud uid`, `bud user key`.
+`bud hs c`, `bud hs s`, `bud app c`, `bud app s`, `bud exp`, `bud fin c`, `bud fin s`,
+`bud key`, `bud iv`, `bud hp`, `bud ku`, `bud deploy`, `bud mask`, `bud initial`,
+`bud init c`, `bud init s`, `bud retry`, `bud uid`, `bud user key`.
 
 ## 12. Not implemented yet, and deviations from the design
 
@@ -878,7 +990,10 @@ Deviations from the design document:
   instead of recomputing it.
 * **User id.** The design writes `BLAKE2s(UK, "... uid")` without fixing the
   construction. This specification fixes it as the unkeyed hash of the concatenation
-  `UK || "bud uid"`.
+  `UK || S_pub || "bud uid"` (section 3 says why the server key is in it).
+* **End of the handshake.** The design ends the handshake with one constant byte in
+  the Handshake space. This specification sends a tag derived from the handshake
+  secrets instead (sections 4.4 and 4.6).
 * **First datagram length.** The design asks for 1200 to 1232 bytes chosen by the
   profile and filled by a padding field in the first request. Without the profile the
   length is whatever QUIC produces (see above); the proxy layer can add its own
@@ -949,7 +1064,7 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   connection is gone from its tables. With an empty client connection id every
   datagram from the server's address "matches" the one connection while that
   connection exists, and none does afterwards. The client's filter (section 8.2)
-  drops Initial packets once the finish byte was read and everything once the
+  drops Initial packets once the finish tag was accepted and everything once the
   connection's driver has ended or the handshake was given up; the tests
   `a_client_whose_connection_ended_is_silent` and
   `a_proxy_client_with_a_dead_tunnel_is_silent` in `tests/silence.rs` hold it to that.

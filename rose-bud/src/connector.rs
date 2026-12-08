@@ -1,5 +1,6 @@
 //! The Bud client: one UDP socket and one QUIC connection per [`BudConnector::connect`].
 
+use crate::cid::SERVER_CID_LEN;
 use crate::config::{BUD_VERSION, BudTransport, MAX_CLIENT_HELLO};
 use crate::congestion::{AckWitness, ClosePass};
 use crate::crypto;
@@ -8,7 +9,7 @@ use crate::hop::{Hop, HopConfig, HopMemory, HopShared, HopStats, random_below};
 use crate::keys::{Deployment, ServerPublicKey, UserKey};
 use crate::mask::{Mask, Shape};
 use crate::packet::BudCipher;
-use crate::session::{ClientCrypto, ClientOutcome, ResetKey};
+use crate::session::{ClientCrypto, ClientOutcome, ResetKey, unix_now};
 use crate::socket::{Admission, BudSocket, SocketCounters};
 use crate::wire::{FIXED_BIT, LongHeader, LongType};
 use crate::{Error, Result};
@@ -119,6 +120,7 @@ impl Admission for ClientAdmission {
                 // packets a Bud server never sends (a Version Negotiation packet ends
                 // a handshake that has authenticated nothing yet).
                 let mut rest = datagram;
+                let mut handshake_seen = false;
                 while let Some(first) = rest.first() {
                     if first & 0x80 == 0 {
                         // A 1-RTT packet is the rest of the datagram.
@@ -128,16 +130,31 @@ impl Admission for ClientAdmission {
                         return false;
                     };
                     let known = header.version == BUD_VERSION
-                        // A server sends neither 0-RTT packets nor, in this protocol
-                        // version, Retry.
-                        && matches!(header.ty, LongType::Initial | LongType::Handshake)
-                        // The client's connection id is zero-length.
+                        // The client's connection id is zero-length, and a server's
+                        // has one length.
                         && header.dcid.is_empty()
-                        && !(header.ty == LongType::Initial
-                            && self.outcome.peer_finished.load(Ordering::Acquire));
+                        && header.scid.len() == SERVER_CID_LEN
+                        && match header.ty {
+                            // No token: a server has none to send. Not behind a
+                            // Handshake packet: a server puts the packets of a
+                            // datagram in the order of their keys, and an Initial
+                            // packet in that place was added by somebody who has the
+                            // server public key and nothing else. Not once the
+                            // handshake is over.
+                            LongType::Initial => {
+                                header.token_len == 0
+                                    && !handshake_seen
+                                    && !self.outcome.peer_finished.load(Ordering::Acquire)
+                            }
+                            LongType::Handshake => true,
+                            // A server sends neither 0-RTT packets nor, in this
+                            // protocol version, Retry.
+                            LongType::ZeroRtt | LongType::Retry => false,
+                        };
                     if !known {
                         return false;
                     }
+                    handshake_seen |= header.ty == LongType::Handshake;
                     rest = &rest[header.packet_len..];
                 }
                 true
@@ -273,9 +290,24 @@ impl BudConnector {
         config: BudConnectorConfig,
         memory: Arc<HopMemory>,
     ) -> Result<BudConnecting> {
+        Self::connect_with_crypto(socket, config, memory, |crypto| crypto)
+    }
+
+    /// [`BudConnector::connect_remembering`] with a say in what quinn gets as the
+    /// connection's crypto configuration: `wrap` is given the one of this protocol and
+    /// returns the one to use. (Tests put a client that breaks the handshake there.)
+    fn connect_with_crypto(
+        socket: std::net::UdpSocket,
+        config: BudConnectorConfig,
+        memory: Arc<HopMemory>,
+        wrap: impl FnOnce(Arc<ClientCrypto>) -> Arc<dyn quinn::crypto::ClientConfig>,
+    ) -> Result<BudConnecting> {
         if config.client_hello.len() > MAX_CLIENT_HELLO {
             return Err(Error::Config("client hello exceeds MAX_CLIENT_HELLO"));
         }
+        // The timestamp of message 1. A clock that gives none (it is set before 1970)
+        // is not replaced by a made-up time.
+        let timestamp = unix_now().ok_or(Error::Clock)?;
         // Reject low-order server keys up front: the handshake could never succeed.
         if crypto::dh(&crypto::random_array(), config.server_public_key.as_bytes()).is_none() {
             return Err(Error::InvalidKey);
@@ -341,14 +373,15 @@ impl BudConnector {
             .cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
         let endpoint = Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)?;
 
-        let mut client_config = quinn::ClientConfig::new(Arc::new(ClientCrypto {
+        let mut client_config = quinn::ClientConfig::new(wrap(Arc::new(ClientCrypto {
             server_public: config.server_public_key,
             deployment,
             user_key: config.user_key,
             cipher: config.cipher,
             client_hello: config.client_hello,
+            timestamp,
             outcome: outcome.clone(),
-        }));
+        })));
         client_config
             .version(BUD_VERSION)
             .transport_config(transport)

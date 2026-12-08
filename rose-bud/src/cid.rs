@@ -4,6 +4,7 @@ use aes::Aes128;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 /// Length of every connection id a Bud server issues.
 pub(crate) const SERVER_CID_LEN: usize = 8;
@@ -12,7 +13,8 @@ const NONCE_LEN: usize = 4;
 /// Recognises connection ids issued by this server process.
 ///
 /// The key is private to the server (it is not derived from the deployment key), so
-/// holders of the server public key cannot mint ids that pass the check.
+/// holders of the server public key cannot mint ids that pass the check. The cipher
+/// wipes it as it is dropped (the `zeroize` feature of the `aes` crate).
 #[derive(Clone)]
 pub(crate) struct CidAuthenticator {
     cipher: Aes128,
@@ -23,6 +25,14 @@ impl CidAuthenticator {
         Self {
             cipher: Aes128::new(key.into()),
         }
+    }
+
+    /// An authenticator with a key of its own, which nothing else holds.
+    pub(crate) fn random() -> Self {
+        let mut key: [u8; 16] = crate::crypto::random_array();
+        let authenticator = Self::new(&key);
+        key.zeroize();
+        authenticator
     }
 
     fn check_value(&self, nonce: &[u8]) -> [u8; SERVER_CID_LEN - NONCE_LEN] {

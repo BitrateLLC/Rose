@@ -17,7 +17,8 @@ Options:
                             (at most 1024 ports) for clients that change port
   --key PRIVATE_KEY         the server's private key (base64, from `bud-client keygen`)
   --user NAME:KEY           a user and its key (base64); may be repeated
-  --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret
+  --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret (a
+                            UUID or random text of at least 16 bytes, not a password)
   --congestion NAME         bbr (default), cubic or brutal (send at the rate each client
                             declares; clients that declare none get bbr)
   --max-send-mbps N         cap of the Brutal rate of any connection, in Mbit/s (0: no cap,
@@ -100,7 +101,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
                 let key = if flag == "--user" {
                     UserKey::from_base64(secret).map_err(|_| format!("{flag}: invalid key"))?
                 } else {
-                    UserKey::from_secret(secret)
+                    UserKey::from_secret(secret).map_err(|e| format!("{flag}: {e}"))?
                 };
                 users.push(BudUser::new(name, key));
             }

@@ -145,8 +145,8 @@ fn client_options_are_parsed_with_and_without_the_command_word() {
     list.extend_from_slice(&["--padding", "4096"]);
     assert_eq!(client(&list).config.request_padding, 4096);
     assert_eq!(
-        derived.config.user_key.uid(),
-        UserKey::from_secret("correct horse battery staple").uid()
+        derived.config.user_key,
+        UserKey::from_secret("correct horse battery staple").unwrap()
     );
 }
 
@@ -243,8 +243,11 @@ fn bad_client_options_are_refused() {
         // More than a request may carry: every request would fail.
         ("--padding", "4097"),
         ("--padding", "65535"),
-        // A key derived from nothing is a key everybody has.
+        // A key derived from nothing is a key everybody has, and one derived from a
+        // short text is a key that is found by trying.
         ("--user-secret", ""),
+        ("--user-secret", "hunter2"),
+        ("--user-secret", "fifteen bytes !"),
         // Brutal has no rate to send at.
         ("--congestion", "brutal"),
     ] {

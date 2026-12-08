@@ -1484,14 +1484,14 @@ fn parse_bud_users(
             (Some(key), None) => {
                 rose_bud::UserKey::from_base64(key).map_err(|e| format!("{upath}.key: {e}"))?
             }
-            (None, Some(secret)) if !secret.is_empty() => rose_bud::UserKey::from_secret(secret),
-            (None, Some(_)) => return Err(format!("{upath}.secret must not be empty")),
+            (None, Some(secret)) => rose_bud::UserKey::from_secret(secret)
+                .map_err(|e| format!("{upath}.secret: {e}"))?,
             _ => return Err(format!("{upath}: specify exactly one of 'key' or 'secret'")),
         };
         // Users are told apart by their key alone; the listener would refuse this at bind.
         if let Some(other) = users
             .iter()
-            .find(|u: &&rose_bud::BudUser| u.key.uid() == key.uid())
+            .find(|u: &&rose_bud::BudUser| u.key == key)
         {
             return Err(format!(
                 "{upath}: user '{name}' has the same key as user '{}'",
@@ -2108,7 +2108,8 @@ mod tests {
             (r#"[{ "key": "KEY" }]"#, "name is required"),
             (r#"[{ "name": "alice" }]"#, "exactly one of 'key' or 'secret'"),
             (r#"[{ "name": "alice", "key": "KEY", "secret": "s" }]"#, "exactly one of"),
-            (r#"[{ "name": "alice", "secret": "" }]"#, "secret must not be empty"),
+            (r#"[{ "name": "alice", "secret": "" }]"#, "secret: user secret too short"),
+            (r#"[{ "name": "alice", "secret": "fifteen bytes !" }]"#, "at least 16 bytes"),
             (r#"[{ "name": "", "key": "KEY" }]"#, "name must not be empty"),
             (r#"[{ "name": "alice", "key": "KEY", "send_mbps": 0.000001 }]"#, "send_mbps:"),
             (r#"[{ "name": "alice", "key": "short" }]"#, "users[0].key:"),

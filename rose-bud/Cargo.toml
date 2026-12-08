@@ -10,13 +10,13 @@ keywords = ["bud", "quic", "noise", "proxy", "tokio"]
 categories = ["network-programming", "asynchronous", "cryptography"]
 
 [dependencies]
-aes = "0.9"
-aes-gcm = "0.11"
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 base64ct = { version = "1", features = ["alloc"] }
 blake2 = "0.10"
 bytes = "1"
-chacha20 = "0.10"
-chacha20poly1305 = "0.11"
+chacha20 = { version = "0.10", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }

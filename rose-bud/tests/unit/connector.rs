@@ -12,13 +12,21 @@ fn admission() -> ClientAdmission {
 
 /// A long-header packet as a server sends it to a client: no destination id.
 fn long(first: u8, version: u32, dcid: &[u8]) -> Vec<u8> {
+    long_from(first, version, dcid, &[1, 2, 3, 4, 5, 6, 7, 8], &[])
+}
+
+/// A long-header packet with the source id and, for an Initial packet, the token
+/// given.
+fn long_from(first: u8, version: u32, dcid: &[u8], scid: &[u8], token: &[u8]) -> Vec<u8> {
     let mut out = vec![first];
     out.extend_from_slice(&version.to_be_bytes());
     out.push(dcid.len() as u8);
     out.extend_from_slice(dcid);
-    out.extend_from_slice(&[8, 1, 2, 3, 4, 5, 6, 7, 8]);
+    out.push(scid.len() as u8);
+    out.extend_from_slice(scid);
     if first & 0x30 == 0 {
-        out.push(0);
+        out.push(token.len() as u8);
+        out.extend_from_slice(token);
     }
     out.extend_from_slice(&[0x40, 100]);
     out.extend_from_slice(&[0u8; 100]);
@@ -109,6 +117,70 @@ fn every_packet_of_a_datagram_is_checked() {
     a.outcome.peer_finished.store(true, Ordering::Release);
     assert!(admit(&a, &handshake));
     assert!(!admit(&a, &[handshake.as_slice(), &initial].concat()));
+}
+
+/// A server puts the packets of a datagram in the order of their keys: Initial,
+/// Handshake, 1-RTT. An Initial packet behind a Handshake packet was put there by
+/// somebody who can make Initial packets (the server public key is enough) and
+/// nothing else, to have its CRYPTO data taken for the handshake's.
+#[test]
+fn no_initial_packet_behind_a_handshake_packet() {
+    let a = admission();
+    let initial = long(0xc0, BUD_VERSION, &[]);
+    let handshake = long(0xe0, BUD_VERSION, &[]);
+    let short = [0x40u8; 40];
+    let join = |packets: &[&[u8]]| packets.concat();
+
+    // What a server sends.
+    for good in [
+        join(&[&initial]),
+        join(&[&initial, &initial]),
+        join(&[&initial, &handshake]),
+        join(&[&initial, &handshake, &handshake]),
+        join(&[&initial, &handshake, &short]),
+        join(&[&handshake, &handshake, &short]),
+    ] {
+        assert!(admit(&a, &good), "{} bytes", good.len());
+    }
+    // What it does not.
+    for bad in [
+        join(&[&initial, &handshake, &initial]),
+        join(&[&handshake, &initial]),
+        join(&[&handshake, &initial, &short]),
+        join(&[&handshake, &handshake, &initial]),
+        join(&[&initial, &handshake, &initial, &handshake]),
+    ] {
+        assert!(!admit(&a, &bad), "{} bytes", bad.len());
+    }
+}
+
+/// A server has no token to send, and its connection ids have one length.
+#[test]
+fn a_servers_packets_have_no_token_and_an_eight_byte_source_id() {
+    let a = admission();
+    let scid = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    assert!(admit(&a, &long_from(0xc0, BUD_VERSION, &[], &scid, &[])));
+    assert!(admit(&a, &long_from(0xe0, BUD_VERSION, &[], &scid, &[])));
+
+    // A token, alone and behind a good packet.
+    let with_token = long_from(0xc0, BUD_VERSION, &[], &scid, &[7; 16]);
+    assert!(!admit(&a, &with_token));
+    let good = long(0xc0, BUD_VERSION, &[]);
+    assert!(!admit(&a, &[good.as_slice(), &with_token].concat()));
+    assert!(!admit(&a, &long_from(0xc0, BUD_VERSION, &[], &scid, &[0])));
+
+    // Any other length of the source id, on both packet types.
+    for len in [0usize, 1, 7, 9, 16, 20] {
+        let other = vec![9u8; len];
+        for first in [0xc0u8, 0xe0] {
+            let packet = long_from(first, BUD_VERSION, &[], &other, &[]);
+            assert!(!admit(&a, &packet), "{first:#x}, {len} bytes");
+            assert!(
+                !admit(&a, &[good.as_slice(), &packet].concat()),
+                "{first:#x}, {len} bytes, behind a good packet"
+            );
+        }
+    }
 }
 
 /// Forwards between a client and `server`, every datagram `one_way` late, and nothing
@@ -267,4 +339,158 @@ async fn a_released_close_leaves_at_once() {
     }
     assert!(took < Duration::from_millis(1200), "{took:?}");
     assert_eq!(client.connection.stats().path.cwnd, u64::MAX);
+}
+
+/// The session of this protocol, with a finish tag that is wrong: everything up to it
+/// is what a client sends, and the Handshake packet that carries it authenticates.
+struct WrongFinish(Box<dyn quinn::crypto::Session>);
+
+impl quinn::crypto::Session for WrongFinish {
+    fn initial_keys(&self, dst_cid: &ConnectionId, side: quinn_proto::Side) -> quinn::crypto::Keys {
+        self.0.initial_keys(dst_cid, side)
+    }
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        self.0.handshake_data()
+    }
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        self.0.peer_identity()
+    }
+    fn early_crypto(
+        &self,
+    ) -> Option<(
+        Box<dyn quinn::crypto::HeaderKey>,
+        Box<dyn quinn::crypto::PacketKey>,
+    )> {
+        self.0.early_crypto()
+    }
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.0.early_data_accepted()
+    }
+    fn is_handshaking(&self) -> bool {
+        self.0.is_handshaking()
+    }
+    fn read_handshake(
+        &mut self,
+        buf: &[u8],
+    ) -> std::result::Result<bool, quinn_proto::TransportError> {
+        self.0.read_handshake(buf)
+    }
+    fn transport_parameters(
+        &self,
+    ) -> std::result::Result<
+        Option<quinn_proto::transport_parameters::TransportParameters>,
+        quinn_proto::TransportError,
+    > {
+        self.0.transport_parameters()
+    }
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
+        let before = buf.len();
+        let keys = self.0.write_handshake(buf);
+        // Message 1 comes without keys; the tag comes with the 1-RTT keys.
+        if keys.is_some() && buf.len() - before == crate::noise::FINISH_LEN {
+            buf[before] ^= 0x01;
+        }
+        keys
+    }
+    fn next_1rtt_keys(
+        &mut self,
+    ) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
+        self.0.next_1rtt_keys()
+    }
+    fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.0.is_valid_retry(orig_dst_cid, header, payload)
+    }
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> std::result::Result<(), quinn::crypto::ExportKeyingMaterialError> {
+        self.0.export_keying_material(output, label, context)
+    }
+}
+
+struct WrongFinishConfig(Arc<ClientCrypto>);
+
+impl quinn::crypto::ClientConfig for WrongFinishConfig {
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        server_name: &str,
+        params: &quinn_proto::transport_parameters::TransportParameters,
+    ) -> std::result::Result<Box<dyn quinn::crypto::Session>, quinn::ConnectError> {
+        let session = self.0.clone().start_session(version, server_name, params)?;
+        Ok(Box::new(WrongFinish(session)))
+    }
+}
+
+/// What [`BudIncoming::handshake_confirmed`](crate::BudIncoming::handshake_confirmed)
+/// says of a client whose Handshake packet authenticated and whose handshake did not
+/// complete. The packet proves the keys; it is not the end of the handshake, and a
+/// connection that was lost before that end is not confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handshake_that_was_not_finished_is_not_confirmed() {
+    use crate::keys::ServerKeys;
+    use crate::listener::{BudListener, BudListenerConfig, BudUser};
+
+    const STEP: Duration = Duration::from_secs(20);
+
+    let keys = ServerKeys::generate();
+    let public_key = keys.public_key();
+    let user_key = UserKey::generate();
+    let listener = BudListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        BudListenerConfig::new(keys, vec![BudUser::new("alice", user_key.clone())]),
+    )
+    .expect("listener");
+    let config = || BudConnectorConfig::new(listener.local_addr(), public_key, user_key.clone());
+    let socket = || std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+
+    // A client that does everything right but its finish tag.
+    let attempt = BudConnector::connect_with_crypto(socket(), config(), Arc::default(), |crypto| {
+        Arc::new(WrongFinishConfig(crypto))
+    })
+    .expect("connect");
+    let client = tokio::spawn(attempt.established());
+    let mut incoming = tokio::time::timeout(STEP, listener.accept())
+        .await
+        .expect("an accepted connection")
+        .expect("listener");
+    let confirmed = tokio::time::timeout(STEP, incoming.handshake_confirmed())
+        .await
+        .expect("the handshake ends");
+    assert!(!confirmed, "a wrong finish tag confirmed the client");
+    // The server ended the connection over the tag.
+    match tokio::time::timeout(STEP, incoming.connection.closed())
+        .await
+        .expect("the connection ends")
+    {
+        quinn::ConnectionError::TransportError(error) => {
+            assert_eq!(
+                error.code,
+                quinn_proto::TransportErrorCode::PROTOCOL_VIOLATION,
+                "{error}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // The client had the server's tag and took its own handshake for complete; what
+    // it is told afterwards is not this test's matter.
+    let _ = client.await.expect("client task");
+
+    // The same listener, a client that finishes: confirmed.
+    let attempt =
+        BudConnector::connect_with_crypto(socket(), config(), Arc::default(), |crypto| crypto)
+            .expect("connect");
+    let client = tokio::spawn(attempt.established());
+    let mut incoming = tokio::time::timeout(STEP, listener.accept())
+        .await
+        .expect("an accepted connection")
+        .expect("listener");
+    assert!(
+        tokio::time::timeout(STEP, incoming.handshake_confirmed())
+            .await
+            .expect("the handshake ends")
+    );
+    client.await.expect("client task").expect("handshake");
 }

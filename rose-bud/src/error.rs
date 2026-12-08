@@ -9,6 +9,15 @@ pub enum Error {
     #[error("invalid key encoding")]
     InvalidKey,
 
+    #[error(
+        "user secret too short: at least 16 bytes, and it must be a UUID or a randomly \
+         generated text, not a password"
+    )]
+    WeakSecret,
+
+    #[error("the system clock is set before 1970")]
+    Clock,
+
     #[error("invalid configuration: {0}")]
     Config(&'static str),
 

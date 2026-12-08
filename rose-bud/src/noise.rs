@@ -11,9 +11,9 @@
 //! layouts and the key schedule are specified in `PROTOCOL.md`.
 
 use crate::crypto::{self, HASH_LEN, TAG_LEN};
-use crate::keys::{ServerKeys, UID_LEN, UserKey};
+use crate::keys::{ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 use crate::{BUD_VERSION, Error, Result};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const PROTOCOL_NAME: &[u8] = b"Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s";
 const LABEL_PROLOGUE: &[u8] = b"bud prologue";
@@ -23,6 +23,15 @@ const LABEL_HS_SERVER: &[u8] = b"bud hs s";
 const LABEL_APP_CLIENT: &[u8] = b"bud app c";
 const LABEL_APP_SERVER: &[u8] = b"bud app s";
 const LABEL_EXPORTER: &[u8] = b"bud exp";
+const LABEL_FINISH_CLIENT: &[u8] = b"bud fin c";
+const LABEL_FINISH_SERVER: &[u8] = b"bud fin s";
+
+/// Length of a finish tag: what each side sends as its Handshake-level CRYPTO data.
+pub(crate) const FINISH_LEN: usize = 16;
+
+/// What stands in for the key of a user nobody knows, so that a message 1 with an
+/// unknown user id costs what one with a known id and a wrong key costs.
+const NO_USER_KEY: [u8; 32] = [0u8; 32];
 
 /// Accepted clock difference between client and server, in seconds.
 pub const TIMESTAMP_WINDOW_SECS: u32 = 120;
@@ -41,6 +50,14 @@ pub(crate) const MAX_PAYLOAD_LEN: usize = 1024;
 pub(crate) fn timestamp_fresh(timestamp: u32, now: u32) -> bool {
     let diff = now.wrapping_sub(timestamp) as i32;
     diff.unsigned_abs() <= TIMESTAMP_WINDOW_SECS
+}
+
+/// Whether `timestamp` lies before the accepted window of `now`: too old, and for good
+/// on a clock that runs forward. A timestamp ahead of the window is not expired; it
+/// has its time in the window still to come.
+pub(crate) fn timestamp_expired(timestamp: u32, now: u32) -> bool {
+    let diff = now.wrapping_sub(timestamp) as i32;
+    diff > TIMESTAMP_WINDOW_SECS as i32
 }
 
 /// The running handshake hash and chaining key.
@@ -99,18 +116,22 @@ impl Symmetric {
 
 impl Drop for Symmetric {
     fn drop(&mut self) {
+        self.h.zeroize();
         self.ck.zeroize();
     }
 }
 
 /// Secrets produced by a completed handshake.
-#[derive(Clone)]
 pub(crate) struct TrafficSecrets {
     pub(crate) handshake_client: [u8; HASH_LEN],
     pub(crate) handshake_server: [u8; HASH_LEN],
     pub(crate) app_client: [u8; HASH_LEN],
     pub(crate) app_server: [u8; HASH_LEN],
     pub(crate) exporter: [u8; HASH_LEN],
+    /// The finish tag the client sends, and the server expects.
+    pub(crate) finish_client: [u8; FINISH_LEN],
+    /// The finish tag the server sends, and the client expects.
+    pub(crate) finish_server: [u8; FINISH_LEN],
 }
 
 impl TrafficSecrets {
@@ -121,8 +142,19 @@ impl TrafficSecrets {
             app_client: sym.derive(LABEL_APP_CLIENT),
             app_server: sym.derive(LABEL_APP_SERVER),
             exporter: sym.derive(LABEL_EXPORTER),
+            finish_client: finish_tag(sym, LABEL_FINISH_CLIENT),
+            finish_server: finish_tag(sym, LABEL_FINISH_SERVER),
         }
     }
+}
+
+/// The first [`FINISH_LEN`] bytes of the secret derived for `label`.
+fn finish_tag(sym: &Symmetric, label: &[u8]) -> [u8; FINISH_LEN] {
+    let mut secret = sym.derive(label);
+    let mut tag = [0u8; FINISH_LEN];
+    tag.copy_from_slice(&secret[..FINISH_LEN]);
+    secret.zeroize();
+    tag
 }
 
 impl Drop for TrafficSecrets {
@@ -132,6 +164,8 @@ impl Drop for TrafficSecrets {
         self.app_client.zeroize();
         self.app_server.zeroize();
         self.exporter.zeroize();
+        self.finish_client.zeroize();
+        self.finish_server.zeroize();
     }
 }
 
@@ -145,16 +179,20 @@ pub(crate) struct ClientHandshake {
 impl ClientHandshake {
     /// Builds message 1. `ephemeral_secret` must be 32 fresh random bytes.
     pub(crate) fn start(
-        server_public: &[u8; 32],
+        server_public: &ServerPublicKey,
         user_key: &UserKey,
         flags: u16,
         timestamp: u32,
         payload: &[u8],
         ephemeral_secret: [u8; 32],
     ) -> Result<(Self, Vec<u8>)> {
+        // Wiped on every way out of here, the ones that fail included.
+        let ephemeral_secret = Zeroizing::new(ephemeral_secret);
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(Error::PayloadTooLarge);
         }
+        let uid = user_key.uid(server_public);
+        let server_public = server_public.as_bytes();
         let ephemeral_public = crypto::public_key(&ephemeral_secret);
         let mut sym = Symmetric::new(server_public, timestamp);
 
@@ -167,7 +205,7 @@ impl ClientHandshake {
         shared.zeroize();
         // hint
         let mut hint_plain = [0u8; HINT_PLAIN_LEN];
-        hint_plain[..UID_LEN].copy_from_slice(&user_key.uid());
+        hint_plain[..UID_LEN].copy_from_slice(&uid);
         hint_plain[UID_LEN..].copy_from_slice(&flags.to_be_bytes());
         let hint = crypto::seal(&k1, &sym.h, &hint_plain);
         k1.zeroize();
@@ -190,7 +228,7 @@ impl ClientHandshake {
         Ok((
             Self {
                 sym,
-                ephemeral_secret,
+                ephemeral_secret: *ephemeral_secret,
                 early_secret,
             },
             message,
@@ -322,11 +360,23 @@ impl ServerHandshake {
         let mut uid = [0u8; UID_LEN];
         uid.copy_from_slice(&hint_plain[..UID_LEN]);
         let flags = u16::from_be_bytes([hint_plain[UID_LEN], hint_plain[UID_LEN + 1]]);
-        // psk
-        let user_key = lookup(&uid).ok_or(Error::UnknownUser)?;
-        let mut k2 = sym.mix_key_and_hash(user_key.as_bytes());
-        let payload = crypto::open(&k2, &sym.h, message.sealed).ok_or(Error::HandshakeAuth)?;
+        // psk. For a user id nobody knows the same work is done with a key that opens
+        // nothing: what the answer to "is there such a user" costs must not depend on
+        // the answer, or whoever holds the server public key reads it off the time a
+        // server takes for a first flight.
+        let user_key = lookup(&uid);
+        let mut k2 = sym.mix_key_and_hash(match &user_key {
+            Some(key) => key.as_bytes(),
+            None => &NO_USER_KEY,
+        });
+        let payload = crypto::open(&k2, &sym.h, message.sealed);
         k2.zeroize();
+        if user_key.is_none() {
+            // Whatever the opening said: a message sealed under the stand-in key is
+            // nobody's.
+            return Err(Error::UnknownUser);
+        }
+        let payload = payload.ok_or(Error::HandshakeAuth)?;
         sym.mix_hash(message.sealed);
 
         let early_secret = sym.derive(LABEL_EARLY);
@@ -355,17 +405,18 @@ impl ServerHandshake {
         payload: &[u8],
         ephemeral_secret: [u8; 32],
     ) -> Result<(Vec<u8>, TrafficSecrets)> {
+        // Wiped on every way out of here, the ones that fail included.
+        let ephemeral_secret = Zeroizing::new(ephemeral_secret);
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(Error::PayloadTooLarge);
         }
-        let mut ephemeral_secret = ephemeral_secret;
         let ephemeral_public = crypto::public_key(&ephemeral_secret);
         // e
         self.sym.mix_hash(&ephemeral_public);
         self.sym.mix_chain(&ephemeral_public);
         // ee
         let shared = crypto::dh(&ephemeral_secret, &self.client_ephemeral);
-        ephemeral_secret.zeroize();
+        drop(ephemeral_secret);
         let mut shared = shared.ok_or(Error::HandshakeAuth)?;
         let mut k3 = self.sym.mix_key(&shared);
         shared.zeroize();

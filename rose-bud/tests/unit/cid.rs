@@ -51,3 +51,15 @@ fn generator() {
         assert!(generator.validate(&cid).is_err());
     }
 }
+
+#[test]
+fn a_key_of_its_own() {
+    // Two authenticators made without a key share none: the ids of one are junk to
+    // the other.
+    let (a, b) = (CidAuthenticator::random(), CidAuthenticator::random());
+    let cid = a.issue(random_array());
+    assert!(a.is_issued(&cid));
+    assert!(!b.is_issued(&cid));
+    // A copy has the key of the original.
+    assert!(a.clone().is_issued(&cid));
+}

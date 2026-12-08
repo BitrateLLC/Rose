@@ -1,9 +1,11 @@
 use super::*;
 use crate::BudHandshakeData;
 use crate::config::zero_rtt_parameters;
-use crate::noise::ClientHandshake;
+use crate::crypto;
+use crate::flight::PENDING_LIFETIME;
+use crate::noise::{ClientHandshake, FINISH_LEN};
 use crate::packet::tests::client_initial;
-use crate::session::{ClientCrypto, ClientOutcome, FINISH};
+use crate::session::{BudSession, ClientCrypto, ClientOutcome};
 use bytes::BytesMut;
 use quinn::crypto::{ClientConfig as _, PacketKey, ServerConfig as _, Session};
 use quinn_proto::ConnectionId;
@@ -17,17 +19,29 @@ struct Fixture {
 }
 
 fn fixture_with(capacity: usize, settings: ServerSettings, accept_zero_rtt: bool) -> Fixture {
+    fixture_waiting(capacity, capacity, settings, accept_zero_rtt)
+}
+
+/// A fixture whose cache holds `capacity` entries, `waiting` of them not yet accepted.
+fn fixture_waiting(
+    capacity: usize,
+    waiting: usize,
+    settings: ServerSettings,
+    accept_zero_rtt: bool,
+) -> Fixture {
     let keys = ServerKeys::generate();
     let public = keys.public_key();
     let user = UserKey::generate();
     let shared = Arc::new(ServerShared {
         deployment: Deployment::new(&public),
         keys,
-        cache: ReplayCache::new(capacity),
+        cache: ReplayCache::new(capacity, waiting),
         accept_zero_rtt,
-        users: RwLock::new(build_user_table(vec![BudUser::new("alice", user.clone())]).unwrap()),
+        users: RwLock::new(
+            build_user_table(vec![BudUser::new("alice", user.clone())], &public).unwrap(),
+        ),
         settings,
-        cid: CidAuthenticator::new(&crypto::random_array()),
+        cid: CidAuthenticator::random(),
         counters: FilterCounters::default(),
         closed: AtomicBool::new(false),
     });
@@ -40,6 +54,11 @@ fn fixture_with(capacity: usize, settings: ServerSettings, accept_zero_rtt: bool
 
 fn fixture() -> Fixture {
     fixture_with(1024, ServerSettings::Static(b"settings".to_vec()), true)
+}
+
+/// The clock, as the filter reads it.
+fn clock() -> u32 {
+    unix_now().expect("a clock set after 1970")
 }
 
 fn count(counter: &AtomicU64) -> u64 {
@@ -65,7 +84,7 @@ fn payload(hello: &[u8]) -> Vec<u8> {
 
 fn message1(f: &Fixture, user: &UserKey, timestamp: u32, flags: u16, payload: &[u8]) -> Vec<u8> {
     ClientHandshake::start(
-        f.public.as_bytes(),
+        &f.public,
         user,
         flags,
         timestamp,
@@ -124,7 +143,7 @@ fn admit(f: &Fixture, datagram: &[u8]) -> bool {
 fn a_valid_first_flight_is_admitted_once() {
     let f = fixture();
     let dcid = crypto::random_array();
-    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let message = message1(&f, &f.user, clock(), 1, &payload(b"hello"));
     let flight = first_flight(&f, &dcid, &message);
 
     assert!(admit(&f, &flight));
@@ -142,14 +161,14 @@ fn a_valid_first_flight_is_admitted_once() {
     assert_eq!(f.shared.cache.len(), 1);
 
     // The accept loop gets exactly what was verified.
-    let (ephemeral, verified_flight) = f.shared.cache.begin_accept(&dcid).unwrap();
+    let (ephemeral, verified_flight) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
     assert_eq!(ephemeral[..], message[4..36]);
     assert_eq!(verified_flight.user.name, "alice");
     assert_eq!(verified_flight.client_hello, b"hello");
     assert_eq!(verified_flight.cipher, BudCipher::ChaCha20Poly1305);
     assert_eq!(verified_flight.remote, REMOTE.parse().unwrap());
     assert!(!verified_flight.is_confirmed());
-    assert!(f.shared.cache.begin_accept(&dcid).is_none());
+    assert!(f.shared.cache.begin_accept(&dcid, Instant::now()).is_none());
 
     // 0-RTT packets for this connection id are let through while the handshake runs.
     let zero_rtt = early_packet(&dcid);
@@ -171,7 +190,7 @@ fn a_verified_first_flight_begins_a_connection_from_its_address_only() {
     let remote: SocketAddr = REMOTE.parse().unwrap();
     let other: SocketAddr = "203.0.113.77:9".parse().unwrap();
     let dcid = crypto::random_array();
-    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let message = message1(&f, &f.user, clock(), 1, &payload(b"hello"));
     let flight = first_flight(&f, &dcid, &message);
 
     // Not before it was verified.
@@ -199,7 +218,7 @@ fn nothing_of_a_first_flight_is_taken_from_another_address() {
     let other: SocketAddr = "203.0.113.77:9".parse().unwrap();
     let same_host: SocketAddr = "192.0.2.7:4434".parse().unwrap();
     let dcid = crypto::random_array();
-    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let message = message1(&f, &f.user, clock(), 1, &payload(b"hello"));
     let flight = first_flight(&f, &dcid, &message);
     let again = datagram(&f, &dcid, 1, crypto_frame(0, &message));
     let early = early_packet(&dcid);
@@ -238,7 +257,7 @@ fn nothing_of_a_first_flight_is_taken_from_another_address() {
     assert_eq!(f.shared.cache.len(), 1);
 
     // After the handshake nothing of the flight passes from anywhere.
-    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid).unwrap();
+    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
     f.shared.cache.finish(&ephemeral);
     for datagram in [&early, &again, &both, &two] {
         assert!(!admits(datagram, remote));
@@ -547,7 +566,7 @@ async fn a_completed_handshake_asks_for_its_place_by_itself() {
 #[test]
 fn replay_under_another_connection_id() {
     let f = fixture();
-    let message = message1(&f, &f.user, unix_now(), 0, &payload(b""));
+    let message = message1(&f, &f.user, clock(), 0, &payload(b""));
     let first: [u8; 16] = crypto::random_array();
     let second: [u8; 16] = crypto::random_array();
     assert!(admit(&f, &first_flight(&f, &first, &message)));
@@ -556,10 +575,15 @@ fn replay_under_another_connection_id() {
     assert!(!admit(&f, &first_flight(&f, &second, &message)));
     assert_eq!(count(&f.shared.counters.replayed), 1);
     assert_eq!(count(&f.shared.counters.accepted), 1);
-    assert!(f.shared.cache.begin_accept(&second).is_none());
+    assert!(
+        f.shared
+            .cache
+            .begin_accept(&second, Instant::now())
+            .is_none()
+    );
 
     // A different message 1 under a connection id that is in use is turned away too.
-    let other = message1(&f, &f.user, unix_now(), 0, &payload(b""));
+    let other = message1(&f, &f.user, clock(), 0, &payload(b""));
     assert!(!admit(&f, &first_flight(&f, &first, &other)));
     assert_eq!(count(&f.shared.counters.overflow), 1);
     assert_eq!(f.shared.cache.len(), 1);
@@ -568,7 +592,7 @@ fn replay_under_another_connection_id() {
 #[test]
 fn stale_timestamps() {
     let f = fixture();
-    let now = unix_now();
+    let now = clock();
     let window = noise::TIMESTAMP_WINDOW_SECS;
     for stamp in [now - window - 5, now + window + 5, now - 86_400, 0] {
         let message = message1(&f, &f.user, stamp, 0, &payload(b""));
@@ -602,7 +626,7 @@ fn stale_timestamps() {
 #[test]
 fn unknown_users_and_bad_contents() {
     let f = fixture();
-    let now = unix_now();
+    let now = clock();
 
     let stranger = message1(&f, &UserKey::generate(), now, 0, &payload(b""));
     assert!(!admit(
@@ -658,7 +682,7 @@ fn unknown_users_and_bad_contents() {
 fn malformed_first_packets() {
     let f = fixture();
     let dcid: [u8; 16] = crypto::random_array();
-    let message = message1(&f, &f.user, unix_now(), 0, &payload(b""));
+    let message = message1(&f, &f.user, clock(), 0, &payload(b""));
     let deployment = &f.shared.deployment;
     let good = crypto_frame(0, &message);
     let padded = |mut frames: Vec<u8>, len: usize| {
@@ -726,7 +750,7 @@ fn malformed_first_packets() {
 #[test]
 fn full_cache_turns_new_flights_away() {
     let f = fixture_with(2, ServerSettings::Static(Vec::new()), true);
-    let now = unix_now();
+    let now = clock();
     for _ in 0..2 {
         let message = message1(&f, &f.user, now, 0, &payload(b""));
         assert!(admit(
@@ -752,12 +776,12 @@ fn settings_provider() {
         [user.name.as_bytes(), b":", hello].concat()
     });
     let f = fixture_with(16, ServerSettings::Dynamic(provider), true);
-    let now = unix_now();
+    let now = clock();
 
     let dcid = crypto::random_array();
     let message = message1(&f, &f.user, now, 0, &payload(b"hi"));
     assert!(admit(&f, &first_flight(&f, &dcid, &message)));
-    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid).unwrap();
+    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
     let (verified, _) = f.shared.cache.take_verified(&ephemeral).unwrap();
     assert_eq!(verified.settings, b"alice:hi");
 
@@ -951,7 +975,7 @@ fn every_packet_of_a_datagram_is_checked() {
 fn a_first_flight_with_company() {
     let f = fixture();
     let dcid: [u8; 16] = crypto::random_array();
-    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let message = message1(&f, &f.user, clock(), 1, &payload(b"hello"));
     let flight = first_flight(&f, &dcid, &message);
     let with = |tail: &[u8]| [flight.as_slice(), tail].concat();
     let issued = f.shared.cid.issue([1, 2, 3, 4]);
@@ -1009,22 +1033,33 @@ fn a_first_flight_with_company() {
 
 #[test]
 fn user_table() {
+    let f = fixture();
     let key = UserKey::generate();
     assert!(matches!(
-        build_user_table(Vec::new()),
+        build_user_table(Vec::new(), &f.public),
         Err(Error::MissingUsers)
     ));
     let twice = vec![
         BudUser::new("a", key.clone()),
         BudUser::new("b", key.clone()),
     ];
-    assert!(matches!(build_user_table(twice), Err(Error::DuplicateUser)));
-    let table = build_user_table(vec![BudUser::new("a", key.clone())]).unwrap();
-    assert_eq!(table[&key.uid()].name, "a");
+    assert!(matches!(
+        build_user_table(twice, &f.public),
+        Err(Error::DuplicateUser)
+    ));
+    let table = build_user_table(vec![BudUser::new("a", key.clone())], &f.public).unwrap();
+    assert_eq!(table[&key.uid(&f.public)].name, "a");
+    // The ids are those of this server's key: under another server's the same user
+    // is not found.
+    let elsewhere = ServerKeys::generate().public_key();
+    assert!(!table.contains_key(&key.uid(&elsewhere)));
 
-    let f = fixture();
-    assert_eq!(f.shared.lookup_user(&f.user.uid()).unwrap().name, "alice");
-    assert!(f.shared.lookup_user(&key.uid()).is_none());
+    assert_eq!(
+        f.shared.lookup_user(&f.user.uid(&f.public)).unwrap().name,
+        "alice"
+    );
+    assert!(f.shared.lookup_user(&key.uid(&f.public)).is_none());
+    assert!(f.shared.lookup_user(&f.user.uid(&elsewhere)).is_none());
 }
 
 /// Sends one packet from `local` to `remote`, returning whether it authenticated.
@@ -1069,6 +1104,7 @@ fn session_state_machine() {
             user_key: f.user.clone(),
             cipher,
             client_hello: b"client hello".to_vec(),
+            timestamp: clock(),
             outcome: outcome.clone(),
         });
         assert!(
@@ -1103,7 +1139,7 @@ fn session_state_machine() {
         // Server: the socket filter verifies the flight, the accept loop claims it.
         let dcid: [u8; 16] = crypto::random_array();
         assert!(admit(&f, &first_flight(&f, &dcid, &message1)));
-        let (_, flight) = f.shared.cache.begin_accept(&dcid).unwrap();
+        let (_, flight) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
         let server_config = Arc::new(ServerCrypto {
             shared: f.shared.clone(),
         });
@@ -1142,7 +1178,7 @@ fn session_state_machine() {
         assert_eq!(data.peer_payload, b"client hello");
         assert_eq!(data.cipher, cipher);
 
-        // Server: message 2 with the Handshake keys, then the finish byte with the 1-RTT
+        // Server: message 2 with the Handshake keys, then the finish tag with the 1-RTT
         // keys, all at once.
         let mut message2 = Vec::new();
         let server_handshake = server
@@ -1153,7 +1189,7 @@ fn session_state_machine() {
         let server_data = server
             .write_handshake(&mut server_finish)
             .expect("1-RTT keys");
-        assert_eq!(server_finish, [FINISH]);
+        assert_eq!(server_finish.len(), FINISH_LEN);
         assert!(server.write_handshake(&mut nothing).is_none());
         assert!(nothing.is_empty());
         assert!(server.is_handshaking());
@@ -1175,29 +1211,33 @@ fn session_state_machine() {
         );
         assert!(client.is_handshaking());
 
-        // A finish byte that arrives before any Handshake packet was authenticated can
-        // only be forged Initial-level data: both sides ignore it.
-        assert!(!client.read_handshake(&[FINISH]).unwrap());
-        assert!(!server.read_handshake(&[FINISH]).unwrap());
+        // What arrives before any Handshake packet was authenticated can only be
+        // Initial-level data, which anybody with the server public key makes: both
+        // sides ignore it, the finish byte of earlier versions and the right tag alike.
+        assert!(!client.read_handshake(&[0x01]).unwrap());
+        assert!(!server.read_handshake(&[0x01]).unwrap());
+        assert!(!client.read_handshake(&server_finish).unwrap());
         assert!(!server.read_handshake(b"anything at all").unwrap());
         assert!(client.is_handshaking());
         assert!(server.is_handshaking());
         assert!(client.write_handshake(&mut nothing).is_none());
         assert!(!flight.is_confirmed());
 
-        // Server -> client Handshake packet with the finish byte.
+        // Server -> client Handshake packet with the finish tag.
         assert!(packet(
             &*server_handshake.packet.local,
             &*client_handshake.packet.remote,
             0
         ));
-        assert!(!client.read_handshake(&[FINISH]).unwrap());
+        assert!(!client.read_handshake(&server_finish).unwrap());
         assert!(!client.is_handshaking());
         let mut client_finish = Vec::new();
         let client_data = client
             .write_handshake(&mut client_finish)
             .expect("1-RTT keys");
-        assert_eq!(client_finish, [FINISH]);
+        assert_eq!(client_finish.len(), FINISH_LEN);
+        // Each side has a tag of its own: a server's sent back to it finishes nothing.
+        assert_ne!(client_finish, server_finish);
         assert!(client.write_handshake(&mut nothing).is_none());
 
         // Client -> server Handshake packet: this is what confirms the client.
@@ -1209,10 +1249,18 @@ fn session_state_machine() {
         ));
         assert!(flight.is_confirmed());
         assert!(server.is_handshaking());
-        assert!(!server.read_handshake(&[FINISH]).unwrap());
+        // A Handshake packet that authenticated is not the end of the handshake.
+        assert!(!flight.is_complete());
+        // The tag may arrive in pieces.
+        assert!(!server.read_handshake(&client_finish[..5]).unwrap());
+        assert!(server.is_handshaking());
+        assert!(!flight.is_complete());
+        assert!(!server.read_handshake(&client_finish[5..]).unwrap());
         assert!(!server.is_handshaking());
+        assert!(flight.is_complete());
         // Anything further on the CRYPTO stream is a protocol violation.
-        assert!(server.read_handshake(&[FINISH]).is_err());
+        assert!(server.read_handshake(&client_finish).is_err());
+        assert!(server.read_handshake(&[0]).is_err());
         assert!(client.read_handshake(&[0]).is_err());
 
         // 1-RTT keys fit in both directions, and so does every key update.
@@ -1289,6 +1337,7 @@ fn session_without_zero_rtt() {
         user_key: f.user.clone(),
         cipher: BudCipher::Aes128Gcm,
         client_hello: Vec::new(),
+        timestamp: clock(),
         outcome: outcome.clone(),
     })
     .start_session(BUD_VERSION, "bud", &local_params())
@@ -1297,7 +1346,7 @@ fn session_without_zero_rtt() {
     client.write_handshake(&mut message1);
     let dcid: [u8; 16] = crypto::random_array();
     assert!(admit(&f, &first_flight(&f, &dcid, &message1)));
-    f.shared.cache.begin_accept(&dcid).unwrap();
+    f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
     let mut server = Arc::new(ServerCrypto {
         shared: f.shared.clone(),
     })
@@ -1317,7 +1366,7 @@ fn session_refuses_unverified_first_flights() {
     // A message 1 that did not come through the socket filter (which cannot happen on a
     // real endpoint) is not processed by the session.
     let f = fixture();
-    let message = message1(&f, &f.user, unix_now(), 0, &payload(b""));
+    let message = message1(&f, &f.user, clock(), 0, &payload(b""));
     let mut server = Arc::new(ServerCrypto {
         shared: f.shared.clone(),
     })
@@ -1334,12 +1383,661 @@ fn session_refuses_unverified_first_flights() {
     assert!(server.read_handshake(&message).is_err());
 }
 
+/// A client session and a server session after both handshake messages: each has its
+/// Handshake keys, and the server has written its finish tag and has its 1-RTT keys.
+struct Handshaken {
+    client: BudSession,
+    server: BudSession,
+    flight: Arc<Flight>,
+    outcome: Arc<ClientOutcome>,
+    client_handshake: quinn::crypto::Keys,
+    server_handshake: quinn::crypto::Keys,
+    server_finish: Vec<u8>,
+    server_data: quinn::crypto::Keys,
+}
+
+impl Handshaken {
+    fn new() -> Self {
+        let f = fixture();
+        let outcome = Arc::new(ClientOutcome::default());
+        let mut client = Arc::new(ClientCrypto {
+            server_public: f.public,
+            deployment: f.shared.deployment.clone(),
+            user_key: f.user.clone(),
+            cipher: BudCipher::ChaCha20Poly1305,
+            client_hello: b"client hello".to_vec(),
+            timestamp: clock(),
+            outcome: outcome.clone(),
+        })
+        .session(BUD_VERSION, &local_params())
+        .unwrap();
+        let mut message1 = Vec::new();
+        assert!(client.write_handshake(&mut message1).is_none());
+        let dcid: [u8; 16] = crypto::random_array();
+        assert!(admit(&f, &first_flight(&f, &dcid, &message1)));
+        let (_, flight) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
+        let mut server = Arc::new(ServerCrypto {
+            shared: f.shared.clone(),
+        })
+        .session(BUD_VERSION, &server_params());
+        assert!(server.read_handshake(&message1).unwrap());
+        let mut message2 = Vec::new();
+        let server_handshake = server.write_handshake(&mut message2).expect("keys");
+        let mut server_finish = Vec::new();
+        let server_data = server.write_handshake(&mut server_finish).expect("keys");
+        assert!(client.read_handshake(&message2).unwrap());
+        let mut nothing = Vec::new();
+        let client_handshake = client.write_handshake(&mut nothing).expect("keys");
+        assert!(nothing.is_empty());
+        Self {
+            client,
+            server,
+            flight,
+            outcome,
+            client_handshake,
+            server_handshake,
+            server_finish,
+            server_data,
+        }
+    }
+
+    /// A Handshake packet of the server's reaches the client and authenticates.
+    fn server_is_heard(&self) {
+        assert!(packet(
+            &*self.server_handshake.packet.local,
+            &*self.client_handshake.packet.remote,
+            0
+        ));
+    }
+
+    /// A Handshake packet of the client's reaches the server and authenticates.
+    fn client_is_heard(&self) {
+        assert!(packet(
+            &*self.client_handshake.packet.local,
+            &*self.server_handshake.packet.remote,
+            0
+        ));
+        assert!(self.flight.is_confirmed());
+    }
+
+    /// The client takes the server's finish tag and writes its own.
+    fn client_finishes(&mut self) -> (Vec<u8>, quinn::crypto::Keys) {
+        self.server_is_heard();
+        let tag = self.server_finish.clone();
+        assert!(!self.client.read_handshake(&tag).unwrap());
+        assert!(!self.client.is_handshaking());
+        let mut client_finish = Vec::new();
+        let keys = self
+            .client
+            .write_handshake(&mut client_finish)
+            .expect("keys");
+        (client_finish, keys)
+    }
+}
+
+fn exported(session: &dyn Session) -> Vec<u8> {
+    let mut out = vec![0u8; 48];
+    session
+        .export_keying_material(&mut out, b"label", b"context")
+        .unwrap();
+    out
+}
+
+/// The secrets of the handshake are not kept past the last keys made from them: the
+/// 1-RTT secrets of the first key phase would open everything that phase carried
+/// long after a key update, and the Handshake and 0-RTT secrets what came before.
+/// What stays is the secret the exporter works from, and the chain of key updates.
+#[test]
+fn the_handshake_secrets_end_with_the_handshake() {
+    let mut h = Handshaken::new();
+
+    // The server has handed over its last keys: nothing of the handshake is left
+    // but the 0-RTT secret, which it needs until the client finished.
+    assert!(!h.server.holds_handshake_secrets());
+    assert!(h.server.holds_early_secret());
+    assert!(h.server.early_crypto().is_some());
+    // The client still has its 1-RTT keys to make.
+    assert!(h.client.holds_handshake_secrets());
+    let before = exported(&h.client);
+    assert_eq!(before, exported(&h.server));
+
+    let (client_finish, client_data) = h.client_finishes();
+    assert!(!h.client.holds_handshake_secrets());
+    assert!(h.client.early_crypto().is_none());
+
+    h.client_is_heard();
+    assert!(h.server.holds_early_secret());
+    assert!(!h.server.read_handshake(&client_finish).unwrap());
+    assert!(!h.server.is_handshaking());
+    assert!(!h.server.holds_early_secret());
+    assert!(h.server.early_crypto().is_none());
+
+    // The exporter gives what it gave before, on both sides.
+    assert_eq!(exported(&h.client), before);
+    assert_eq!(exported(&h.server), before);
+    // The 1-RTT keys that were handed out fit, and so does every key update.
+    assert!(packet(
+        &*client_data.packet.local,
+        &*h.server_data.packet.remote,
+        0
+    ));
+    assert!(packet(
+        &*h.server_data.packet.local,
+        &*client_data.packet.remote,
+        0
+    ));
+    for generation in 0..3 {
+        let ours = h.client.next_1rtt_keys().expect("next client keys");
+        let theirs = h.server.next_1rtt_keys().expect("next server keys");
+        assert!(packet(&*ours.local, &*theirs.remote, generation));
+        assert!(packet(&*theirs.local, &*ours.remote, generation));
+        assert!(!packet(
+            &*client_data.packet.local,
+            &*theirs.remote,
+            generation
+        ));
+    }
+    assert_eq!(exported(&h.client), before);
+}
+
+/// A server that takes no 0-RTT data never holds the secret for it.
+#[test]
+fn no_early_secret_without_zero_rtt() {
+    let f = fixture_with(16, ServerSettings::Static(Vec::new()), false);
+    let message = message1(&f, &f.user, clock(), 0, &payload(b""));
+    let dcid: [u8; 16] = crypto::random_array();
+    assert!(admit(&f, &first_flight(&f, &dcid, &message)));
+    f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
+    let mut server = Arc::new(ServerCrypto {
+        shared: f.shared.clone(),
+    })
+    .session(BUD_VERSION, &server_params());
+    assert!(server.read_handshake(&message).unwrap());
+    assert!(!server.holds_early_secret());
+}
+
+/// Once a Handshake packet of the peer was authenticated, the next sixteen bytes of
+/// CRYPTO data are the peer's finish tag or the end of the connection. The finish
+/// byte of earlier versions, which everybody knows, is neither.
+#[test]
+fn a_finish_tag_is_compared() {
+    // The client, given something else than the server's tag.
+    type Tag = Box<dyn Fn(&Handshaken) -> Vec<u8>>;
+    let wrong_for_client: Vec<Tag> = vec![
+        Box::new(|_| vec![0x01; FINISH_LEN]),
+        Box::new(|_| vec![0x00; FINISH_LEN]),
+        Box::new(|h| {
+            let mut tag = h.server_finish.clone();
+            tag[0] ^= 0x01;
+            tag
+        }),
+        Box::new(|h| {
+            let mut tag = h.server_finish.clone();
+            tag[FINISH_LEN - 1] ^= 0x80;
+            tag
+        }),
+        // The tag of another handshake with the same server and user.
+        Box::new(|_| Handshaken::new().server_finish),
+    ];
+    for wrong in &wrong_for_client {
+        let mut h = Handshaken::new();
+        h.server_is_heard();
+        let tag = wrong(&h);
+        assert_ne!(tag, h.server_finish);
+        assert!(h.client.read_handshake(&tag).is_err(), "{tag:02x?}");
+        assert!(h.client.is_handshaking());
+        assert!(!h.outcome.peer_finished.load(Ordering::Acquire));
+        // Nothing mends it: not the right tag afterwards, and no keys are made.
+        let right = h.server_finish.clone();
+        assert!(h.client.read_handshake(&right).is_err());
+        assert!(h.client.is_handshaking());
+        assert!(h.client.write_handshake(&mut Vec::new()).is_none());
+    }
+
+    // One byte, the finish byte of earlier versions: not a tag. It is the first of
+    // sixteen, and what follows it has to make up the tag.
+    let mut h = Handshaken::new();
+    h.server_is_heard();
+    assert!(!h.client.read_handshake(&[0x01]).unwrap());
+    assert!(h.client.is_handshaking());
+    assert!(!h.outcome.peer_finished.load(Ordering::Acquire));
+    assert!(h.client.write_handshake(&mut Vec::new()).is_none());
+    let right = h.server_finish.clone();
+    assert!(h.client.read_handshake(&right).is_err(), "seventeen bytes");
+    assert!(h.client.is_handshaking());
+    let mut h = Handshaken::new();
+    h.server_is_heard();
+    assert!(!h.client.read_handshake(&[0x01]).unwrap());
+    let rest = h.server_finish[1..].to_vec();
+    assert!(
+        h.client.read_handshake(&rest).is_err(),
+        "a wrong first byte"
+    );
+    assert!(h.client.is_handshaking());
+
+    // More than a tag, in one piece or in two.
+    let mut h = Handshaken::new();
+    h.server_is_heard();
+    let mut long = h.server_finish.clone();
+    long.push(0);
+    assert!(h.client.read_handshake(&long).is_err());
+    assert!(h.client.is_handshaking());
+    let mut h = Handshaken::new();
+    h.server_is_heard();
+    let tag = h.server_finish.clone();
+    assert!(!h.client.read_handshake(&tag[..FINISH_LEN - 1]).unwrap());
+    assert!(h.client.read_handshake(&[tag[FINISH_LEN - 1], 0]).is_err());
+    assert!(h.client.is_handshaking());
+
+    // The server, given something else than the client's tag: its own, the finish
+    // byte sixteen times, the client's with a bit changed.
+    for case in 0..3 {
+        let mut h = Handshaken::new();
+        let (client_finish, _) = h.client_finishes();
+        h.client_is_heard();
+        let tag = match case {
+            0 => h.server_finish.clone(),
+            1 => vec![0x01; FINISH_LEN],
+            _ => {
+                let mut tag = client_finish.clone();
+                tag[7] ^= 0x10;
+                tag
+            }
+        };
+        assert!(h.server.read_handshake(&tag).is_err(), "case {case}");
+        assert!(h.server.is_handshaking());
+        // A Handshake packet was authenticated; the handshake did not complete.
+        assert!(h.flight.is_confirmed());
+        assert!(!h.flight.is_complete());
+        assert!(h.server.read_handshake(&client_finish).is_err());
+        assert!(!h.flight.is_complete());
+    }
+}
+
+/// CRYPTO data arrives in whatever pieces the peer's packets carry it in.
+#[test]
+fn a_finish_tag_may_arrive_in_pieces() {
+    for sizes in [
+        vec![FINISH_LEN],
+        vec![1, FINISH_LEN - 1],
+        vec![FINISH_LEN - 1, 1],
+        vec![8, 8],
+        vec![5, 0, 5, 6],
+        vec![1; FINISH_LEN],
+    ] {
+        let mut h = Handshaken::new();
+        h.server_is_heard();
+        let tag = h.server_finish.clone();
+        let mut rest = tag.as_slice();
+        for (index, size) in sizes.iter().enumerate() {
+            assert!(h.client.is_handshaking(), "{sizes:?}, piece {index}");
+            let (piece, tail) = rest.split_at(*size);
+            assert!(!h.client.read_handshake(piece).unwrap(), "{sizes:?}");
+            rest = tail;
+        }
+        assert!(rest.is_empty());
+        assert!(!h.client.is_handshaking(), "{sizes:?}");
+        assert!(h.outcome.peer_finished.load(Ordering::Acquire));
+
+        // And the client's, at the server.
+        let mut client_finish = Vec::new();
+        h.client.write_handshake(&mut client_finish).expect("keys");
+        h.client_is_heard();
+        let mut rest = client_finish.as_slice();
+        for size in &sizes {
+            assert!(!h.flight.is_complete(), "{sizes:?}");
+            let (piece, tail) = rest.split_at(*size);
+            assert!(!h.server.read_handshake(piece).unwrap(), "{sizes:?}");
+            rest = tail;
+        }
+        assert!(!h.server.is_handshaking(), "{sizes:?}");
+        assert!(h.flight.is_complete());
+        // Nothing may follow.
+        assert!(h.server.read_handshake(&[0]).is_err());
+        assert!(h.client.read_handshake(&[0]).is_err());
+    }
+}
+
+/// Server settings longer than the protocol allows are not taken, however they got
+/// into a message 2 that fits.
+#[test]
+fn a_client_refuses_settings_that_are_too_long() {
+    let f = fixture();
+    let reply = |settings_len: usize| {
+        let outcome = Arc::new(ClientOutcome::default());
+        let mut client = Arc::new(ClientCrypto {
+            server_public: f.public,
+            deployment: f.shared.deployment.clone(),
+            user_key: f.user.clone(),
+            cipher: BudCipher::Aes128Gcm,
+            client_hello: Vec::new(),
+            timestamp: clock(),
+            outcome: outcome.clone(),
+        })
+        .session(BUD_VERSION, &local_params())
+        .unwrap();
+        let mut message1 = Vec::new();
+        client.write_handshake(&mut message1);
+        // A server that does not hold itself to the bound.
+        let parsed = Message1::parse(&message1).unwrap();
+        let handshake =
+            ServerHandshake::read(&f.shared.keys, &parsed, |_| Some(f.user.clone())).unwrap();
+        let params = encoded(&server_params());
+        let mut payload2 = vec![0u8];
+        payload2.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        payload2.extend_from_slice(&params);
+        payload2.extend_from_slice(&vec![7u8; settings_len]);
+        let (message2, _) = handshake
+            .respond(&payload2, crypto::random_array())
+            .unwrap();
+        (client.read_handshake(&message2), outcome)
+    };
+    let (result, outcome) = reply(MAX_SERVER_SETTINGS);
+    assert!(result.unwrap());
+    assert_eq!(outcome.settings.get().unwrap().len(), MAX_SERVER_SETTINGS);
+    let (result, outcome) = reply(MAX_SERVER_SETTINGS + 1);
+    assert!(result.is_err());
+    assert!(outcome.settings.get().is_none());
+}
+
+/// The largest settings fit in message 2 next to anything quinn writes as a server's
+/// transport parameters, so a first flight that was let through is never answered
+/// with an error over the size of the reply.
+#[test]
+fn message_two_has_room_for_the_largest_settings() {
+    use crate::session::MAX_SERVER_PARAMETERS;
+    assert_eq!(
+        1 + 2 + MAX_SERVER_PARAMETERS + MAX_SERVER_SETTINGS,
+        noise::MAX_PAYLOAD_LEN
+    );
+    // What a server of this crate really sends is far below the bound: a handshake
+    // with the largest settings and client hello, through the sessions.
+    let f = fixture_with(
+        16,
+        ServerSettings::Static(vec![9u8; MAX_SERVER_SETTINGS]),
+        true,
+    );
+    let outcome = Arc::new(ClientOutcome::default());
+    let mut client = Arc::new(ClientCrypto {
+        server_public: f.public,
+        deployment: f.shared.deployment.clone(),
+        user_key: f.user.clone(),
+        cipher: BudCipher::Aes128Gcm,
+        client_hello: vec![3u8; MAX_CLIENT_HELLO],
+        timestamp: clock(),
+        outcome: outcome.clone(),
+    })
+    .session(BUD_VERSION, &local_params())
+    .unwrap();
+    let mut message1 = Vec::new();
+    client.write_handshake(&mut message1);
+    let dcid: [u8; 16] = crypto::random_array();
+    assert!(admit(&f, &first_flight(&f, &dcid, &message1)));
+    f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
+    let mut server = Arc::new(ServerCrypto {
+        shared: f.shared.clone(),
+    })
+    .session(BUD_VERSION, &server_params());
+    assert!(server.read_handshake(&message1).unwrap());
+    let mut message2 = Vec::new();
+    server.write_handshake(&mut message2).expect("keys");
+    assert!(client.read_handshake(&message2).unwrap());
+    assert_eq!(outcome.settings.get().unwrap().len(), MAX_SERVER_SETTINGS);
+}
+
+/// A client hello longer than the protocol allows is dropped like anything else that
+/// is wrong with a first flight, also from a user who is known.
+#[test]
+fn a_client_hello_that_is_too_long_is_dropped() {
+    let f = fixture();
+    let hello = vec![1u8; MAX_CLIENT_HELLO];
+    let message = message1(&f, &f.user, clock(), 0, &payload(&hello));
+    assert!(admit(
+        &f,
+        &first_flight(&f, &crypto::random_array(), &message)
+    ));
+
+    let hello = vec![1u8; MAX_CLIENT_HELLO + 1];
+    let message = message1(&f, &f.user, clock(), 0, &payload(&hello));
+    assert!(!admit(
+        &f,
+        &first_flight(&f, &crypto::random_array(), &message)
+    ));
+    assert_eq!(count(&f.shared.counters.malformed), 1);
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+    assert_eq!(f.shared.cache.len(), 1);
+}
+
+fn admit_at(f: &Fixture, datagram: &[u8], now: Instant, wall: Option<u32>) -> bool {
+    let header = LongHeader::parse(datagram).unwrap();
+    f.shared
+        .admit_first_flight_at(datagram, &header, REMOTE.parse().unwrap(), now, wall)
+}
+
+/// A clock that gives no time (it is set before 1970) lets nobody in: there is no
+/// time to compare a timestamp with, and none is made up.
+#[test]
+fn nobody_is_let_in_without_a_clock() {
+    use crate::session::unix_seconds;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    assert_eq!(unix_seconds(UNIX_EPOCH), Some(0));
+    assert_eq!(
+        unix_seconds(UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
+        Some(1_800_000_000)
+    );
+    // Truncated to 32 bits, as the timestamp of message 1 is.
+    assert_eq!(
+        unix_seconds(UNIX_EPOCH + Duration::from_secs((1 << 32) + 5)),
+        Some(5)
+    );
+    assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(1)), None);
+    assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(86_400)), None);
+    assert!(unix_seconds(SystemTime::now()).is_some());
+
+    let f = fixture();
+    let now = Instant::now();
+    // Whatever the timestamp says, the one a clock at 1970 would have had included.
+    for timestamp in [clock(), 0, 1, u32::MAX] {
+        let message = message1(&f, &f.user, timestamp, 0, &payload(b""));
+        let flight = first_flight(&f, &crypto::random_array(), &message);
+        assert!(!admit_at(&f, &flight, now, None), "{timestamp}");
+    }
+    assert_eq!(count(&f.shared.counters.stale), 4);
+    assert_eq!(f.shared.cache.len(), 0);
+    // The same flight with a clock.
+    let message = message1(&f, &f.user, 0, 0, &payload(b""));
+    let flight = first_flight(&f, &crypto::random_array(), &message);
+    assert!(admit_at(&f, &flight, now, Some(0)));
+}
+
+/// The clock that judges timestamps is set back while a first flight is on record:
+/// the flight is in the window again when its record would have ended, and is still
+/// a replay.
+#[test]
+fn a_replay_after_the_clock_was_set_back() {
+    use crate::flight::ENTRY_LIFETIME;
+    let f = fixture();
+    let start = Instant::now();
+    let wall = clock();
+    let dcid: [u8; 16] = crypto::random_array();
+    let message = message1(&f, &f.user, wall, 0, &payload(b""));
+    let flight = first_flight(&f, &dcid, &message);
+    assert!(admit_at(&f, &flight, start, Some(wall)));
+    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid, start).unwrap();
+    f.shared.cache.finish(&ephemeral);
+
+    // A lifetime later the clock reads 100 seconds after the timestamp: set back by
+    // 200. Another flight is recorded, which is when entries are let go.
+    let later = start + ENTRY_LIFETIME;
+    let back = Some(wall + 100);
+    let other = message1(&f, &f.user, wall + 100, 0, &payload(b""));
+    assert!(admit_at(
+        &f,
+        &first_flight(&f, &crypto::random_array(), &other),
+        later,
+        back
+    ));
+    assert!(!admit_at(&f, &flight, later, back), "the replay was taken");
+    // Under any connection id.
+    let again = first_flight(&f, &crypto::random_array(), &message);
+    assert!(!admit_at(&f, &again, later, back));
+    assert_eq!(count(&f.shared.counters.replayed), 2);
+    assert_eq!(count(&f.shared.counters.accepted), 2);
+
+    // With a clock that ran forward the record ends, and the timestamp refuses the
+    // flight by itself.
+    let f = fixture();
+    let message = message1(&f, &f.user, wall, 0, &payload(b""));
+    let flight = first_flight(&f, &dcid, &message);
+    assert!(admit_at(&f, &flight, start, Some(wall)));
+    let forward = Some(wall + 300);
+    let other = message1(&f, &f.user, wall + 300, 0, &payload(b""));
+    assert!(admit_at(
+        &f,
+        &first_flight(&f, &crypto::random_array(), &other),
+        later,
+        forward
+    ));
+    assert_eq!(f.shared.cache.len(), 1);
+    assert!(!admit_at(&f, &flight, later, forward));
+    assert_eq!(count(&f.shared.counters.stale), 1);
+    assert_eq!(count(&f.shared.counters.replayed), 0);
+}
+
+/// What passes as QUIC sending a first flight again is the same message 1. The
+/// fields in front of it (the key, the connection id) are readable by whoever holds
+/// the server public key, and so is the address.
+#[test]
+fn a_retransmission_with_another_message_is_dropped() {
+    let f = fixture();
+    let dcid: [u8; 16] = crypto::random_array();
+    let message = message1(&f, &f.user, clock(), 0, &payload(b"hello"));
+    assert!(admit(&f, &first_flight(&f, &dcid, &message)));
+    assert!(admit(
+        &f,
+        &datagram(&f, &dcid, 1, crypto_frame(0, &message))
+    ));
+
+    // The same key, connection id and address, and something else behind the key:
+    // the hint, the length or the sealed part changed.
+    for index in [36, 50, 64, message.len() - 1] {
+        let mut forged = message.clone();
+        forged[index] ^= 0x01;
+        assert!(
+            !admit(&f, &datagram(&f, &dcid, 2, crypto_frame(0, &forged))),
+            "byte {index}"
+        );
+    }
+    // A message of another length under the same key.
+    let mut longer = message.clone();
+    let sealed = u16::from_be_bytes([message[62], message[63]]) + 1;
+    longer[62..64].copy_from_slice(&sealed.to_be_bytes());
+    longer.push(0);
+    assert!(!admit(
+        &f,
+        &datagram(&f, &dcid, 3, crypto_frame(0, &longer))
+    ));
+    assert_eq!(count(&f.shared.counters.replayed), 5);
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+    assert_eq!(count(&f.shared.counters.unauthenticated), 0);
+
+    // The flight itself still passes, and its handshake is the one that was verified.
+    assert!(admit(
+        &f,
+        &datagram(&f, &dcid, 4, crypto_frame(0, &message))
+    ));
+    let (_, flight) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
+    assert_eq!(flight.client_hello, b"hello");
+}
+
+/// A first flight whose connection is not made is over after a short while: nothing
+/// is taken for it any more, its 0-RTT packets included, and it stays a replay.
+#[test]
+fn a_flight_nobody_accepted_is_over_after_a_while() {
+    let f = fixture();
+    let remote: SocketAddr = REMOTE.parse().unwrap();
+    let start = Instant::now();
+    let wall = Some(clock());
+    let dcid: [u8; 16] = crypto::random_array();
+    let message = message1(&f, &f.user, clock(), 0, &payload(b""));
+    let flight = first_flight(&f, &dcid, &message);
+    assert!(admit_at(&f, &flight, start, wall));
+    assert_eq!(f.shared.cache.pending(), 1);
+
+    let almost = start + PENDING_LIFETIME - Duration::from_millis(1);
+    assert!(admit_at(&f, &flight, almost, wall), "a retransmission");
+    assert!(f.shared.cache.begun_by(&dcid, remote, almost));
+
+    let over = start + PENDING_LIFETIME;
+    assert!(!admit_at(&f, &flight, over, wall));
+    assert_eq!(count(&f.shared.counters.replayed), 1);
+    assert!(!f.shared.cache.begun_by(&dcid, remote, over));
+    assert!(f.shared.cache.begin_accept(&dcid, over).is_none());
+    assert_eq!(f.shared.cache.pending(), 0);
+    assert_eq!(f.shared.cache.len(), 1);
+}
+
+/// Only so many verified flights wait for their connection at one time. A user who
+/// sends first flights faster than connections are made fills that, not the server.
+#[test]
+fn too_many_waiting_flights_turn_new_ones_away() {
+    // Room for many entries, and for three that wait.
+    let f = fixture_waiting(64, 3, ServerSettings::Static(Vec::new()), true);
+    let start = Instant::now();
+    let wall = Some(clock());
+    let flight = |f: &Fixture| {
+        let dcid: [u8; 16] = crypto::random_array();
+        let message = message1(f, &f.user, clock(), 0, &payload(b""));
+        (dcid, first_flight(f, &dcid, &message))
+    };
+    let waiting: Vec<_> = (0..3).map(|_| flight(&f)).collect();
+    for (_, datagram) in &waiting {
+        assert!(admit_at(&f, datagram, start, wall));
+    }
+    assert_eq!(f.shared.cache.pending(), 3);
+    assert!(!admit_at(&f, &flight(&f).1, start, wall));
+    assert_eq!(count(&f.shared.counters.overflow), 1);
+    assert_eq!(f.shared.cache.len(), 3);
+    // What waits is still heard: QUIC sends a flight again.
+    assert!(admit_at(&f, &waiting[1].1, start, wall));
+
+    // One is accepted, and there is room for exactly one more.
+    f.shared.cache.begin_accept(&waiting[0].0, start).unwrap();
+    assert_eq!(f.shared.cache.pending(), 2);
+    assert!(admit_at(&f, &flight(&f).1, start, wall));
+    assert!(!admit_at(&f, &flight(&f).1, start, wall));
+    assert_eq!(count(&f.shared.counters.overflow), 2);
+    assert_eq!(f.shared.cache.len(), 4);
+
+    // The three that wait are given up after their time, and three more may come.
+    let later = start + PENDING_LIFETIME;
+    for _ in 0..3 {
+        assert!(admit_at(&f, &flight(&f).1, later, wall));
+    }
+    assert!(!admit_at(&f, &flight(&f).1, later, wall));
+    assert_eq!(f.shared.cache.pending(), 3);
+    assert_eq!(f.shared.cache.len(), 7);
+}
+
+/// A listener lets twice its backlog of verified flights wait.
+#[tokio::test]
+async fn a_listener_bounds_the_waiting_flights_by_its_backlog() {
+    let mut config = BudListenerConfig::new(
+        ServerKeys::generate(),
+        vec![BudUser::new("a", UserKey::generate())],
+    );
+    assert_eq!(config.accept_backlog, 1024);
+    config.accept_backlog = 5;
+    let listener = BudListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    assert_eq!(listener.shared.cache.pending_capacity(), 10);
+}
+
 #[test]
 fn a_closed_listener_admits_no_initial_packets() {
     let f = fixture();
     let remote: SocketAddr = REMOTE.parse().unwrap();
     let dcid: [u8; 16] = crypto::random_array();
-    let message = message1(&f, &f.user, unix_now(), 0, &payload(b""));
+    let message = message1(&f, &f.user, clock(), 0, &payload(b""));
     let flight = first_flight(&f, &dcid, &message);
     assert!(admit(&f, &flight));
     let issued = f.shared.cid.issue([1, 2, 3, 4]);
@@ -1351,7 +2049,7 @@ fn a_closed_listener_admits_no_initial_packets() {
     // Neither a retransmitted nor a new first flight, nor an Initial for an issued id:
     // a closed quinn endpoint would refuse them with a packet.
     assert!(!admit(&f, &flight));
-    let other = message1(&f, &f.user, unix_now(), 0, &payload(b""));
+    let other = message1(&f, &f.user, clock(), 0, &payload(b""));
     assert!(!admit(
         &f,
         &first_flight(&f, &crypto::random_array(), &other)

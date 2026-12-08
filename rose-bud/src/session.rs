@@ -5,14 +5,15 @@
 //! quinn requires keys to be upgraded Initial -> Handshake -> 1-RTT and requires each side
 //! to receive at least one Handshake packet before it considers the handshake complete.
 //! The two handshake messages therefore travel as Initial CRYPTO data, and each side adds
-//! a single finish byte of Handshake CRYPTO data.
+//! a finish tag of Handshake CRYPTO data: sixteen bytes derived from the handshake, which
+//! only the peer of that handshake can know.
 
-use crate::config::{BUD_VERSION, zero_rtt_parameters};
+use crate::config::{BUD_VERSION, MAX_SERVER_SETTINGS, zero_rtt_parameters};
 use crate::crypto::{self, HASH_LEN};
 use crate::flight::Flight;
 use crate::keys::{Deployment, ServerPublicKey, UserKey};
 use crate::listener::ServerShared;
-use crate::noise::{self, ClientHandshake, TrafficSecrets};
+use crate::noise::{self, ClientHandshake, FINISH_LEN, TrafficSecrets};
 use crate::packet::{self, BudCipher, Level};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -28,17 +29,31 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
-/// The single byte of Handshake-level CRYPTO data each side sends.
-pub(crate) const FINISH: u8 = 0x01;
 /// Bit of the server flags byte in message 2: 0-RTT data was accepted.
 const SERVER_FLAG_EARLY_DATA: u8 = 0x01;
 
-/// Seconds since the Unix epoch, truncated to 32 bits.
-pub(crate) fn unix_now() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0)
+/// What the server's transport parameters may take of message 2 next to the flags
+/// byte, their length and the largest server settings. quinn-proto 0.11.19 writes at
+/// most 225 bytes for a server (eleven integers of at most eight bytes, two
+/// connection ids, the reset token, the datagram size, the two flags, the minimum
+/// acknowledgement delay and the reserved parameter with its sixteen bytes), and
+/// [`BudTransport`](crate::BudTransport) changes values, not which parameters there
+/// are. So a message 2 always fits, and a first flight that was let through is never
+/// answered with an error over the size of the reply.
+pub(crate) const MAX_SERVER_PARAMETERS: usize = noise::MAX_PAYLOAD_LEN - 3 - MAX_SERVER_SETTINGS;
+const _: () = assert!(MAX_SERVER_PARAMETERS >= 256);
+
+/// `time` in seconds since the Unix epoch, truncated to 32 bits. `None` for a time
+/// before the epoch: a clock that says so is wrong, and no timestamp is made from it.
+pub(crate) fn unix_seconds(time: SystemTime) -> Option<u32> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs() as u32)
+}
+
+/// The clock, as [`unix_seconds`] gives it.
+pub(crate) fn unix_now() -> Option<u32> {
+    unix_seconds(SystemTime::now())
 }
 
 /// Handshake results, available from [`quinn::Connection::handshake_data`] by downcasting.
@@ -58,7 +73,7 @@ pub struct BudHandshakeData {
 pub(crate) struct ClientOutcome {
     pub(crate) settings: OnceLock<Vec<u8>>,
     pub(crate) zero_rtt: OnceLock<bool>,
-    /// The server's finish byte was accepted: the handshake is over and no Initial
+    /// The server's finish tag was accepted: the handshake is over and no Initial
     /// packet is of any use to this connection from here on.
     pub(crate) peer_finished: AtomicBool,
 }
@@ -102,6 +117,8 @@ pub(crate) struct ClientCrypto {
     pub(crate) user_key: UserKey,
     pub(crate) cipher: BudCipher,
     pub(crate) client_hello: Vec<u8>,
+    /// The `ts` of message 1: the clock when the attempt began.
+    pub(crate) timestamp: u32,
     pub(crate) outcome: Arc<ClientOutcome>,
 }
 
@@ -112,6 +129,17 @@ impl qcrypto::ClientConfig for ClientCrypto {
         _server_name: &str,
         params: &TransportParameters,
     ) -> Result<Box<dyn Session>, ConnectError> {
+        Ok(Box::new(self.session(version, params)?))
+    }
+}
+
+impl ClientCrypto {
+    /// The session of [`qcrypto::ClientConfig::start_session`].
+    pub(crate) fn session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Result<BudSession, ConnectError> {
         if version != BUD_VERSION {
             return Err(ConnectError::UnsupportedVersion);
         }
@@ -119,10 +147,10 @@ impl qcrypto::ClientConfig for ClientCrypto {
         params.write(&mut raw_params);
         let payload = encode_payload(&[], &raw_params, &self.client_hello);
         let (handshake, first_message) = ClientHandshake::start(
-            self.server_public.as_bytes(),
+            &self.server_public,
             &self.user_key,
             self.cipher.id(),
-            unix_now(),
+            self.timestamp,
             &payload,
             crypto::random_array(),
         )
@@ -131,15 +159,18 @@ impl qcrypto::ClientConfig for ClientCrypto {
         let fixed_params =
             TransportParameters::read(Side::Client, &mut zero_rtt_parameters().as_slice())
                 .expect("fixed 0-RTT transport parameters are well-formed");
-        Ok(Box::new(BudSession {
+        Ok(BudSession {
             side: Side::Client,
             deployment: self.deployment.clone(),
             cipher: self.cipher,
             stage: Stage::Hello,
             incoming: Vec::new(),
             secrets: None,
+            exporter: None,
             next_secrets: None,
             handshake_seen: Arc::new(AtomicBool::new(false)),
+            peer_finish: None,
+            finish_received: Vec::new(),
             peer_finished: false,
             peer_params: None,
             peer_payload: Vec::new(),
@@ -150,7 +181,7 @@ impl qcrypto::ClientConfig for ClientCrypto {
                 handshake: Some(handshake),
                 fixed_params: Box::new(fixed_params),
             },
-        }))
+        })
     }
 }
 
@@ -181,12 +212,24 @@ impl qcrypto::ServerConfig for ServerCrypto {
 
     fn start_session(
         self: Arc<Self>,
-        _version: u32,
+        version: u32,
         params: &TransportParameters,
     ) -> Box<dyn Session> {
+        Box::new(self.session(version, params))
+    }
+}
+
+impl ServerCrypto {
+    /// The session of [`qcrypto::ServerConfig::start_session`].
+    pub(crate) fn session(
+        self: Arc<Self>,
+        _version: u32,
+        params: &TransportParameters,
+    ) -> BudSession {
         let mut local_params = Vec::new();
         params.write(&mut local_params);
-        Box::new(BudSession {
+        debug_assert!(local_params.len() <= MAX_SERVER_PARAMETERS);
+        BudSession {
             side: Side::Server,
             deployment: self.shared.deployment.clone(),
             // Replaced by the client's choice once message 1 is read.
@@ -194,8 +237,11 @@ impl qcrypto::ServerConfig for ServerCrypto {
             stage: Stage::Hello,
             incoming: Vec::new(),
             secrets: None,
+            exporter: None,
             next_secrets: None,
             handshake_seen: Arc::new(AtomicBool::new(false)),
+            peer_finish: None,
+            finish_received: Vec::new(),
             peer_finished: false,
             peer_params: None,
             peer_payload: Vec::new(),
@@ -207,7 +253,7 @@ impl qcrypto::ServerConfig for ServerCrypto {
                 early_secret: None,
                 flight: None,
             },
-        })
+        }
     }
 }
 
@@ -219,7 +265,7 @@ enum Stage {
     /// Secrets are ready; the next `write_handshake` yields the Handshake keys (and, on
     /// the server, message 2).
     HandshakeKeys,
-    /// The next `write_handshake` writes the finish byte and yields the 1-RTT keys.
+    /// The next `write_handshake` writes the finish tag and yields the 1-RTT keys.
     DataKeys,
     /// All keys handed over.
     Done,
@@ -241,21 +287,33 @@ enum Role {
     },
 }
 
-struct BudSession {
+pub(crate) struct BudSession {
     side: Side,
     deployment: Deployment,
     cipher: BudCipher,
     stage: Stage,
     /// Handshake message bytes received so far (CRYPTO data may arrive in pieces).
     incoming: Vec<u8>,
+    /// The secrets of the handshake, from the handshake message until the last keys
+    /// were made from them ([`Stage::Done`]). They are not kept beyond that: the
+    /// 1-RTT secrets of the first key phase would open everything that phase carried,
+    /// long after a key update replaced its keys (RFC 9001 section 6).
     secrets: Option<TrafficSecrets>,
+    /// What [`Session::export_keying_material`] works from, the one secret of the
+    /// handshake that is kept for the life of the connection. No packet key derives
+    /// from it.
+    exporter: Option<[u8; HASH_LEN]>,
     /// Client and server 1-RTT secrets of the next key phase.
     next_secrets: Option<([u8; HASH_LEN], [u8; HASH_LEN])>,
     /// A Handshake-level packet from the peer has been authenticated. Until then every
     /// CRYPTO byte after the handshake message is Initial-level data, which anyone holding
     /// the server public key can forge.
     handshake_seen: Arc<AtomicBool>,
-    /// The peer's Handshake-level finish byte arrived.
+    /// The finish tag the peer has to send. Gone once it was compared.
+    peer_finish: Option<[u8; FINISH_LEN]>,
+    /// What arrived of the peer's finish tag so far (CRYPTO data may arrive in pieces).
+    finish_received: Vec<u8>,
+    /// The peer's finish tag arrived and was the right one.
     peer_finished: bool,
     peer_params: Option<TransportParameters>,
     peer_payload: Vec<u8>,
@@ -283,6 +341,9 @@ impl BudSession {
             .ok_or_else(|| protocol_violation("empty server handshake payload"))?;
         let (raw_params, settings) = decode_payload(rest)
             .ok_or_else(|| protocol_violation("malformed server handshake payload"))?;
+        if settings.len() > MAX_SERVER_SETTINGS {
+            return Err(protocol_violation("server settings too long"));
+        }
         let params = TransportParameters::read(Side::Client, &mut &*raw_params)
             .map_err(TransportError::from)?;
         self.peer_params = Some(params);
@@ -290,6 +351,7 @@ impl BudSession {
         self.zero_rtt = flags & SERVER_FLAG_EARLY_DATA != 0;
         let _ = config.outcome.settings.set(settings.to_vec());
         let _ = config.outcome.zero_rtt.set(self.zero_rtt);
+        self.peer_finish = Some(secrets.finish_server);
         self.secrets = Some(secrets);
         self.stage = Stage::HandshakeKeys;
         Ok(())
@@ -336,27 +398,80 @@ impl BudSession {
             .map_err(|_| protocol_violation("cannot build handshake reply"))?;
         *reply = Some(message);
         *flight = Some(shared_flight);
+        self.peer_finish = Some(secrets.finish_client);
         self.secrets = Some(secrets);
         self.stage = Stage::HandshakeKeys;
         Ok(())
     }
 
-    /// Handles CRYPTO data that arrives after the handshake message.
+    /// Handles CRYPTO data that arrives after the handshake message: the peer's finish
+    /// tag, in one piece or several.
     fn read_finish(&mut self, buf: &[u8]) -> Result<(), TransportError> {
         if !self.handshake_seen.load(Ordering::Acquire) {
             // No Handshake-level packet has been authenticated yet, so this is
-            // Initial-level data and proves nothing: ignore it. (quinn stops accepting
-            // Initial packets on the server once the first Handshake packet arrives.)
+            // Initial-level data and proves nothing: ignore it. (Once the Handshake keys
+            // are in place quinn takes new Initial-level CRYPTO data for a violation
+            // itself, `Connection::read_crypto`, and none reaches this point.)
             return Ok(());
         }
-        if self.peer_finished || buf != [FINISH] {
+        // No expected value: the tag was compared already, whatever came of it.
+        if self.peer_finish.is_none() || self.finish_received.len() + buf.len() > FINISH_LEN {
             return Err(protocol_violation("unexpected handshake data"));
         }
+        self.finish_received.extend_from_slice(buf);
+        if self.finish_received.len() < FINISH_LEN {
+            return Ok(());
+        }
+        // The whole tag is there: one comparison, in constant time, and the expected
+        // value is gone whatever it says.
+        let matches = self.peer_finish.take().is_some_and(|mut expected| {
+            let matches = crypto::ct_eq(&self.finish_received, &expected);
+            expected.zeroize();
+            matches
+        });
+        self.finish_received.zeroize();
+        if !matches {
+            return Err(protocol_violation("finish tag rejected"));
+        }
         self.peer_finished = true;
-        if let Role::Client { config, .. } = &self.role {
-            config.outcome.peer_finished.store(true, Ordering::Release);
+        match &mut self.role {
+            Role::Client { config, .. } => {
+                config.outcome.peer_finished.store(true, Ordering::Release);
+            }
+            Role::Server {
+                early_secret,
+                flight,
+                ..
+            } => {
+                // The handshake is over: nothing is opened under the 0-RTT secret from
+                // here on that quinn has no key for already.
+                if let Some(mut secret) = early_secret.take() {
+                    secret.zeroize();
+                }
+                if let Some(flight) = flight {
+                    flight.complete();
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether the secrets of the handshake are still held (see [`BudSession::secrets`]).
+    #[cfg(test)]
+    pub(crate) fn holds_handshake_secrets(&self) -> bool {
+        self.secrets.is_some()
+    }
+
+    /// Whether the server still holds the 0-RTT secret.
+    #[cfg(test)]
+    pub(crate) fn holds_early_secret(&self) -> bool {
+        matches!(
+            &self.role,
+            Role::Server {
+                early_secret: Some(_),
+                ..
+            }
+        )
     }
 }
 
@@ -477,18 +592,24 @@ impl Session for BudSession {
             }
             Stage::DataKeys => {
                 // The client finishes only after the server did. The server treats the
-                // client's finish byte as proof that its own Handshake flight arrived and
+                // client's finish tag as proof that its own Handshake flight arrived and
                 // stops retransmitting it, exactly as with a TLS Finished message.
                 if self.side.is_client() && !self.peer_finished {
                     return None;
                 }
-                let secrets = self.secrets.as_ref()?;
-                buf.push(FINISH);
+                // The last use of the handshake's secrets: they end here, wiped as
+                // they are dropped, and only the exporter secret stays.
+                let secrets = self.secrets.take()?;
+                buf.extend_from_slice(match self.side {
+                    Side::Client => &secrets.finish_client,
+                    Side::Server => &secrets.finish_server,
+                });
                 self.stage = Stage::Done;
                 self.next_secrets = Some((
                     packet::next_secret(&secrets.app_client),
                     packet::next_secret(&secrets.app_server),
                 ));
+                self.exporter = Some(secrets.exporter);
                 Some(packet::keys(
                     self.cipher,
                     self.side,
@@ -527,7 +648,12 @@ impl Session for BudSession {
         label: &[u8],
         context: &[u8],
     ) -> Result<(), ExportKeyingMaterialError> {
-        let secrets = self.secrets.as_ref().ok_or(ExportKeyingMaterialError)?;
+        // Before the last keys are handed over the secret is with the others.
+        let exporter = match (&self.exporter, &self.secrets) {
+            (Some(exporter), _) => exporter,
+            (None, Some(secrets)) => &secrets.exporter,
+            (None, None) => return Err(ExportKeyingMaterialError),
+        };
         if output.len() > 255 * HASH_LEN
             || label.len() > usize::from(u16::MAX)
             || context.len() > usize::from(u16::MAX)
@@ -535,8 +661,8 @@ impl Session for BudSession {
             return Err(ExportKeyingMaterialError);
         }
         for (index, chunk) in output.chunks_mut(HASH_LEN).enumerate() {
-            let block = crypto::hmac(
-                &secrets.exporter,
+            let mut block = crypto::hmac(
+                exporter,
                 &[
                     &(label.len() as u16).to_be_bytes(),
                     label,
@@ -546,6 +672,7 @@ impl Session for BudSession {
                 ],
             );
             chunk.copy_from_slice(&block[..chunk.len()]);
+            block.zeroize();
         }
         Ok(())
     }
@@ -557,6 +684,13 @@ impl Drop for BudSession {
             client.zeroize();
             server.zeroize();
         }
+        if let Some(exporter) = self.exporter.as_mut() {
+            exporter.zeroize();
+        }
+        if let Some(expected) = self.peer_finish.as_mut() {
+            expected.zeroize();
+        }
+        self.finish_received.zeroize();
         if let Role::Server {
             early_secret: Some(secret),
             ..
@@ -576,6 +710,12 @@ pub(crate) struct ResetKey([u8; HASH_LEN]);
 impl ResetKey {
     pub(crate) fn random() -> Self {
         Self(crypto::random_array())
+    }
+}
+
+impl Drop for ResetKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -611,10 +751,18 @@ impl TokenKey {
     }
 }
 
+impl Drop for TokenKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl HandshakeTokenKey for TokenKey {
     fn aead_from_hkdf(&self, random_bytes: &[u8]) -> Box<dyn AeadKey> {
-        let key = crypto::kdf1(&self.0, &[b"bud token", random_bytes]);
-        Box::new(TokenAead(ChaCha20Poly1305::new((&key).into())))
+        let mut key = crypto::kdf1(&self.0, &[b"bud token", random_bytes]);
+        let aead = TokenAead(ChaCha20Poly1305::new((&key).into()));
+        key.zeroize();
+        Box::new(aead)
     }
 }
 

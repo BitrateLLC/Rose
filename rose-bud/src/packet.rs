@@ -100,17 +100,27 @@ enum Aead {
 }
 
 /// Packet protection key for one direction of one packet number space or key phase.
+///
+/// The ciphers wipe their keys as they are dropped (the `zeroize` feature of their
+/// crates); the IV is wiped here.
 pub(crate) struct BudPacketKey {
     aead: Aead,
     iv: [u8; 12],
 }
 
+impl Drop for BudPacketKey {
+    fn drop(&mut self) {
+        self.iv.zeroize();
+    }
+}
+
 impl BudPacketKey {
     pub(crate) fn new(cipher: BudCipher, secret: &[u8; HASH_LEN]) -> Self {
         let mut key = crypto::kdf1(secret, &[LABEL_KEY]);
-        let iv_full = crypto::kdf1(secret, &[LABEL_IV]);
+        let mut iv_full = crypto::kdf1(secret, &[LABEL_IV]);
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&iv_full[..12]);
+        iv_full.zeroize();
         let aead = match cipher {
             BudCipher::Aes128Gcm => Aead::Aes(Box::new(
                 <Aes128Gcm as aes_gcm::KeyInit>::new_from_slice(&key[..16]).expect("16-byte key"),

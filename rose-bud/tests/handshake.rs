@@ -132,7 +132,7 @@ async fn largest_handshake_payloads() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn several_connections_and_users() {
-    let bob = UserKey::from_secret("0b9c3c0e-5f0a-4b53-9d7e-6d9f3d1a2b4c");
+    let bob = UserKey::from_secret("0b9c3c0e-5f0a-4b53-9d7e-6d9f3d1a2b4c").unwrap();
     let server = EchoServer::start_with(|config| {
         config.users.push(BudUser::new("bob", bob.clone()));
     });

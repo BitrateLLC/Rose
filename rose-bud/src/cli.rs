@@ -31,6 +31,7 @@ Options:
   --server-key KEY        the server's public key (base64)
   --user-key KEY          this user's key (base64)
   --user-secret TEXT      derive this user's key from a high-entropy secret instead
+                          (a UUID or random text of at least 16 bytes, not a password)
   --congestion NAME       bbr (default), cubic or brutal
   --up-mbps N             upload rate in Mbit/s; the Brutal send rate (required for brutal)
   --down-mbps N           download rate in Mbit/s, declared to the server for its Brutal
@@ -262,11 +263,9 @@ fn parse_client_options(
                 )
             }
             "--user-secret" => {
-                let secret = value()?;
-                if secret.is_empty() {
-                    return Err("--user-secret: must not be empty".into());
-                }
-                user_key = Some(UserKey::from_secret(&secret))
+                user_key = Some(
+                    UserKey::from_secret(&value()?).map_err(|e| format!("--user-secret: {e}"))?,
+                )
             }
             "--congestion" => {
                 congestion = value()?

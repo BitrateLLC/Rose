@@ -17,7 +17,7 @@ impl Fixture {
 
     fn start(&self, flags: u16, payload: &[u8]) -> (ClientHandshake, Vec<u8>) {
         ClientHandshake::start(
-            self.server.public_bytes(),
+            &self.server.public_key(),
             &self.user,
             flags,
             NOW,
@@ -30,7 +30,7 @@ impl Fixture {
     fn read(&self, message: &[u8]) -> Result<ServerHandshake> {
         let parsed = Message1::parse(message)?;
         ServerHandshake::read(&self.server, &parsed, |uid| {
-            (*uid == self.user.uid()).then(|| self.user.clone())
+            (*uid == self.user.uid(&self.server.public_key())).then(|| self.user.clone())
         })
     }
 }
@@ -41,6 +41,8 @@ fn same(a: &TrafficSecrets, b: &TrafficSecrets) -> bool {
         && a.app_client == b.app_client
         && a.app_server == b.app_server
         && a.exporter == b.exporter
+        && a.finish_client == b.finish_client
+        && a.finish_server == b.finish_server
 }
 
 #[test]
@@ -81,6 +83,43 @@ fn full_handshake() {
             assert_ne!(a, b);
         }
     }
+    // So are the two finish tags, from each other and from the start of every secret.
+    assert_ne!(client_secrets.finish_client, client_secrets.finish_server);
+    for secret in &all {
+        assert_ne!(secret[..FINISH_LEN], client_secrets.finish_client);
+        assert_ne!(secret[..FINISH_LEN], client_secrets.finish_server);
+    }
+}
+
+/// The finish tags are the first sixteen bytes of what the final `ck` and `h` give for
+/// their labels, like every other secret of section 4.4.
+#[test]
+fn finish_tags_come_from_the_transcript() {
+    let sym = Symmetric {
+        h: [0x11; HASH_LEN],
+        ck: [0x22; HASH_LEN],
+    };
+    let secrets = TrafficSecrets::new(&sym);
+    let expected = |label: &[u8]| crypto::kdf1(&[0x22; HASH_LEN], &[&[0x11; HASH_LEN], label]);
+    assert_eq!(FINISH_LEN, 16);
+    assert_eq!(secrets.finish_client, expected(b"bud fin c")[..FINISH_LEN]);
+    assert_eq!(secrets.finish_server, expected(b"bud fin s")[..FINISH_LEN]);
+    assert_eq!(secrets.handshake_client, expected(b"bud hs c"));
+    assert_eq!(secrets.exporter, expected(b"bud exp"));
+
+    // Another transcript, other tags: a tag is no use in any handshake but its own.
+    let other = TrafficSecrets::new(&Symmetric {
+        h: [0x12; HASH_LEN],
+        ck: [0x22; HASH_LEN],
+    });
+    assert_ne!(other.finish_client, secrets.finish_client);
+    assert_ne!(other.finish_server, secrets.finish_server);
+    let other = TrafficSecrets::new(&Symmetric {
+        h: [0x11; HASH_LEN],
+        ck: [0x23; HASH_LEN],
+    });
+    assert_ne!(other.finish_client, secrets.finish_client);
+    assert_ne!(other.finish_server, secrets.finish_server);
 }
 
 #[test]
@@ -155,7 +194,7 @@ fn timestamp_is_bound_to_the_transcript() {
     let secret = crypto::random_array();
     let start = |timestamp| {
         ClientHandshake::start(
-            fixture.server.public_bytes(),
+            &fixture.server.public_key(),
             &fixture.user,
             0,
             timestamp,
@@ -175,7 +214,7 @@ fn message_two_tampering_is_detected() {
     let secret = crypto::random_array();
     let start = || {
         ClientHandshake::start(
-            fixture.server.public_bytes(),
+            &fixture.server.public_key(),
             &fixture.user,
             0,
             NOW,
@@ -232,7 +271,12 @@ fn wrong_keys_fail() {
         seen = Some(*uid);
         None
     });
-    assert_eq!(seen, Some(fixture.user.uid()));
+    assert_eq!(seen, Some(fixture.user.uid(&fixture.server.public_key())));
+    // And it is the id of this server: the same user's id at another one is not it.
+    assert_ne!(
+        seen,
+        Some(fixture.user.uid(&ServerKeys::generate().public_key()))
+    );
 
     // Another server cannot even open the hint, and never calls the lookup.
     let other_server = ServerKeys::generate();
@@ -247,7 +291,7 @@ fn wrong_keys_fail() {
     // A client talking to the wrong server key gets a reply it rejects... if it gets one
     // at all: here the "server" is handed the user key directly.
     let (client, to_other) = ClientHandshake::start(
-        other_server.public_bytes(),
+        &other_server.public_key(),
         &fixture.user,
         0,
         NOW,
@@ -259,11 +303,60 @@ fn wrong_keys_fail() {
     let _ = client;
 }
 
+/// A user id nobody knows is answered like a known one with a wrong key, after the
+/// same work: the rest of message 1 is opened under a key that stands in for the
+/// user's, and whatever that says, the answer is "unknown user".
+#[test]
+fn an_unknown_user_costs_what_a_wrong_key_costs() {
+    let fixture = Fixture::new();
+    let (_, message1) = fixture.start(0, b"payload");
+    let parsed = Message1::parse(&message1).unwrap();
+    let mut calls = 0;
+    let result = ServerHandshake::read(&fixture.server, &parsed, |_| {
+        calls += 1;
+        None
+    });
+    assert!(matches!(result, Err(Error::UnknownUser)));
+    assert_eq!(calls, 1);
+
+    // Whatever follows the hint: an unknown user is an unknown user. (Before the hint
+    // it is another matter: that part is checked before anybody is looked up.)
+    for i in MSG1_FIXED_LEN..message1.len() {
+        let mut bad = message1.clone();
+        bad[i] ^= 0x01;
+        let parsed = Message1::parse(&bad).unwrap();
+        let result = ServerHandshake::read(&fixture.server, &parsed, |_| None);
+        assert!(matches!(result, Err(Error::UnknownUser)), "byte {i}");
+        // The known user with that damage is told apart from it only by the error.
+        assert!(matches!(fixture.read(&bad), Err(Error::HandshakeAuth)));
+    }
+
+    // The stand-in key is public (it is in this file). A message 1 made with it, for
+    // an id nobody has, opens under it and is refused all the same.
+    let nobody = UserKey::from_bytes(NO_USER_KEY);
+    let (_, forged) = ClientHandshake::start(
+        &fixture.server.public_key(),
+        &nobody,
+        0,
+        NOW,
+        b"payload",
+        crypto::random_array(),
+    )
+    .unwrap();
+    let parsed = Message1::parse(&forged).unwrap();
+    let result = ServerHandshake::read(&fixture.server, &parsed, |_| None);
+    assert!(matches!(result, Err(Error::UnknownUser)));
+    // Somebody who is given that very key as a user's is another matter, and nothing
+    // this function can help.
+    let result = ServerHandshake::read(&fixture.server, &parsed, |_| Some(nobody.clone()));
+    assert!(result.is_ok());
+}
+
 #[test]
 fn identity_is_not_visible() {
     let fixture = Fixture::new();
     let (_, message1) = fixture.start(0, b"");
-    let uid = fixture.user.uid();
+    let uid = fixture.user.uid(&fixture.server.public_key());
     assert!(!message1.windows(UID_LEN).any(|w| w == uid));
     // The same user produces unrelated hints each time.
     let (_, again) = fixture.start(0, b"");
@@ -277,7 +370,7 @@ fn low_order_ephemeral_keys_are_rejected() {
     message1[4..36].fill(0);
     assert!(matches!(fixture.read(&message1), Err(Error::HandshakeAuth)));
 
-    let low_order_server = [0u8; 32];
+    let low_order_server = ServerPublicKey::from_bytes([0u8; 32]);
     let result = ClientHandshake::start(
         &low_order_server,
         &fixture.user,
@@ -324,7 +417,7 @@ fn framing() {
     assert_eq!(server.payload, largest);
     let too_large = vec![1u8; MAX_PAYLOAD_LEN + 1];
     let result = ClientHandshake::start(
-        fixture.server.public_bytes(),
+        &fixture.server.public_key(),
         &fixture.user,
         0,
         NOW,
@@ -355,4 +448,31 @@ fn timestamp_window() {
     assert!(timestamp_fresh(u32::MAX - 10, 5));
     assert!(timestamp_fresh(5, u32::MAX - 10));
     assert!(!timestamp_fresh(u32::MAX - w, 5));
+}
+
+/// What the replay cache asks before it lets an entry go: is the timestamp behind the
+/// window for good.
+#[test]
+fn timestamp_expiry() {
+    let w = TIMESTAMP_WINDOW_SECS;
+    assert!(!timestamp_expired(NOW, NOW));
+    assert!(!timestamp_expired(NOW - w, NOW));
+    assert!(timestamp_expired(NOW - w - 1, NOW));
+    assert!(timestamp_expired(0, NOW));
+    // Ahead of the clock, by a little or by a lot: its time is still to come.
+    assert!(!timestamp_expired(NOW + w, NOW));
+    assert!(!timestamp_expired(NOW + w + 1, NOW));
+    assert!(!timestamp_expired(NOW + 86_400, NOW));
+    // Everything that is fresh is not expired, and what is neither is ahead.
+    for timestamp in (NOW - 3 * w..NOW + 3 * w).step_by(7) {
+        if timestamp_fresh(timestamp, NOW) {
+            assert!(!timestamp_expired(timestamp, NOW));
+        } else {
+            assert_eq!(timestamp_expired(timestamp, NOW), timestamp < NOW);
+        }
+    }
+    // Across the wrap of the 32-bit counter.
+    assert!(!timestamp_expired(u32::MAX - 10, 5));
+    assert!(timestamp_expired(u32::MAX - w, 5));
+    assert!(!timestamp_expired(5, u32::MAX - 10));
 }
