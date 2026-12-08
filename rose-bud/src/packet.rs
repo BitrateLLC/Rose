@@ -57,6 +57,11 @@ pub enum BudCipher {
     Aes128Gcm,
     /// ChaCha20-Poly1305 with ChaCha20 header protection.
     ChaCha20Poly1305,
+    /// AES-256-GCM, which only TLS has: a connection of the HTTP/3 appearance, whose
+    /// packets are protected by the cipher suite TLS 1.3 negotiated, is reported with
+    /// it when that suite is `TLS_AES_256_GCM_SHA384`. It is no cipher of the other
+    /// appearance, where a configuration that names it is refused.
+    Aes256Gcm,
 }
 
 impl BudCipher {
@@ -81,10 +86,20 @@ impl BudCipher {
         Self::ChaCha20Poly1305
     }
 
+    /// Whether the handshake that takes the place of TLS can choose this cipher.
+    pub(crate) fn is_stealth(self) -> bool {
+        !matches!(self, Self::Aes256Gcm)
+    }
+
     /// Value of the cipher field in the handshake flags.
+    ///
+    /// [`BudCipher::Aes256Gcm`] has none. No session is made for it: a connector
+    /// refuses the configuration, and [`BudCipher::from_id`] names it for no value. So
+    /// that this and the keys below stay total without a panic, it is written as
+    /// AES-128-GCM here and there, which is what both ends would then run.
     pub(crate) fn id(self) -> u16 {
         match self {
-            Self::Aes128Gcm => 0,
+            Self::Aes128Gcm | Self::Aes256Gcm => 0,
             Self::ChaCha20Poly1305 => 1,
         }
     }
@@ -126,7 +141,8 @@ impl BudPacketKey {
         iv.copy_from_slice(&iv_full[..12]);
         iv_full.zeroize();
         let aead = match cipher {
-            BudCipher::Aes128Gcm => Aead::Aes(Box::new(
+            // See `BudCipher::id` on the cipher this appearance does not have.
+            BudCipher::Aes128Gcm | BudCipher::Aes256Gcm => Aead::Aes(Box::new(
                 <Aes128Gcm as aes_gcm::KeyInit>::new_from_slice(&key[..16]).expect("16-byte key"),
             )),
             BudCipher::ChaCha20Poly1305 => Aead::ChaCha(Box::new(
@@ -267,7 +283,7 @@ impl BudHeaderKey {
     pub(crate) fn new(cipher: BudCipher, secret: &[u8; HASH_LEN], padding: Padding) -> Self {
         let mut hp = crypto::kdf1(secret, &[LABEL_HP]);
         let cipher = match cipher {
-            BudCipher::Aes128Gcm => HeaderCipher::Aes(Box::new(
+            BudCipher::Aes128Gcm | BudCipher::Aes256Gcm => HeaderCipher::Aes(Box::new(
                 Aes128::new_from_slice(&hp[..16]).expect("16-byte key"),
             )),
             BudCipher::ChaCha20Poly1305 => HeaderCipher::ChaCha(hp),

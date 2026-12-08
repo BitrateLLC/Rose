@@ -102,6 +102,8 @@ mod connector;
 mod crypto;
 mod error;
 mod flight;
+#[cfg(feature = "h3")]
+pub mod h3;
 mod hop;
 mod keys;
 mod listener;
@@ -129,13 +131,17 @@ pub use config::{
     ZERO_RTT_MAX_STREAM_DATA, ZERO_RTT_STREAM_WINDOW_FACTOR,
 };
 pub use congestion::{Brutal, BrutalFactory, BrutalHandle, CongestionControl, MIN_BRUTAL_RATE};
-pub use connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
+pub use connector::{
+    BudConnecting, BudConnection, BudConnector, BudConnectorConfig, ClientAppearance,
+};
 pub use error::{Error, Result};
+#[cfg(feature = "h3")]
+pub use h3::{H3ClientConfig, H3Limits, H3ServerConfig, H3Verify};
 pub use hop::{HopConfig, HopStats};
 pub use keys::{MIN_USER_SECRET_LEN, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 pub use listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
-    MAX_LISTEN_PORTS, ServerSettings, SettingsProvider,
+    MAX_LISTEN_PORTS, ServerAppearance, ServerSettings, SettingsProvider,
 };
 pub use mask::{MIN_LONG_DATAGRAM, MIN_SHORT_DATAGRAM};
 pub use noise::TIMESTAMP_WINDOW_SECS;

@@ -50,12 +50,100 @@ Options:
 keygen prints a fresh server key pair and a fresh user key.
 pubkey prints the public key that belongs to a server's private key.";
 
+#[cfg(feature = "h3")]
+const H3_OPTIONS: &str =
+    "The HTTP/3 appearance, towards a server that has it (one port; --no-zero-rtt, --cipher
+and the hop options say nothing there):
+  --appearance NAME       stealth (default) or h3
+  --auth-path PATH        the path of the request that authenticates, as the server has it
+  --sni NAME              the server name asked for, and checked in the certificate
+                          (default: the host of --server)
+  --ca-cert FILE          check the server's certificate against the CA certificates in
+                          this PEM file (default: the roots of the system, from
+                          SSL_CERT_FILE or the usual places of Linux and the BSDs;
+                          elsewhere this option or --cert-pin is needed)
+  --cert-pin HEX          take exactly the certificate with this SHA-256 fingerprint
+                          (64 hex digits, colons allowed: what `openssl x509 -noout
+                          -fingerprint -sha256` prints, and the server at its start)
+  --insecure              do not check the certificate (the tunnel still authenticates
+                          the server by its key; what goes is that a party in the middle
+                          cannot see that this is a tunnel)";
+
+/// The options of the HTTP/3 appearance as the command line names them.
+#[cfg(feature = "h3")]
+#[derive(Default)]
+struct H3Flags {
+    auth_path: Option<String>,
+    sni: Option<String>,
+    ca_cert: Option<String>,
+    cert_pin: Option<[u8; 32]>,
+    insecure: bool,
+}
+
+/// Parses a certificate fingerprint: 64 hex digits, with or without colons between
+/// the bytes.
+#[cfg(feature = "h3")]
+pub fn parse_cert_pin(text: &str) -> Result<[u8; 32], String> {
+    let digits: Vec<u8> = text.bytes().filter(|b| *b != b':').collect();
+    let nibble = |digit: u8| (digit as char).to_digit(16).map(|value| value as u8);
+    let mut pin = [0u8; 32];
+    if digits.len() != 64 {
+        return Err(format!("{text}: expected the 64 hex digits of a SHA-256"));
+    }
+    for (byte, pair) in pin.iter_mut().zip(digits.chunks(2)) {
+        match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(high), Some(low)) => *byte = high << 4 | low,
+            _ => return Err(format!("{text}: expected the 64 hex digits of a SHA-256")),
+        }
+    }
+    Ok(pin)
+}
+
+#[cfg(feature = "h3")]
+impl H3Flags {
+    fn any(&self) -> bool {
+        self.auth_path.is_some()
+            || self.sni.is_some()
+            || self.ca_cert.is_some()
+            || self.cert_pin.is_some()
+            || self.insecure
+    }
+
+    /// The appearance these options describe, for a server at `host`.
+    fn appearance(self, host: &str) -> Result<crate::ClientAppearance, String> {
+        let auth_path = self.auth_path.ok_or("--appearance h3 needs --auth-path")?;
+        let chosen = [
+            self.ca_cert.is_some(),
+            self.cert_pin.is_some(),
+            self.insecure,
+        ];
+        if chosen.iter().filter(|chosen| **chosen).count() > 1 {
+            return Err("--ca-cert, --cert-pin and --insecure exclude one another".into());
+        }
+        let verify = match (self.ca_cert, self.cert_pin, self.insecure) {
+            (Some(file), _, _) => crate::H3Verify::CaFile(file.into()),
+            (_, Some(pin), _) => crate::H3Verify::Pin(pin),
+            (_, _, true) => crate::H3Verify::InsecureSkipVerify,
+            _ => crate::H3Verify::SystemRoots,
+        };
+        let server_name = self.sni.unwrap_or_else(|| host.to_owned());
+        Ok(crate::ClientAppearance::H3(crate::H3ClientConfig::new(
+            server_name,
+            verify,
+            auth_path,
+        )))
+    }
+}
+
 /// The help text. `client`, `keygen` and `pubkey` are the three commands as the user
 /// types them, for example `bud-client`, `bud-client keygen` and `bud-client pubkey`.
 pub fn usage(client: &str, keygen: &str, pubkey: &str) -> String {
-    format!(
+    let usage = format!(
         "Usage:\n  {client} --server HOST:PORT --server-key KEY (--user-key KEY | --user-secret TEXT) [options]\n  {keygen}\n  {pubkey} PRIVATE_KEY\n\n{OPTIONS}"
-    )
+    );
+    #[cfg(feature = "h3")]
+    let usage = format!("{usage}\n\n{H3_OPTIONS}");
+    usage
 }
 
 /// What [`parse_args`] made of a command line.
@@ -241,6 +329,9 @@ fn parse_client_options(
     let (mut zero_rtt, mut cipher, mut padding) = (true, None, 0u16);
     let (mut hop_interval, mut hop_silence) = (None, None);
     let (mut windows, mut ack_threshold) = (None, None);
+    let mut appearance = None::<String>;
+    #[cfg(feature = "h3")]
+    let mut h3 = H3Flags::default();
     let mut socks = Socks5Options::default();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -300,6 +391,20 @@ fn parse_client_options(
                     return Err(format!("--padding: at most {MAX_PADDING}"));
                 }
             }
+            "--appearance" => appearance = Some(value()?.to_ascii_lowercase()),
+            #[cfg(feature = "h3")]
+            "--auth-path" => h3.auth_path = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--sni" => h3.sni = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--ca-cert" => h3.ca_cert = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--cert-pin" => {
+                h3.cert_pin =
+                    Some(parse_cert_pin(&value()?).map_err(|e| format!("--cert-pin {e}"))?)
+            }
+            #[cfg(feature = "h3")]
+            "--insecure" => h3.insecure = true,
             "--receive-window" => windows = Some(parse_windows(&value()?)?),
             "--ack-threshold" => {
                 ack_threshold = match value()?.parse::<u32>() {
@@ -313,7 +418,33 @@ fn parse_client_options(
     let (server, ports) = server.ok_or("--server is required")?;
     let server_key = server_key.ok_or("--server-key is required")?;
     let user_key = user_key.ok_or("--user-key or --user-secret is required")?;
+    let appearance = match appearance.as_deref() {
+        None | Some("stealth") => {
+            #[cfg(feature = "h3")]
+            if h3.any() {
+                return Err(
+                    "--auth-path, --sni, --ca-cert, --cert-pin and --insecure belong to \
+                     --appearance h3"
+                        .into(),
+                );
+            }
+            crate::ClientAppearance::Stealth
+        }
+        #[cfg(feature = "h3")]
+        Some("h3") => {
+            if ports.len() > 1 {
+                return Err("--appearance h3 stays on one port: one port in --server".into());
+            }
+            h3.appearance(&server.host)?
+        }
+        #[cfg(not(feature = "h3"))]
+        Some("h3") => {
+            return Err("--appearance h3: this build is without the HTTP/3 appearance".into());
+        }
+        Some(other) => return Err(format!("{other}: appearance must be stealth or h3")),
+    };
     let mut config = BudClientConfig::new(server, server_key, user_key)
+        .with_appearance(appearance)
         .with_congestion(congestion)
         .with_rates(up, down)
         .with_zero_rtt(zero_rtt);
@@ -378,7 +509,9 @@ pub fn pubkey(private_key: &str) -> Result<String, String> {
 /// The line that tells the operator about an outer connection that could not be
 /// established. `suppressed` is the number of failures since the last line that were
 /// not reported.
-fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64) -> String {
+/// `h3` says that the connection has the HTTP/3 appearance, where a server that is
+/// reached answers.
+fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64, h3: bool) -> String {
     let mut line = match (failure.lost, failure.server) {
         (true, Some(server)) => format!("{name}: lost the connection to the server at {server}: "),
         (true, None) => format!("{name}: lost the connection to the server: "),
@@ -389,7 +522,9 @@ fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64) -> String 
     if failure.timed_out && failure.ports > 1 {
         line.push_str(&format!(" on any of the {} ports tried", failure.ports));
     }
-    if failure.timed_out {
+    if failure.timed_out && h3 {
+        line.push_str(" (nothing answered: check that UDP reaches the server on that port)");
+    } else if failure.timed_out {
         // A Bud server does not answer what it cannot verify, so a timeout is all
         // there is to see of every one of these.
         line.push_str(
@@ -406,7 +541,7 @@ fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64) -> String 
 /// Reports outer connections that could not be established, and established ones that
 /// broke, on standard error, at most once per [`REPORT_INTERVAL`]. Without this a wrong key shows as nothing but SOCKS5
 /// clients that are refused one by one.
-fn report_failures(name: &str, client: &BudClient) {
+fn report_failures(name: &str, client: &BudClient, h3: bool) {
     let name = name.to_owned();
     let mut failures = client.failures();
     tokio::spawn(async move {
@@ -421,7 +556,7 @@ fn report_failures(name: &str, client: &BudClient) {
                 continue;
             }
             // Not `eprintln!`, which panics when standard error went away.
-            let line = failure_line(&name, &failure, suppressed);
+            let line = failure_line(&name, &failure, suppressed, h3);
             let _ = writeln!(std::io::stderr(), "{line}");
             last = Some(Instant::now());
             suppressed = 0;
@@ -438,6 +573,7 @@ fn report_failures(name: &str, client: &BudClient) {
 /// learns the port. Outer connections that cannot be established are reported there
 /// too.
 pub async fn run_client(name: &str, options: ClientOptions) -> Result<(), String> {
+    let h3 = options.config.appearance != crate::ClientAppearance::Stealth;
     let client = BudClient::new(options.config).map_err(|e| e.to_string())?;
     let listener = TcpListener::bind(&options.listen)
         .await
@@ -445,7 +581,7 @@ pub async fn run_client(name: &str, options: ClientOptions) -> Result<(), String
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     // Not `eprintln!`, which panics when stderr is closed.
     let _ = writeln!(std::io::stderr(), "{name}: SOCKS5 listening on {local}");
-    report_failures(name, &client);
+    report_failures(name, &client, h3);
     serve_socks5(client, listener, options.socks)
         .await
         .map_err(|e| e.to_string())

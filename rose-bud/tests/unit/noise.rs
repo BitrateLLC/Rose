@@ -510,3 +510,208 @@ fn timestamp_expiry() {
     assert!(timestamp_expired(u32::MAX - w, 5));
     assert!(!timestamp_expired(5, u32::MAX - 10));
 }
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The handshake of the appearance without TLS, byte for byte, from fixed keys: what
+/// it was before a handshake could be bound to anything else. A change that moves a
+/// byte here breaks every deployed client.
+#[test]
+fn the_handshake_bound_to_a_time_is_what_it_was() {
+    let server = ServerKeys::from_secret_bytes([0x11; 32]);
+    let user = UserKey::from_bytes([0x22; 32]);
+    let (client, message1) = ClientHandshake::start(
+        &server.public_key(),
+        &user,
+        0x0102,
+        1_800_000_000,
+        b"vector",
+        [0x33; 32],
+    )
+    .unwrap();
+    assert_eq!(
+        hex(&message1),
+        "6b49d2007b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\
+         1f662764305419ad0115f30c02082197b606d484666f081a2685001665e63a52ff130a40\
+         daf49f21d02d2ee2844c365daf6e"
+    );
+    assert_eq!(
+        hex(client.early_secret()),
+        "c1724d2b41d6410700510bd5ea8698e7ae4827d95488579af1e0afba6de3048f"
+    );
+    let parsed = Message1::parse(&message1).unwrap();
+    let handshake =
+        ServerHandshake::read(&server, &parsed, &[0x44; 32], |_| Some(user.clone())).unwrap();
+    let (message2, secrets) = handshake.respond(b"settings", [0x55; 32]).unwrap();
+    assert_eq!(
+        hex(&message2),
+        "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c670018beea\
+         36d8ee7fb337960611fe1bc49af887025e3fe0eee2b1"
+    );
+    assert_eq!(
+        hex(&secrets.exporter),
+        "6914d8f957ccdae0bf2f1b82f6194e98825afffbea11bc4fe95f2f558aaeae09"
+    );
+    assert_eq!(
+        hex(&secrets.finish_client),
+        "4671e31d14bece80268f0a8e1b653d7e"
+    );
+    let (settings, client_secrets) = client.finish(&message2).unwrap();
+    assert_eq!(settings, b"settings");
+    assert!(same(&client_secrets, &secrets));
+
+    // The binding by name gives the same bytes: it is the same handshake.
+    let (_, named) = ClientHandshake::start_with(
+        &server.public_key(),
+        &user,
+        0x0102,
+        Binding::Stealth {
+            timestamp: 1_800_000_000,
+        },
+        b"vector",
+        [0x33; 32],
+    )
+    .unwrap();
+    assert_eq!(named, message1);
+}
+
+struct H3Fixture {
+    fixture: Fixture,
+    ekm: [u8; 32],
+}
+
+impl H3Fixture {
+    fn new() -> Self {
+        Self {
+            fixture: Fixture::new(),
+            ekm: crypto::random_array(),
+        }
+    }
+
+    fn start(&self, ekm: &[u8; 32], path: &[u8]) -> (ClientHandshake, Vec<u8>) {
+        let fixture = &self.fixture;
+        ClientHandshake::start_with(
+            &fixture.server.public_key(),
+            &fixture.user,
+            0,
+            Binding::H3 { ekm, path },
+            b"hello",
+            crypto::random_array(),
+        )
+        .unwrap()
+    }
+
+    fn read(&self, message: &[u8], binding: Binding<'_>) -> Result<ServerHandshake> {
+        let fixture = &self.fixture;
+        let parsed = Message1::parse(message)?;
+        ServerHandshake::read_with(
+            &fixture.server,
+            &parsed,
+            &fixture.stand_in,
+            binding,
+            |uid| {
+                (*uid == fixture.user.uid(&fixture.server.public_key()))
+                    .then(|| fixture.user.clone())
+            },
+        )
+    }
+}
+
+#[test]
+fn a_handshake_bound_to_a_tls_connection() {
+    let h3 = H3Fixture::new();
+    let path = b"/api/v2/session";
+    let (client, message1) = h3.start(&h3.ekm, path);
+    // No time: the field is there and zero.
+    assert_eq!(message1[..4], [0; 4]);
+    assert_eq!(message1.len(), MSG1_FIXED_LEN + 5 + TAG_LEN);
+
+    let binding = Binding::H3 { ekm: &h3.ekm, path };
+    let server = h3.read(&message1, binding).unwrap();
+    assert_eq!(
+        (server.flags, server.payload.as_slice()),
+        (0, &b"hello"[..])
+    );
+    let (message2, server_secrets) = server.respond(b"settings", crypto::random_array()).unwrap();
+    let (settings, client_secrets) = client.finish(&message2).unwrap();
+    assert_eq!(settings, b"settings");
+    assert!(same(&client_secrets, &server_secrets));
+}
+
+#[test]
+fn a_message_1_opens_in_its_own_tls_connection_and_at_its_own_path_only() {
+    let h3 = H3Fixture::new();
+    let path = b"/api/v2/session";
+    let (_, message1) = h3.start(&h3.ekm, path);
+    let opens = |ekm: &[u8; 32], path: &[u8]| h3.read(&message1, Binding::H3 { ekm, path }).is_ok();
+    assert!(opens(&h3.ekm, path));
+
+    // Another connection: relayed by somebody in the middle, or replayed later.
+    let mut other = h3.ekm;
+    other[31] ^= 1;
+    assert!(!opens(&other, path));
+    assert!(!opens(&[0; 32], path));
+    // Another path, however alike.
+    assert!(!opens(&h3.ekm, b"/api/v2/sessions"));
+    assert!(!opens(&h3.ekm, b"/api/v2/sessio"));
+    assert!(!opens(&h3.ekm, b"/API/v2/session"));
+    assert!(!opens(&h3.ekm, b""));
+
+    // Neither kind of handshake opens as the other: not even with a time of zero,
+    // which is what the field of this message says.
+    assert!(
+        h3.read(&message1, Binding::Stealth { timestamp: 0 })
+            .is_err()
+    );
+    let stealth = h3.fixture.start(0, b"hello").1;
+    assert!(h3.fixture.read(&stealth).is_ok());
+    assert!(
+        h3.read(&stealth, Binding::H3 { ekm: &h3.ekm, path })
+            .is_err()
+    );
+}
+
+/// The path is the one part of the prologue without a fixed length. It is hashed
+/// behind its length, so no two bindings hash the same bytes.
+#[test]
+fn the_length_of_the_path_is_part_of_the_binding() {
+    let h3 = H3Fixture::new();
+    // The keying material ends with what the other path begins with, and the lengths
+    // are chosen so that the bytes behind the server's key are the same without the
+    // length in between.
+    let (_, message1) = h3.start(&h3.ekm, b"/ab");
+    let binding = Binding::H3 {
+        ekm: &h3.ekm,
+        path: b"/a",
+    };
+    assert!(h3.read(&message1, binding).is_err());
+    // Two paths of 256 and 1 bytes differ in the high byte of the length only if it
+    // is hashed at all.
+    let long = vec![b'/'; 256];
+    let (_, message1) = h3.start(&h3.ekm, &long);
+    let binding = Binding::H3 {
+        ekm: &h3.ekm,
+        path: &long,
+    };
+    assert!(h3.read(&message1, binding).is_ok());
+}
+
+#[test]
+fn an_unknown_user_fails_under_the_tls_binding_like_a_wrong_key() {
+    let h3 = H3Fixture::new();
+    let path = b"/p";
+    let stranger = UserKey::generate();
+    let (_, message1) = ClientHandshake::start_with(
+        &h3.fixture.server.public_key(),
+        &stranger,
+        0,
+        Binding::H3 { ekm: &h3.ekm, path },
+        b"",
+        crypto::random_array(),
+    )
+    .unwrap();
+    let binding = Binding::H3 { ekm: &h3.ekm, path };
+    assert!(h3.read(&message1, binding).is_err());
+}

@@ -1113,3 +1113,225 @@ async fn a_controller_for_another_path_says_that_the_address_changed() {
     drop(first.into_any());
     assert!(changed(&kick).await);
 }
+
+#[cfg(feature = "h3")]
+mod deferred {
+    use super::*;
+    use std::sync::Mutex;
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// A controller that writes down what it is told.
+    #[derive(Clone)]
+    struct Probe {
+        name: &'static str,
+        log: Log,
+    }
+
+    impl Probe {
+        fn note(&self, what: String) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{} {what}", self.name));
+        }
+    }
+
+    impl Controller for Probe {
+        fn on_sent(&mut self, _now: Instant, bytes: u64, _last_packet_number: u64) {
+            self.note(format!("sent {bytes}"));
+        }
+
+        fn on_end_acks(&mut self, _: Instant, in_flight: u64, _: bool, _: Option<u64>) {
+            self.note(format!("end of acks {in_flight}"));
+        }
+
+        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, lost_bytes: u64) {
+            self.note(format!("lost {lost_bytes}"));
+        }
+
+        fn on_mtu_update(&mut self, new_mtu: u16) {
+            self.note(format!("mtu {new_mtu}"));
+        }
+
+        fn window(&self) -> u64 {
+            self.name.len() as u64
+        }
+
+        fn clone_box(&self) -> Box<dyn Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            100 + self.name.len() as u64
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    struct ProbeFactory {
+        name: &'static str,
+        log: Log,
+    }
+
+    impl ControllerFactory for ProbeFactory {
+        fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+            let probe = Probe {
+                name: self.name,
+                log: self.log.clone(),
+            };
+            probe.note(format!("built {current_mtu}"));
+            Box::new(probe)
+        }
+    }
+
+    fn probes(log: &Log) -> (SharedControllerFactory, SharedControllerFactory) {
+        let factory = |name| -> SharedControllerFactory {
+            Arc::new(ProbeFactory {
+                name,
+                log: log.clone(),
+            })
+        };
+        (factory("first"), factory("chosen!"))
+    }
+
+    fn name_of(controller: &dyn Controller) -> &'static str {
+        controller
+            .clone_box()
+            .into_any()
+            .downcast::<Probe>()
+            .expect("the controller that runs, not its shell")
+            .name
+    }
+
+    fn taken(log: &Log) -> Vec<String> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    #[test]
+    fn the_first_controller_runs_until_another_is_chosen() {
+        let log = Log::default();
+        let (first, _) = probes(&log);
+        let deferred = Deferred::new(first);
+        let now = Instant::now();
+        let mut controller = deferred.factory().build(now, 1200);
+        controller.on_sent(now, 1200, 0);
+        controller.on_mtu_update(1300);
+        controller.on_end_acks(now, 0, false, Some(0));
+        controller.on_congestion_event(now, now, false, 1200);
+        assert_eq!(
+            taken(&log),
+            [
+                "first built 1200",
+                "first sent 1200",
+                "first mtu 1300",
+                "first end of acks 0",
+                "first lost 1200"
+            ]
+        );
+        assert_eq!(name_of(&*controller), "first");
+        assert_eq!((controller.window(), controller.initial_window()), (5, 105));
+    }
+
+    #[test]
+    fn the_chosen_controller_runs_from_the_next_event_on() {
+        let now = Instant::now();
+        // An acknowledgement is the fourth; quinn alone can make what it carries.
+        type Event = fn(&mut dyn Controller, Instant);
+        let events: [(&str, Event); 3] = [
+            ("sent", |controller, now| controller.on_sent(now, 1, 0)),
+            ("end of acks", |controller, now| {
+                controller.on_end_acks(now, 0, false, None);
+            }),
+            ("loss", |controller, now| {
+                controller.on_congestion_event(now, now, false, 1);
+            }),
+        ];
+        for (what, event) in events {
+            let log = Log::default();
+            let (first, chosen) = probes(&log);
+            let deferred = Deferred::new(first);
+            let mut controller = deferred.factory().build(now, 1200);
+            // The path's MTU as quinn last told it is the MTU the chosen one starts
+            // with, and it is told of every later one.
+            controller.on_mtu_update(1452);
+            deferred.select(chosen);
+            taken(&log);
+            // A choice is no event: nothing is built for a connection that says nothing.
+            assert_eq!(controller.window(), 5, "{what}");
+            event(&mut *controller, now);
+            let told = taken(&log);
+            assert_eq!(told[0], "chosen! built 1452", "{what}");
+            assert!(
+                told.iter().all(|line| line.starts_with("chosen!")),
+                "{what}: {told:?}"
+            );
+            assert_eq!(name_of(&*controller), "chosen!", "{what}");
+            assert_eq!((controller.window(), controller.initial_window()), (7, 107));
+            // Once.
+            event(&mut *controller, now);
+            controller.on_mtu_update(1500);
+            let told = taken(&log);
+            assert!(
+                !told.iter().any(|line| line.contains("built")),
+                "{what}: {told:?}"
+            );
+            assert_eq!(told.last().unwrap(), "chosen! mtu 1500");
+        }
+    }
+
+    #[test]
+    fn the_first_choice_stands_and_new_paths_begin_with_it() {
+        let log = Log::default();
+        let (first, chosen) = probes(&log);
+        let deferred = Deferred::new(first.clone());
+        let now = Instant::now();
+        let mut old_path = deferred.factory().build(now, 1200);
+        deferred.select(chosen);
+        deferred.select(first);
+        old_path.on_sent(now, 1, 0);
+        assert_eq!(name_of(&*old_path), "chosen!");
+        // quinn builds a controller for every new path.
+        taken(&log);
+        let new_path = deferred.factory().build(now, 1280);
+        assert_eq!(taken(&log), ["chosen! built 1280"]);
+        assert_eq!(name_of(&*new_path), "chosen!");
+        // A copy, which is what quinn hands out as the state of a connection, is the
+        // controller as it is, and stays a controller that knows of the choice.
+        let late = Deferred::new(probes(&log).0);
+        let controller = late.factory().build(now, 1200);
+        let mut copy = controller.clone_box();
+        late.select(probes(&log).1);
+        copy.on_sent(now, 1, 0);
+        assert_eq!(name_of(&*copy), "chosen!");
+    }
+
+    #[test]
+    fn the_shell_shows_the_controller_inside() {
+        let now = Instant::now();
+        let deferred = Deferred::new(bbr_factory());
+        let mut controller = deferred.factory().build(now, MTU);
+        assert!(controller.clone_box().into_any().is::<crate::bbr::Bbr>());
+        let brutal = BrutalFactory::new(1_000_000);
+        let handle = brutal.handle();
+        deferred.select(brutal);
+        controller.on_sent(now, 1200, 0);
+        assert!(controller.clone_box().into_any().is::<Brutal>());
+        assert_eq!(handle.rate(), 1_000_000);
+        // Inside the wrapper every connection of a listener has, too.
+        let pass = Arc::new(ClosePass::default());
+        let deferred = Deferred::new(cubic_factory());
+        let mut controller = pass.wrap(Some(deferred.factory())).build(now, MTU);
+        assert!(
+            controller
+                .clone_box()
+                .into_any()
+                .is::<quinn::congestion::Cubic>()
+        );
+        deferred.select(BrutalFactory::new(1_000_000));
+        controller.on_sent(now, 1200, 0);
+        assert!(controller.into_any().is::<Brutal>());
+    }
+}

@@ -2085,9 +2085,9 @@ async fn every_listener_has_a_stand_in_key_of_its_own() {
         BudListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap()
     };
     let (one, other) = (bind(), bind());
-    assert_ne!(*one.shared.stand_in, [0u8; 32]);
-    assert_ne!(*other.shared.stand_in, [0u8; 32]);
-    assert_ne!(*one.shared.stand_in, *other.shared.stand_in);
+    assert_ne!(*one.stealth().stand_in, [0u8; 32]);
+    assert_ne!(*other.stealth().stand_in, [0u8; 32]);
+    assert_ne!(*one.stealth().stand_in, *other.stealth().stand_in);
 
     let f = fixture();
     let nobody = UserKey::from_bytes([0u8; 32]);
@@ -2109,7 +2109,7 @@ async fn a_listener_on_one_port_has_no_table_of_reply_ports() {
         )
     };
     let one = BudListener::bind("127.0.0.1:0".parse().unwrap(), config()).unwrap();
-    assert!(one.shared.replies.is_none() && one.socket.replies().is_none());
+    assert!(one.stealth().replies.is_none() && one.socket.replies().is_none());
 
     // Two ports that are free now.
     let probes = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
@@ -2117,7 +2117,7 @@ async fn a_listener_on_one_port_has_no_table_of_reply_ports() {
     drop(probes);
     let set = PortSet::parse(&format!("{},{}", ports[0], ports[1])).unwrap();
     let several = BudListener::bind_ports("127.0.0.1".parse().unwrap(), &set, config()).unwrap();
-    let shared = several.shared.replies.as_ref().unwrap();
+    let shared = several.stealth().replies.as_ref().unwrap();
     assert!(std::ptr::eq(
         Arc::as_ptr(shared),
         several.socket.replies().unwrap()
@@ -2134,7 +2134,7 @@ async fn a_listener_bounds_the_waiting_flights_by_its_backlog() {
     assert_eq!(config.accept_backlog, 1024);
     config.accept_backlog = 5;
     let listener = BudListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
-    assert_eq!(listener.shared.cache.pending_capacity(), 10);
+    assert_eq!(listener.stealth().cache.pending_capacity(), 10);
 }
 
 #[test]

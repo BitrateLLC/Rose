@@ -2,6 +2,8 @@
 
 An async Tokio 100% pure-Rust library for the **Bud** UDP proxy protocol: QUIC's transport machinery (`quinn`) with a Noise-style 0-RTT handshake in place of TLS and a zero-overhead datagram mask, and on top of it a proxy layer that relays TCP over QUIC streams and UDP over QUIC datagrams. The crate contains a server (`BudServer`), a client (`BudClient`) and two small binaries: `bud-client`, a local SOCKS5 server, and `bud-server`, a standalone server.
 
+A second appearance of the same proxy, `h3` (a Cargo feature, on by default), is standard QUIC with TLS 1.3 and HTTP/3 on a server that is a web site to everybody who does not authenticate: see [The HTTP/3 appearance](#the-http3-appearance).
+
 The wire format is specified byte for byte in [`PROTOCOL.md`](PROTOCOL.md).
 
 ## Features
@@ -16,6 +18,13 @@ Transport:
 - **Silent server**: unknown users, replays, garbage, other QUIC versions and forged packets get no reply at all (no Version Negotiation, Retry, stateless reset or CONNECTION_CLOSE)
 - In-memory replay cache for first flights, coarse timestamp check, hot-reloadable users
 - **Port hopping**: a server listens on a set of UDP ports, a client changes between them at random every half minute and leaves a port that stopped answering after about two seconds, without the QUIC connection noticing
+
+The HTTP/3 appearance (feature `h3`):
+
+- Standard QUIC version 1 and TLS 1.3 from `rose-core`'s `quinn` and `rustls` stack (still pure Rust), a real certificate, ALPN `h3`; nothing is imitated and nothing is masked
+- A static web site from memory for everybody, over HTTP/3 and, on the TCP port of the same number, over HTTPS with an `alt-svc` field
+- One request authenticates: `POST <auth_path>` with the first message of the handshake above, bound to the TLS connection by exported keying material, so that it can be neither replayed nor relayed. Everything else that is no GET or HEAD gets one and the same `405` in the same time
+- Bounds for what visitors can take (connections in all and per address, Retry under load, silence, age, requests), a congestion controller that is chosen when the user is known, hot-reloadable users
 
 Proxy layer:
 
@@ -111,6 +120,53 @@ What the client does about a server that does not behave:
 - With a port set (`BudClientConfig::hop`, a `HopConfig` over a `PortSet` that the server listens on), the client sends to one port at a time, drawn at random, and changes it every 24 to 36 s (`HopConfig::interval`; `None` for never). It leaves a port earlier when three datagrams to it went unanswered for 2 s, or when nothing it sent was acknowledged for 2 s (`HopConfig::silence`; it should stay above the path's round-trip time, and `None` turns both rules off), and passes over such a port for ten minutes. A transfer in progress survives the block of its port: with the defaults an upload stood still for 2.1 to 2.4 s in the tests and a download for 3.2 to 3.7 s (a client that only receives first has to send something that goes unanswered: a two-byte probe, about once per second while data arrives). Both sides send at once after such a change instead of waiting for QUIC's retransmission timer, which by then has backed off to seconds. The connection and its streams are the same before and after. `BudClient::hop_stats` counts the changes by cause. A server that is down is still given up after `dead_peer_timeout`, having been tried on several ports, and the next attempt goes to the next address. Behind a symmetric NAT every change is a QUIC migration, which works but costs a path validation each time; there `interval: None` is the better setting.
 - A UDP payload is dropped, like on a full socket buffer, when more waits for the tunnel than it sends in about 75 ms (`UdpStats::dropped_congested`); a flow that offers more than the line carries does not delay the others by more than that.
 
+## The HTTP/3 appearance
+
+In the default appearance a server answers nobody without its public key and its packets look like nothing known. Where a network only lets through what it recognises, that is the wrong property, and the `h3` appearance has the opposite one: the server is a web site that answers everybody, and what is on the wire is QUIC with TLS 1.3 and HTTP/3 because that is what it is. A listener has one appearance or the other.
+
+```rust,no_run
+# #[cfg(feature = "h3")]
+# mod h3 {
+use rose_bud::rose_core::{Endpoint, TlsConfig};
+use rose_bud::{
+    BudClient, BudClientConfig, BudServer, BudServerConfig, BudUser, ClientAppearance, Error,
+    H3ClientConfig, H3ServerConfig, H3Verify, Result, ServerAppearance, ServerKeys,
+    ServerPublicKey, UserKey,
+};
+
+fn server(keys: ServerKeys, alice: UserKey) -> Result<BudServer> {
+    let tls = TlsConfig::from_pem_files("/etc/bud/fullchain.pem", "/etc/bud/privkey.pem")
+        .map_err(Error::Core)?;
+    // The certificate, the directory of the site, and the path users authenticate at.
+    let h3 = H3ServerConfig::new(tls, "/var/www/site", "/api/v2/session");
+    let users = vec![BudUser::new("alice", alice)];
+    let config = BudServerConfig::new(Endpoint::new("0.0.0.0", 443), keys, users)
+        .with_appearance(ServerAppearance::H3(h3));
+    BudServer::new(config)
+}
+
+fn client(server_key: ServerPublicKey, alice: UserKey) -> Result<BudClient> {
+    // The name to ask for, how to check the certificate, and the path.
+    let h3 = H3ClientConfig::new("www.example.com", H3Verify::SystemRoots, "/api/v2/session");
+    let config = BudClientConfig::new(Endpoint::new("www.example.com", 443), server_key, alice)
+        .with_appearance(ClientAppearance::H3(h3));
+    BudClient::new(config)
+}
+# }
+```
+
+Everything after that is the same `BudServer` and `BudClient`: TCP and UDP relay, the congestion controls, the rates, the dialer.
+
+**The server.** `H3ServerConfig` has the certificate (`tls`; its server names, when set, are the only ones answered), `site_dir`, `auth_path`, `tcp_fallback` (true) and `limits`. The site is mandatory and is read into memory when the listener starts: a directory with an `index.html`, at most 1024 files of at most 16 MiB and 32 MiB in all; links that lead out of it fail the start. `auth_path` is a path like `/api/v2/session` that only the users know; to everybody else it is a path like any other. With `tcp_fallback` the listener also binds the TCP port of the same number and serves the site there over HTTPS (TLS 1.3, HTTP/1.1), as a web server that offers HTTP/3 does; `BudServer::bind` fails when that port is taken. If a real web server has it, let that one serve the site and announce HTTP/3 (`alt-svc: h3=":443"`), and turn the fallback off. `H3Limits` bounds what a connection that has not authenticated can take: 256 of them and 16 of one address (from half of either on, an address has to be validated with a Retry packet first), 15 s without a request, 60 s in all, 64 requests; the TCP side has the same bounds. `hop_ports` is refused in this appearance, and `accept_zero_rtt` and the replay cache have nothing to do in it: there is no 0-RTT and nothing to replay.
+
+**The client.** `H3ClientConfig` has the server name, the path and how the certificate is checked (`H3Verify`): against the roots of the system (`SSL_CERT_FILE`, or the usual bundle files of Linux and the BSDs; on other systems use one of the next two), against the CA certificates of a file, or against a pin, the SHA-256 of the server's certificate as `openssl x509 -noout -fingerprint -sha256` prints it and `bud-server` prints at its start. A pinned certificate is taken under any name and regardless of its dates. A client that is refused gets `Error::Refused` with the status of the answer at once (`405`: a wrong key or path; `503`: the server has no room) instead of the timeout of the other appearance. There is no 0-RTT and no port hopping, and every connection is a full TLS handshake.
+
+**What it hides and what not** is section 19.10 of [`PROTOCOL.md`](PROTOCOL.md), and worth reading before choosing this appearance. In short: a network sees QUIC with HTTP/3 and a TLS handshake of `rustls` and `quinn`, not of a browser, and nothing here imitates one. A visitor sees a web site and cannot find the tunnel without a user key, but can tell which server software this is. The tunnel does not depend on the certificate check: somebody in the middle whom the client's check lets through learns that the client is a Bud client and the path, and can neither use nor relay what it read.
+
+A server whose congestion control is Brutal sends without segmentation offload on every connection of this appearance, also on those that end up with BBR: the controller is chosen after the connection was made, and QUIC fixes offload when it is made. `BudServer::stats` has counters of the appearance (`h3_unauthenticated`, `h3_authenticated`, `h3_auth_failures`, `h3_refused`, `h3_retried`, `h3_requests`, `h3_tcp_connections`).
+
+Without the feature (`default-features = false`) the crate does not depend on `rose-core`'s QUIC stack, and `--appearance h3` says that the build is without it.
+
 ## Binaries
 
 ```sh
@@ -127,6 +183,14 @@ bud-server --listen 0.0.0.0:443 --key <server-private-key> --user alice:<user-ke
 bud-client --listen 127.0.0.1:1080 --server server.example:443 \
     --server-key <server-public-key> --user-key <user-key>
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
+
+# The same behind a web site (the HTTP/3 appearance):
+bud-server --listen 0.0.0.0:443 --key <server-private-key> --user alice:<user-key> \
+    --appearance h3 --cert fullchain.pem --cert-key privkey.pem \
+    --site /var/www/site --auth-path /api/v2/session
+bud-client --listen 127.0.0.1:1080 --server www.example.com:443 \
+    --server-key <server-public-key> --user-key <user-key> \
+    --appearance h3 --auth-path /api/v2/session
 ```
 
 `bud-client` options:
@@ -148,9 +212,11 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | `--ack-threshold N` | ask the server to acknowledge once per N + 1 packets (1 to 100, default 10; 1 is every second packet, which is what QUIC does unasked). Fewer acknowledgements cost the client and the server less CPU on uploads; `bud-server` and the `bud` inbound have the same option, with the same default, for downloads |
 | `--cipher aes\|chacha`, `--padding N` | packet cipher; random padding of up to N bytes per request (at most 4096). Not given, the client takes AES-128-GCM when its own processor has the instructions for it (AES and carry-less multiplication) and ChaCha20-Poly1305 otherwise. The server has to use what the client chose: for a server whose processor lacks those instructions (some small ARM boards and old virtual machines), give its clients `--cipher chacha` |
 
+For the HTTP/3 appearance `bud-client` has `--appearance h3` with `--auth-path PATH` (required), `--sni NAME` (default: the host of `--server`), and one of `--ca-cert FILE`, `--cert-pin HEX` (64 hex digits, colons allowed) or `--insecure` in place of the system's roots. `--server` then names one port, and `--no-zero-rtt`, `--cipher` and the hop options have nothing to say.
+
 Names of controllers and policies are accepted in any case. `bud-client` keeps running when the server cannot be reached and says so on standard error, at most once every 10 s: with the address it tried and, when the server did not answer, what to check (the two keys, the clocks, UDP reachability). A connection that was established and then broke by an error of the transport is reported the same way ("lost the connection to the server at ..."), with the error; everything it carried ended with it, and the next request opens a new one. A `CONNECT` that gets no word from the server about its destination within 20 s is answered with a SOCKS5 failure, and an application that does not finish the SOCKS5 negotiation within 10 s is dropped.
 
-`bud-server` takes `--listen ADDR:PORTS` (one port, or a list of ports and ranges, at most 1024 ports), `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps` (both at least 0.525), `--quic-advice`, `--ack-threshold` (as on the client, for downloads), `--no-udp` and `--no-zero-rtt`. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
+`bud-server` takes `--listen ADDR:PORTS` (one port, or a list of ports and ranges, at most 1024 ports), `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps` (both at least 0.525), `--quic-advice`, `--ack-threshold` (as on the client, for downloads), `--no-udp` and `--no-zero-rtt`. For the HTTP/3 appearance it takes `--appearance h3` with `--cert FILE`, `--cert-key FILE`, `--site DIR` and `--auth-path PATH` (all four required), `--sni NAME` (repeatable: answer only these names) and `--no-tcp-fallback`; `--listen` then names one port, and the server prints the pin of its certificate and the address of the TCP fallback when it starts. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
 
 The command line of `bud-client` lives in `rose_bud::cli`, and the `rose` server binary exposes the same code as `rose bud keygen`, `rose bud pubkey` and `rose bud client ...`. In `rose`, the server side is an inbound of type `bud` in the JSON config (see the README of `rose-server`).
 
@@ -213,13 +279,14 @@ Keys are exchanged as unpadded URL-safe base64 (`ServerKeys::secret_base64`, `Se
 
 ```sh
 cargo test --manifest-path rose-bud/Cargo.toml
+cargo test --manifest-path rose-bud/Cargo.toml --no-default-features   # without the HTTP/3 appearance
 ```
 
-Unit tests live in `tests/unit/` (compiled into the library). The integration tests in `tests/*.rs` run real endpoints over loopback UDP: the transport tests through a relay that can drop and record datagrams, the proxy tests against TCP and UDP targets (`proxy_tcp`, `proxy_udp`, `proxy_congestion` on a relay that has a rate, a delay, a queue and loss, `proxy_resilience` with servers that fall silent, refuse or do not exist), and `socks5_e2e` drives the two binaries through their SOCKS5 port. Some of them measure rates and round-trip times of a debug build and want a machine that is not busy with something else.
+Unit tests live in `tests/unit/` (compiled into the library). The integration tests in `tests/*.rs` run real endpoints over loopback UDP: the transport tests through a relay that can drop and record datagrams, the proxy tests against TCP and UDP targets (`proxy_tcp`, `proxy_udp`, `proxy_congestion` on a relay that has a rate, a delay, a queue and loss, `proxy_resilience` with servers that fall silent, refuse or do not exist), `h3` the proxy through the HTTP/3 appearance (its server is tested frame by frame in `tests/unit/h3_server.rs`, the HTTPS fallback with a TLS client in `tests/unit/h3_tcp.rs`), and `socks5_e2e` drives the two binaries through their SOCKS5 port. Some of them measure rates and round-trip times of a debug build and want a machine that is not busy with something else.
 
 ## Limitations
 
-Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC (measured, not worth it: section 12 of the specification), classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, the h3 appearance. Port hopping does not hide anything: whoever watches the path sees the same client address move between ports of the same server (section 10 of the specification). Brutal does not lower a rate that the path cannot carry (it bounds what is in flight under heavy loss), has no rate below 0.525 Mbit/s, and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
+Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC (measured, not worth it: section 12 of the specification), classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles. The HTTP/3 appearance imitates no browser and no other web server, serves a site of its own only (no reverse proxy to another server, no HTTP/2, no ranges or compression), and has neither 0-RTT nor port hopping (section 19.10 of the specification). Port hopping does not hide anything: whoever watches the path sees the same client address move between ports of the same server (section 10 of the specification). Brutal does not lower a rate that the path cannot carry (it bounds what is in flight under heavy loss), has no rate below 0.525 Mbit/s, and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
 
 ## License
 

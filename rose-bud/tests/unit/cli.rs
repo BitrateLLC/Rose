@@ -284,7 +284,7 @@ fn failures_are_reported_with_what_to_check() {
         ports: 1,
         lost: false,
     };
-    let line = failure_line("bud-client", &timeout, 0);
+    let line = failure_line("bud-client", &timeout, 0, false);
     assert!(line.starts_with("bud-client: no connection to the server at 192.0.2.1:443: "));
     for hint in ["--server-key", "user key", "120 s", "UDP"] {
         assert!(line.contains(hint), "{line}");
@@ -296,7 +296,7 @@ fn failures_are_reported_with_what_to_check() {
         ports: 0,
         lost: false,
     };
-    let line = failure_line("rose bud", &other, 3);
+    let line = failure_line("rose bud", &other, 3, false);
     assert_eq!(
         line,
         "rose bud: no connection to the server: failed to lookup address [3 more since the last report]"
@@ -309,7 +309,7 @@ fn failures_are_reported_with_what_to_check() {
         lost: true,
     };
     assert_eq!(
-        failure_line("bud-client", &lost, 0),
+        failure_line("bud-client", &lost, 0, false),
         "bud-client: lost the connection to the server at 192.0.2.1:443: too many gaps in stream buffer"
     );
 }
@@ -417,7 +417,7 @@ fn a_timeout_names_the_number_of_ports_tried() {
         ports: 3,
         lost: false,
     };
-    let line = failure_line("bud-client", &failure, 0);
+    let line = failure_line("bud-client", &failure, 0, false);
     assert!(
         line.contains("handshake timed out on any of the 3 ports tried"),
         "{line}"
@@ -461,5 +461,177 @@ fn the_acknowledgement_threshold_is_parsed() {
     for bad in ["0", "101", "-1", "ten"] {
         let error = hopping("h:443", &["--ack-threshold", bad]).unwrap_err();
         assert!(error.contains("--ack-threshold"), "{bad}: {error}");
+    }
+}
+
+#[test]
+fn an_appearance_has_a_name() {
+    assert_eq!(
+        hopping("h:443", &[]).unwrap().config.appearance,
+        crate::ClientAppearance::Stealth
+    );
+    let named = hopping("h:443", &["--appearance", "Stealth"]).unwrap();
+    assert_eq!(named.config.appearance, crate::ClientAppearance::Stealth);
+    let error = hopping("h:443", &["--appearance", "tls"]).unwrap_err();
+    assert!(error.contains("stealth or h3"), "{error}");
+    assert!(hopping("h:443", &["--appearance"]).is_err());
+}
+
+#[cfg(not(feature = "h3"))]
+#[test]
+fn a_build_without_the_http3_appearance_says_so() {
+    let error = hopping("h:443", &["--appearance", "h3"]).unwrap_err();
+    assert!(error.contains("without the HTTP/3 appearance"), "{error}");
+    assert!(!usage("bud-client", "bud-client keygen", "bud-client pubkey").contains("--auth-path"));
+}
+
+#[cfg(feature = "h3")]
+mod h3 {
+    use super::*;
+    use crate::{ClientAppearance, H3ClientConfig, H3Verify};
+
+    const PIN: &str = "77:F4:1F:D7:65:36:64:FD:51:B3:C8:FE:B9:0F:34:3E:\
+                       73:7D:F7:21:3E:4D:44:1D:06:A4:28:9A:F6:44:78:C2";
+
+    fn h3(server: &str, more: &[&str]) -> Result<H3ClientConfig, String> {
+        let mut list = vec!["--appearance", "h3"];
+        list.extend_from_slice(more);
+        match hopping(server, &list)?.config.appearance {
+            ClientAppearance::H3(h3) => Ok(h3),
+            ClientAppearance::Stealth => panic!("the other appearance"),
+        }
+    }
+
+    #[test]
+    fn the_http3_appearance_is_parsed() {
+        // The name asked for is the host of the server unless another is given, and
+        // the certificate is checked against the system's roots unless told otherwise.
+        let plain = h3("server.example:443", &["--auth-path", "/api/v2/session"]).unwrap();
+        assert_eq!(
+            plain,
+            H3ClientConfig::new("server.example", H3Verify::SystemRoots, "/api/v2/session")
+        );
+        let named = h3(
+            "192.0.2.1:8443",
+            &["--auth-path", "/a", "--sni", "bud.test"],
+        )
+        .unwrap();
+        assert_eq!(named.server_name, "bud.test");
+
+        let with_ca = h3(
+            "h:443",
+            &["--auth-path", "/a", "--ca-cert", "/etc/bud/ca.pem"],
+        )
+        .unwrap();
+        assert_eq!(with_ca.verify, H3Verify::CaFile("/etc/bud/ca.pem".into()));
+        let pinned = h3("h:443", &["--auth-path", "/a", "--cert-pin", PIN]).unwrap();
+        let H3Verify::Pin(pin) = pinned.verify else {
+            panic!("{:?}", pinned.verify)
+        };
+        assert_eq!(pin[..4], [0x77, 0xf4, 0x1f, 0xd7]);
+        assert_eq!(pin[28..], [0xf6, 0x44, 0x78, 0xc2]);
+        let unchecked = h3("h:443", &["--auth-path", "/a", "--insecure"]).unwrap();
+        assert_eq!(unchecked.verify, H3Verify::InsecureSkipVerify);
+    }
+
+    #[test]
+    fn a_fingerprint_is_sixty_four_hex_digits() {
+        let plain: String = PIN.chars().filter(|c| *c != ':').collect();
+        assert_eq!(parse_cert_pin(PIN), parse_cert_pin(&plain.to_lowercase()));
+        assert_eq!(parse_cert_pin(&plain).unwrap()[31], 0xc2);
+        assert_eq!(parse_cert_pin(&"00".repeat(32)), Ok([0u8; 32]));
+        for bad in [
+            "",
+            "77f4",
+            &plain[1..],
+            &format!("{plain}00"),
+            &"zz".repeat(32),
+            &"+1".repeat(32),
+        ] {
+            let error = parse_cert_pin(bad).unwrap_err();
+            assert!(error.contains("64 hex digits"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn bad_options_of_the_http3_appearance_are_refused() {
+        let cases: [(&[&str], &str); 9] = [
+            (&[], "--auth-path"),
+            (
+                &["--auth-path", "/a", "--ca-cert", "ca.pem", "--insecure"],
+                "exclude",
+            ),
+            (
+                &["--auth-path", "/a", "--cert-pin", PIN, "--insecure"],
+                "exclude",
+            ),
+            (
+                &[
+                    "--auth-path",
+                    "/a",
+                    "--cert-pin",
+                    PIN,
+                    "--ca-cert",
+                    "ca.pem",
+                ],
+                "exclude",
+            ),
+            (&["--auth-path", "/a", "--cert-pin", "abc"], "--cert-pin"),
+            (&["--auth-path", "no-slash"], "auth_path"),
+            (&["--auth-path", "/a?b=c"], "auth_path"),
+            (&["--auth-path", "/a", "--sni", ""], "server_name"),
+            (&["--auth-path"], "--auth-path"),
+        ];
+        for (more, hint) in cases {
+            let error = h3("h:443", more).unwrap_err();
+            assert!(error.contains(hint), "{more:?}: {error}");
+        }
+        // One port: there is no hopping behind a web server's address.
+        let error = h3("h:443,444", &["--auth-path", "/a"]).unwrap_err();
+        assert!(error.contains("one port"), "{error}");
+        let error = h3("h:443", &["--auth-path", "/a", "--hop-interval", "30"]).unwrap_err();
+        assert!(error.contains("hop"), "{error}");
+
+        // And its options mean nothing without it.
+        for option in [
+            &["--auth-path", "/a"][..],
+            &["--sni", "bud.test"],
+            &["--ca-cert", "ca.pem"],
+            &["--cert-pin", PIN],
+            &["--insecure"],
+        ] {
+            let error = hopping("h:443", option).unwrap_err();
+            assert!(error.contains("--appearance h3"), "{option:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_help_text_names_the_options_of_the_appearance() {
+        let text = usage("bud-client", "bud-client keygen", "bud-client pubkey");
+        for option in [
+            "--appearance",
+            "--auth-path",
+            "--sni",
+            "--ca-cert",
+            "--cert-pin",
+            "--insecure",
+        ] {
+            assert!(text.contains(option), "{option}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_behind_a_web_server_is_about_udp() {
+        let timeout = TunnelFailure {
+            server: Some("192.0.2.1:443".parse().unwrap()),
+            timed_out: true,
+            reason: "handshake timed out".into(),
+            ports: 1,
+            lost: false,
+        };
+        let line = failure_line("bud-client", &timeout, 0, true);
+        assert!(line.contains("UDP"), "{line}");
+        // A server of this appearance answers whoever has the wrong keys.
+        assert!(!line.contains("--server-key"), "{line}");
     }
 }

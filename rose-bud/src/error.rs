@@ -69,6 +69,21 @@ pub enum Error {
     #[error("the tunnel connection is closed")]
     TunnelClosed,
 
+    /// The directory of the web site of the HTTP/3 appearance cannot be served.
+    #[error("site directory {0}")]
+    Site(String),
+
+    /// The server answered the authentication request of the HTTP/3 appearance with
+    /// this status instead of taking it: the user key, the server public key or the
+    /// path is not what the server has, or the server is something else.
+    #[error("the server refused the authentication request (HTTP status {0})")]
+    Refused(u16),
+
+    /// The server answered the authentication request of the HTTP/3 appearance with
+    /// something that is no HTTP/3 response.
+    #[error("malformed HTTP/3 response: {0}")]
+    Http3(&'static str),
+
     #[error("{0}")]
     Core(#[from] rose_core::Error),
 }

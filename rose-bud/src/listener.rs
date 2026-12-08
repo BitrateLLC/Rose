@@ -102,9 +102,31 @@ impl fmt::Debug for ServerSettings {
     }
 }
 
+/// What a server looks like from outside.
+// A listener has one of these: a box around the larger variant would save nothing
+// and be in the way of everybody who writes a configuration.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Default)]
+pub enum ServerAppearance {
+    /// Nothing recognisable: the handshake of this crate in place of TLS, every
+    /// datagram under the mask, and no answer to anybody who is not a user.
+    #[default]
+    Stealth,
+    /// An HTTP/3 web server: standard QUIC with TLS 1.3 and a certificate, a static
+    /// site for everybody, and the tunnel for whoever authenticates with a request.
+    #[cfg(feature = "h3")]
+    H3(crate::h3::H3ServerConfig),
+}
+
 /// Server configuration.
 #[derive(Clone)]
 pub struct BudListenerConfig {
+    /// The appearance of the server. In the HTTP/3 appearance, 0-RTT data, the replay
+    /// cache and listening on several ports do not exist, and
+    /// [`BudListenerConfig::accept_zero_rtt`],
+    /// [`BudListenerConfig::replay_cache_capacity`] and
+    /// [`BudListenerConfig::reply_ports_capacity`] say nothing.
+    pub appearance: ServerAppearance,
     /// The server's static key pair.
     pub keys: ServerKeys,
     /// The users allowed to connect.
@@ -144,6 +166,7 @@ pub struct BudListenerConfig {
 impl fmt::Debug for BudListenerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BudListenerConfig")
+            .field("appearance", &self.appearance)
             .field("keys", &self.keys)
             .field("users", &self.users)
             .field("transport", &self.transport)
@@ -160,6 +183,7 @@ impl fmt::Debug for BudListenerConfig {
 impl BudListenerConfig {
     pub fn new(keys: ServerKeys, users: Vec<BudUser>) -> Self {
         Self {
+            appearance: ServerAppearance::Stealth,
             keys,
             users,
             transport: BudTransport::server_default(),
@@ -230,6 +254,26 @@ pub struct BudStats {
     /// where it is: a number that grows with the connections' age and not with
     /// their changes says that something keeps waking those who follow them.
     pub address_looks: u64,
+    /// HTTP/3 appearance: QUIC connections that have not authenticated, now. The
+    /// counters above that speak of first flights, the replay cache and reply ports
+    /// are zero in this appearance, and the ones below in the other.
+    pub h3_unauthenticated: u64,
+    /// HTTP/3 appearance: connections that authenticated and became tunnels.
+    pub h3_authenticated: u64,
+    /// HTTP/3 appearance: requests over QUIC that were neither GET nor HEAD and did
+    /// not authenticate.
+    pub h3_auth_failures: u64,
+    /// HTTP/3 appearance: connection attempts refused because the places for
+    /// connections that have not authenticated, or those of the attempt's address,
+    /// were all taken.
+    pub h3_refused: u64,
+    /// HTTP/3 appearance: connection attempts that were sent a Retry packet, because
+    /// half of those places were taken and their address was not validated.
+    pub h3_retried: u64,
+    /// HTTP/3 appearance: requests taken, over QUIC and over the TCP fallback.
+    pub h3_requests: u64,
+    /// HTTP/3 appearance: TCP connections the HTTPS fallback accepted.
+    pub h3_tcp_connections: u64,
 }
 
 #[derive(Default)]
@@ -625,6 +669,31 @@ impl BudIncoming {
     }
 }
 
+#[cfg(feature = "h3")]
+impl BudIncoming {
+    /// A connection of the HTTP/3 appearance, which is handed out when it has
+    /// authenticated: its handshake is complete, it has no 0-RTT data, and it is no
+    /// replay.
+    pub(crate) fn confirmed(
+        connection: quinn::Connection,
+        user: Arc<BudUser>,
+        client_hello: Vec<u8>,
+        cipher: BudCipher,
+        remote_address: SocketAddr,
+    ) -> Self {
+        Self {
+            connection,
+            user,
+            client_hello,
+            zero_rtt: false,
+            cipher,
+            remote_address,
+            path_kick: None,
+            state: watch::channel(HandshakeState::Confirmed).1,
+        }
+    }
+}
+
 impl fmt::Debug for BudIncoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BudIncoming")
@@ -636,15 +705,24 @@ impl fmt::Debug for BudIncoming {
     }
 }
 
+/// What stands behind a listener, by its appearance.
+enum Flavor {
+    Stealth(Arc<ServerShared>),
+    #[cfg(feature = "h3")]
+    H3(Arc<crate::h3::server::Shared>),
+}
+
 /// A listening Bud server endpoint.
 pub struct BudListener {
     socket: Arc<BudSocket>,
     endpoint: Endpoint,
-    shared: Arc<ServerShared>,
+    flavor: Flavor,
     socket_counters: Arc<SocketCounters>,
     incoming: Mutex<mpsc::Receiver<BudIncoming>>,
-    accept_task: JoinHandle<()>,
+    /// The accept loop, and the TCP fallback of the HTTP/3 appearance.
+    tasks: Vec<JoinHandle<()>>,
     local_addr: SocketAddr,
+    tcp_local_addr: Option<SocketAddr>,
     /// What [`BudListener::close`] closes the connections through. Dropping the
     /// listener leaves it shut: the connections live on, with their windows.
     pass: Arc<ClosePass>,
@@ -653,8 +731,68 @@ pub struct BudListener {
 impl BudListener {
     /// Binds a UDP socket on `addr` and starts serving. Must be called inside a Tokio
     /// runtime.
+    ///
+    /// In the HTTP/3 appearance with the TCP fallback, the TCP port of the same
+    /// number is bound as well, and the listener is not made when that port is taken.
     pub fn bind(addr: SocketAddr, config: BudListenerConfig) -> Result<Self> {
-        Self::from_socket(std::net::UdpSocket::bind(addr)?, config)
+        let udp = std::net::UdpSocket::bind(addr)?;
+        #[cfg(feature = "h3")]
+        if matches!(&config.appearance, ServerAppearance::H3(h3) if h3.tcp_fallback) {
+            // The port the system chose, when it was left to it.
+            let address = SocketAddr::new(addr.ip(), udp.local_addr()?.port());
+            let tcp = std::net::TcpListener::bind(address).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "TCP port {} for the HTTPS fallback of the HTTP/3 appearance: {error}. \
+                         If a web server has that port, let it serve the site and announce \
+                         HTTP/3 itself (an alt-svc field), and turn tcp_fallback off here",
+                        address.port()
+                    ),
+                )
+            })?;
+            return Self::from_h3_sockets(udp, Some(tcp), config);
+        }
+        Self::from_socket(udp, config)
+    }
+
+    /// Starts serving the HTTP/3 appearance on an already bound UDP socket, and its
+    /// site over HTTPS on an already bound TCP listener if one is given
+    /// ([`crate::H3ServerConfig::tcp_fallback`] says nothing here). The `alt-svc`
+    /// field of the TCP side names the port of the UDP socket. Must be called inside
+    /// a Tokio runtime.
+    #[cfg(feature = "h3")]
+    pub fn from_h3_sockets(
+        udp: std::net::UdpSocket,
+        tcp: Option<std::net::TcpListener>,
+        mut config: BudListenerConfig,
+    ) -> Result<Self> {
+        let ServerAppearance::H3(h3) = std::mem::take(&mut config.appearance) else {
+            return Err(Error::Config(
+                "from_h3_sockets needs the HTTP/3 appearance in the configuration",
+            ));
+        };
+        let pass = Arc::new(ClosePass::default());
+        let socket_counters = Arc::new(SocketCounters::default());
+        let started =
+            crate::h3::server::start(udp, tcp, config, h3, pass.clone(), socket_counters.clone())?;
+        Ok(Self {
+            socket: started.socket,
+            endpoint: started.endpoint,
+            flavor: Flavor::H3(started.shared),
+            socket_counters,
+            incoming: Mutex::new(started.incoming),
+            tasks: started.tasks,
+            local_addr: started.local_addr,
+            tcp_local_addr: started.tcp_local_addr,
+            pass,
+        })
+    }
+
+    /// The address of the TCP listener of the HTTP/3 appearance's HTTPS fallback, if
+    /// this listener has one.
+    pub fn tcp_local_addr(&self) -> Option<SocketAddr> {
+        self.tcp_local_addr
     }
 
     /// Starts serving on an already bound UDP socket. Must be called inside a Tokio
@@ -679,6 +817,10 @@ impl BudListener {
     /// serves; without it such a client is served like one of a listener on one
     /// port, by what QUIC does about a path that stopped answering.
     pub fn bind_ports(ip: IpAddr, ports: &PortSet, config: BudListenerConfig) -> Result<Self> {
+        #[cfg(feature = "h3")]
+        if matches!(config.appearance, ServerAppearance::H3(_)) && ports.len() > 1 {
+            return Err(Error::Config("the HTTP/3 appearance listens on one port"));
+        }
         if ports.len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(
                 "more than 1024 listening ports; for a larger set listen on one port and \
@@ -707,6 +849,14 @@ impl BudListener {
     ) -> Result<Self> {
         if sockets.is_empty() {
             return Err(Error::Config("a listener needs a socket"));
+        }
+        #[cfg(feature = "h3")]
+        if matches!(config.appearance, ServerAppearance::H3(_)) {
+            let mut sockets = sockets;
+            return match (sockets.pop(), sockets.is_empty()) {
+                (Some(socket), true) => Self::from_h3_sockets(socket, None, config),
+                _ => Err(Error::Config("the HTTP/3 appearance listens on one port")),
+            };
         }
         if sockets.len() > MAX_LISTEN_PORTS as usize {
             return Err(Error::Config("more than 1024 listening sockets"));
@@ -820,11 +970,12 @@ impl BudListener {
         Ok(Self {
             socket,
             endpoint,
-            shared,
+            flavor: Flavor::Stealth(shared),
             socket_counters,
             incoming: Mutex::new(receiver),
-            accept_task,
+            tasks: vec![accept_task],
             local_addr,
+            tcp_local_addr: None,
             pass,
         })
     }
@@ -848,22 +999,75 @@ impl BudListener {
     /// user was given, is no longer trusted, the server key has to be replaced as
     /// well ([`ServerKeys::generate`], a new listener, and the new public key to
     /// every remaining user).
+    ///
+    /// In the HTTP/3 appearance the server public key opens nothing on the wire.
+    /// What a removed user keeps there is what the user was told: that the server
+    /// is one, and its authentication path.
     pub fn set_users(&self, users: Vec<BudUser>) -> Result<()> {
-        let table = build_user_table(users, &self.shared.keys.public_key())?;
-        *self.shared.users.write().unwrap_or_else(|e| e.into_inner()) = table;
+        // (One arm in a build without the other appearance.)
+        #[cfg_attr(not(feature = "h3"), allow(clippy::infallible_destructuring_match))]
+        let shared = match &self.flavor {
+            Flavor::Stealth(shared) => shared,
+            #[cfg(feature = "h3")]
+            Flavor::H3(shared) => return shared.set_users(users),
+        };
+        let table = build_user_table(users, &shared.keys.public_key())?;
+        *shared.users.write().unwrap_or_else(|e| e.into_inner()) = table;
         Ok(())
+    }
+
+    /// The state of the HTTP/3 appearance.
+    #[cfg(all(test, feature = "h3"))]
+    pub(crate) fn h3(&self) -> &Arc<crate::h3::server::Shared> {
+        match &self.flavor {
+            Flavor::H3(shared) => shared,
+            Flavor::Stealth(_) => panic!("a listener of the other appearance"),
+        }
+    }
+
+    /// The state of the appearance without TLS.
+    #[cfg(test)]
+    pub(crate) fn stealth(&self) -> &Arc<ServerShared> {
+        match &self.flavor {
+            Flavor::Stealth(shared) => shared,
+            #[cfg(feature = "h3")]
+            Flavor::H3(_) => panic!("a listener of the HTTP/3 appearance"),
+        }
     }
 
     /// A snapshot of the listener's counters.
     pub fn stats(&self) -> BudStats {
         let socket = &self.socket_counters;
-        let filter = &self.shared.counters;
-        BudStats {
+        let of_socket = BudStats {
             datagrams_sent: socket.sent.load(Ordering::Relaxed),
             datagrams_received: socket.received.load(Ordering::Relaxed),
             datagrams_dropped: socket.dropped.load(Ordering::Relaxed),
             datagrams_unmaskable: socket.unmaskable.load(Ordering::Relaxed),
             receive_errors: socket.receive_errors.load(Ordering::Relaxed),
+            ports: self.socket.port_count() as u64,
+            ..BudStats::default()
+        };
+        // (One arm in a build without the other appearance.)
+        #[cfg_attr(not(feature = "h3"), allow(clippy::infallible_destructuring_match))]
+        let shared = match &self.flavor {
+            Flavor::Stealth(shared) => shared,
+            #[cfg(feature = "h3")]
+            Flavor::H3(shared) => {
+                let counters = &shared.counters;
+                return BudStats {
+                    h3_unauthenticated: shared.slots.taken() as u64,
+                    h3_authenticated: counters.authenticated.load(Ordering::Relaxed),
+                    h3_auth_failures: counters.auth_failures.load(Ordering::Relaxed),
+                    h3_refused: counters.refused.load(Ordering::Relaxed),
+                    h3_retried: counters.retried.load(Ordering::Relaxed),
+                    h3_requests: counters.requests.load(Ordering::Relaxed),
+                    h3_tcp_connections: counters.tcp_connections.load(Ordering::Relaxed),
+                    ..of_socket
+                };
+            }
+        };
+        let filter = &shared.counters;
+        BudStats {
             flights_accepted: filter.accepted.load(Ordering::Relaxed),
             flights_malformed: filter.malformed.load(Ordering::Relaxed),
             flights_stale: filter.stale.load(Ordering::Relaxed),
@@ -871,8 +1075,7 @@ impl BudListener {
             flights_unauthenticated: filter.unauthenticated.load(Ordering::Relaxed),
             flights_overflow: filter.overflow.load(Ordering::Relaxed),
             incoming_ignored: filter.ignored.load(Ordering::Relaxed),
-            replay_cache_entries: self.shared.cache.len() as u64,
-            ports: self.socket.port_count() as u64,
+            replay_cache_entries: shared.cache.len() as u64,
             reply_ports: self
                 .socket
                 .replies()
@@ -880,6 +1083,7 @@ impl BudListener {
             reply_ports_evicted: self.socket.replies().map_or(0, ReplyPorts::evicted),
             reply_ports_refused: self.socket.replies().map_or(0, ReplyPorts::refused),
             address_looks: self.socket.replies().map_or(0, ReplyPorts::looks),
+            ..of_socket
         }
     }
 
@@ -899,18 +1103,33 @@ impl BudListener {
     /// `PROTOCOL.md`).
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         // Order matters: first stop feeding quinn connection attempts, then close it.
-        self.shared.closed.store(true, Ordering::Release);
-        self.accept_task.abort();
+        self.stop();
         self.pass.close_endpoint(&self.endpoint, error_code, reason);
+    }
+}
+
+impl BudListener {
+    /// No new connections from here on.
+    fn stop(&self) {
+        match &self.flavor {
+            Flavor::Stealth(shared) => shared.closed.store(true, Ordering::Release),
+            #[cfg(feature = "h3")]
+            Flavor::H3(shared) => shared.close(),
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
 impl Drop for BudListener {
     /// Dropping the listener stops new connections from being accepted. Connections that
     /// were already handed out keep working until they are closed.
+    ///
+    /// In the HTTP/3 appearance the connections that have not authenticated are
+    /// closed, and the TCP fallback with its connections ends.
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::Release);
-        self.accept_task.abort();
+        self.stop();
     }
 }
 

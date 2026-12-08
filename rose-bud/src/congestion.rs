@@ -1225,6 +1225,159 @@ impl Controller for Passing {
     }
 }
 
+/// A connection's congestion control when it is chosen after the connection began.
+///
+/// quinn takes a controller factory when a connection is created and has no way to
+/// replace it. A server of the HTTP/3 appearance learns who a client is, and what
+/// rate it declared, from a request on the established connection. So every
+/// connection there starts with one of these: its controllers run the listener's own
+/// algorithm until [`Deferred::select`] names another factory, and build their
+/// controller from that one at the next thing quinn tells them.
+#[cfg(feature = "h3")]
+pub(crate) struct Deferred {
+    first: SharedControllerFactory,
+    chosen: std::sync::OnceLock<SharedControllerFactory>,
+}
+
+#[cfg(feature = "h3")]
+impl Deferred {
+    pub(crate) fn new(first: SharedControllerFactory) -> Arc<Self> {
+        Arc::new(Self {
+            first,
+            chosen: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The factory for the connection's transport configuration.
+    pub(crate) fn factory(self: &Arc<Self>) -> SharedControllerFactory {
+        Arc::new(DeferredFactory(self.clone()))
+    }
+
+    /// Names the factory the connection's controllers come from, from the next packet
+    /// sent or acknowledged on. The first call decides.
+    pub(crate) fn select(&self, factory: SharedControllerFactory) {
+        let _ = self.chosen.set(factory);
+    }
+}
+
+#[cfg(feature = "h3")]
+struct DeferredFactory(Arc<Deferred>);
+
+#[cfg(feature = "h3")]
+impl ControllerFactory for DeferredFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        // quinn builds a controller again for every new path. After the choice that
+        // one is the chosen kind from the start.
+        let (factory, swapped) = match self.0.chosen.get() {
+            Some(chosen) => (chosen, true),
+            None => (&self.0.first, false),
+        };
+        Box::new(DeferredController {
+            inner: factory.clone().build(now, current_mtu),
+            swapped,
+            mtu: current_mtu,
+            shared: self.0.clone(),
+        })
+    }
+}
+
+#[cfg(feature = "h3")]
+struct DeferredController {
+    inner: Box<dyn Controller>,
+    swapped: bool,
+    /// The path's MTU as quinn last told it, for the controller built on the swap.
+    mtu: u16,
+    shared: Arc<Deferred>,
+}
+
+#[cfg(feature = "h3")]
+impl DeferredController {
+    /// Builds the chosen controller, once, when there is a choice.
+    fn swap(&mut self, now: Instant) {
+        if !self.swapped
+            && let Some(chosen) = self.shared.chosen.get()
+        {
+            self.inner = chosen.clone().build(now, self.mtu);
+            self.swapped = true;
+        }
+    }
+}
+
+#[cfg(feature = "h3")]
+impl Controller for DeferredController {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.swap(now);
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.swap(now);
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.swap(now);
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.swap(now);
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window()
+    }
+
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            swapped: self.swapped,
+            mtu: self.mtu,
+            shared: self.shared.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        // What observers look for is the controller that runs, not this shell.
+        self.inner.into_any()
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/congestion.rs"]
 mod tests;

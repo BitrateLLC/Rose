@@ -32,6 +32,67 @@ Options:
   --no-udp                  do not relay UDP
   --no-zero-rtt             do not accept requests in the first flight";
 
+#[cfg(feature = "h3")]
+const H3_USAGE: &str =
+    "The HTTP/3 appearance: a web server with a certificate on one UDP port, and the tunnel
+for whoever authenticates (--no-zero-rtt says nothing there):
+  --appearance NAME         stealth (default) or h3
+  --cert FILE               the certificate chain (PEM)
+  --cert-key FILE           its private key (PEM)
+  --site DIR                the web site everybody gets: a directory with an index.html,
+                            read into memory at the start (at most 1024 files of at most
+                            16 MiB, 32 MiB in all)
+  --auth-path PATH          the path clients post their authentication to: begins with a
+                            slash, known to the users only
+  --sni NAME                answer only clients that ask for this server name; may be
+                            repeated (default: any name)
+  --no-tcp-fallback         do not serve the site over HTTPS on the TCP port of the same
+                            number (for when a web server has that port)";
+
+/// The options of the HTTP/3 appearance as the command line names them.
+#[cfg(feature = "h3")]
+#[derive(Default)]
+struct H3Flags {
+    cert: Option<String>,
+    cert_key: Option<String>,
+    site: Option<String>,
+    auth_path: Option<String>,
+    sni: Vec<String>,
+    no_tcp_fallback: bool,
+}
+
+#[cfg(feature = "h3")]
+impl H3Flags {
+    fn any(&self) -> bool {
+        self.cert.is_some()
+            || self.cert_key.is_some()
+            || self.site.is_some()
+            || self.auth_path.is_some()
+            || !self.sni.is_empty()
+            || self.no_tcp_fallback
+    }
+
+    fn appearance(self) -> Result<rose_bud::ServerAppearance, String> {
+        let cert = self.cert.ok_or("--appearance h3 needs --cert")?;
+        let key = self.cert_key.ok_or("--appearance h3 needs --cert-key")?;
+        let site = self.site.ok_or("--appearance h3 needs --site")?;
+        let auth_path = self.auth_path.ok_or("--appearance h3 needs --auth-path")?;
+        let tls = rose_bud::rose_core::TlsConfig::from_pem_files(&cert, &key)
+            .map_err(|e| format!("--cert {cert}, --cert-key {key}: {e}"))?
+            .with_server_names(self.sni);
+        let mut h3 = rose_bud::H3ServerConfig::new(tls, site, auth_path);
+        h3.tcp_fallback = !self.no_tcp_fallback;
+        Ok(rose_bud::ServerAppearance::H3(h3))
+    }
+}
+
+fn usage() -> String {
+    #[cfg(feature = "h3")]
+    return format!("{USAGE}\n\n{H3_USAGE}");
+    #[cfg(not(feature = "h3"))]
+    USAGE.to_owned()
+}
+
 /// Parses `ADDR:PORTS`. The endpoint carries the first port listed; the set is `None`
 /// for a single port. Port 0 on its own lets the system pick one.
 fn parse_endpoint(text: &str) -> Result<(Endpoint, Option<PortSet>), String> {
@@ -80,6 +141,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
     let (mut congestion, mut max_send, mut recv) = (CongestionControl::default(), None, 0);
     let (mut udp, mut zero_rtt, mut advice) = (true, true, QuicPolicy::Auto);
     let mut ack_threshold = None;
+    let mut appearance = None::<String>;
+    #[cfg(feature = "h3")]
+    let mut h3 = H3Flags::default();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -127,6 +191,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
             }
             "--no-udp" => udp = false,
             "--no-zero-rtt" => zero_rtt = false,
+            "--appearance" => appearance = Some(value()?.to_ascii_lowercase()),
+            #[cfg(feature = "h3")]
+            "--cert" => h3.cert = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--cert-key" => h3.cert_key = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--site" => h3.site = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--auth-path" => h3.auth_path = Some(value()?),
+            #[cfg(feature = "h3")]
+            "--sni" => h3.sni.push(value()?),
+            #[cfg(feature = "h3")]
+            "--no-tcp-fallback" => h3.no_tcp_fallback = true,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -139,7 +216,33 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
             "bud-server: warning: --max-send-mbps has no effect with --congestion {congestion}"
         );
     }
+    let appearance = match appearance.as_deref() {
+        None | Some("stealth") => {
+            #[cfg(feature = "h3")]
+            if h3.any() {
+                return Err(
+                    "--cert, --cert-key, --site, --auth-path, --sni and --no-tcp-fallback \
+                     belong to --appearance h3"
+                        .into(),
+                );
+            }
+            rose_bud::ServerAppearance::Stealth
+        }
+        #[cfg(feature = "h3")]
+        Some("h3") => {
+            if hop_ports.is_some() {
+                return Err("--appearance h3 listens on one port: one port in --listen".into());
+            }
+            h3.appearance()?
+        }
+        #[cfg(not(feature = "h3"))]
+        Some("h3") => {
+            return Err("--appearance h3: this build is without the HTTP/3 appearance".into());
+        }
+        Some(other) => return Err(format!("{other}: appearance must be stealth or h3")),
+    };
     let mut config = BudServerConfig::new(listen, keys, users)
+        .with_appearance(appearance)
         .with_hop_ports(hop_ports)
         .with_congestion(congestion)
         .with_max_send_rate(max_send)
@@ -154,8 +257,25 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
 }
 
 async fn run(config: BudServerConfig) -> Result<(), String> {
+    #[cfg(feature = "h3")]
+    let pin = match &config.appearance {
+        rose_bud::ServerAppearance::H3(h3) => h3.tls.certificate_chain.first().map(|leaf| {
+            rose_bud::rose_core::quic::certificate_pin(leaf)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        }),
+        rose_bud::ServerAppearance::Stealth => None,
+    };
     let server = BudServer::new(config).map_err(|e| e.to_string())?;
     let listener = server.bind().await.map_err(|e| e.to_string())?;
+    #[cfg(feature = "h3")]
+    if let Some(pin) = pin {
+        eprintln!("bud-server: HTTP/3 appearance, certificate pin {pin}");
+        if let Some(tcp) = listener.tcp_local_addr() {
+            eprintln!("bud-server: HTTPS fallback listening on {tcp} (TCP)");
+        }
+    }
     match listener.stats().ports {
         1 => eprintln!("bud-server: listening on {}", listener.local_addr()),
         ports => eprintln!(
@@ -203,13 +323,13 @@ fn main() -> ExitCode {
         .nth(1)
         .is_none_or(|arg| matches!(arg.as_str(), "-h" | "--help" | "help"))
     {
-        println!("{USAGE}");
+        println!("{}", usage());
         return ExitCode::SUCCESS;
     }
     let config = match parse(args) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("bud-server: {error}\n\n{USAGE}");
+            eprintln!("bud-server: {error}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };

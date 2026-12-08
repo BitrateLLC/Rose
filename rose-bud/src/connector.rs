@@ -25,9 +25,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+/// What a client's connection looks like from outside; the server has to have the
+/// same appearance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ClientAppearance {
+    /// Nothing recognisable: the handshake of this crate in place of TLS, and every
+    /// datagram under the mask.
+    #[default]
+    Stealth,
+    /// An HTTP/3 client: standard QUIC with TLS 1.3, and one request that
+    /// authenticates.
+    #[cfg(feature = "h3")]
+    H3(crate::h3::H3ClientConfig),
+}
+
 /// Client configuration.
 #[derive(Clone, Debug)]
 pub struct BudConnectorConfig {
+    /// The appearance of the connection. In the HTTP/3 appearance a connection is
+    /// made with [`BudConnector::connect_h3`]; it has no first flight to put data
+    /// in, TLS chooses its cipher, and it stays on one port:
+    /// [`BudConnectorConfig::cipher`] says nothing there, and
+    /// [`BudConnectorConfig::hop`] has to be `None`.
+    pub appearance: ClientAppearance,
     /// The server's UDP address.
     pub server_addr: SocketAddr,
     /// The server's static public key.
@@ -65,6 +85,7 @@ impl BudConnectorConfig {
         user_key: UserKey,
     ) -> Self {
         Self {
+            appearance: ClientAppearance::Stealth,
             server_addr,
             server_public_key,
             user_key,
@@ -316,6 +337,16 @@ impl BudConnector {
         if config.client_hello.len() > MAX_CLIENT_HELLO {
             return Err(Error::Config("client hello exceeds MAX_CLIENT_HELLO"));
         }
+        if config.appearance != ClientAppearance::Stealth {
+            return Err(Error::Config(
+                "a connection of the HTTP/3 appearance is made with connect_h3",
+            ));
+        }
+        if !config.cipher.is_stealth() {
+            return Err(Error::Config(
+                "AES-256-GCM is a cipher of TLS: choose AES-128-GCM or ChaCha20-Poly1305",
+            ));
+        }
         // The timestamp of message 1. A clock that gives none (it is set before 1970)
         // is not replaced by a made-up time.
         let timestamp = unix_now().ok_or(Error::Clock)?;
@@ -423,6 +454,110 @@ impl BudConnector {
             closed,
             handshake_timeout: config.handshake_timeout,
             hop: hop_shared,
+            pass,
+        })
+    }
+}
+
+#[cfg(feature = "h3")]
+impl BudConnector {
+    /// Connects in the HTTP/3 appearance
+    /// ([`BudConnectorConfig::appearance`]): a standard QUIC connection with TLS
+    /// 1.3, on which one request authenticates both ends. Returns when the server
+    /// has taken that request; from then on the connection is the tunnel's, as in
+    /// the other appearance. Nothing can be sent before, so there is no
+    /// [`BudConnecting`] here and no 0-RTT data.
+    ///
+    /// A server that does not take the request answers it like any other request
+    /// that is no GET: [`Error::Refused`] with that status.
+    pub async fn connect_h3(config: BudConnectorConfig) -> Result<BudConnection> {
+        let bind_addr = config.bind_addr.unwrap_or(match config.server_addr {
+            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        });
+        Self::connect_h3_with_socket(std::net::UdpSocket::bind(bind_addr)?, config).await
+    }
+
+    /// Like [`BudConnector::connect_h3`], on an already bound UDP socket. The socket
+    /// must not be shared with another connection.
+    pub async fn connect_h3_with_socket(
+        socket: std::net::UdpSocket,
+        config: BudConnectorConfig,
+    ) -> Result<BudConnection> {
+        let ClientAppearance::H3(h3) = &config.appearance else {
+            return Err(Error::Config(
+                "connect_h3 needs the HTTP/3 appearance in the configuration",
+            ));
+        };
+        h3.validate()?;
+        if config.client_hello.len() > MAX_CLIENT_HELLO {
+            return Err(Error::Config("client hello exceeds MAX_CLIENT_HELLO"));
+        }
+        if config.hop.is_some() {
+            return Err(Error::Config(
+                "the HTTP/3 appearance stays on one port: no port hopping",
+            ));
+        }
+        if crypto::dh(&crypto::random_array(), config.server_public_key.as_bytes()).is_none() {
+            return Err(Error::InvalidKey);
+        }
+        let pass = Arc::new(ClosePass::default());
+        let mut transport = config.transport.clone();
+        transport.congestion = Some(pass.wrap(transport.congestion.take()));
+        // The server opens the three unidirectional streams of HTTP/3.
+        transport.max_concurrent_uni_streams = crate::h3::UNI_STREAMS;
+        let transport = transport.build()?;
+        let client_config =
+            rose_core::quic::build_client_config(&h3.verify, &[crate::h3::ALPN], transport)
+                .map_err(Error::Core)?;
+
+        let socket = Arc::new(BudSocket::plain(
+            socket,
+            Arc::new(SocketCounters::default()),
+        )?);
+        let endpoint = Endpoint::new_with_abstract_socket(
+            rose_core::quic::build_endpoint_config(),
+            None,
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
+        let connecting =
+            endpoint.connect_with(client_config, config.server_addr, &h3.server_name)?;
+        // The attempt is closed when it is dropped, so on every way out of here
+        // before there is a connection.
+        let opened = tokio::time::timeout(config.handshake_timeout, async {
+            let connection = connecting.await?;
+            let settings = crate::h3::client::authenticate(
+                &connection,
+                &config.server_public_key,
+                &config.user_key,
+                &config.client_hello,
+                h3,
+            )
+            .await;
+            match settings {
+                Ok(settings) => Ok((connection, settings)),
+                Err(error) => {
+                    pass.close(
+                        &connection,
+                        VarInt::from_u32(crate::h3::codec::H3_NO_ERROR),
+                        b"",
+                    );
+                    Err(error)
+                }
+            }
+        })
+        .await;
+        let (connection, server_settings) = match opened {
+            Ok(opened) => opened?,
+            Err(_) => return Err(Error::HandshakeTimeout),
+        };
+        Ok(BudConnection {
+            connection,
+            server_settings,
+            zero_rtt_accepted: false,
+            endpoint,
+            hop: None,
             pass,
         })
     }
@@ -562,6 +697,12 @@ impl BudConnection {
     /// Counters of the port hopping, for a client with a port set.
     pub fn hop_stats(&self) -> Option<HopStats> {
         self.hop.as_ref().map(|hop| hop.stats())
+    }
+
+    /// What the connection is to be closed through.
+    #[cfg(feature = "h3")]
+    pub(crate) fn pass(&self) -> &Arc<ClosePass> {
+        &self.pass
     }
 }
 

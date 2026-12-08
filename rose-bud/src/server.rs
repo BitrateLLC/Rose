@@ -7,7 +7,7 @@ use crate::congestion::{
 };
 use crate::listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector, Follow,
-    MAX_LISTEN_PORTS, ServerSettings,
+    MAX_LISTEN_PORTS, ServerAppearance, ServerSettings,
 };
 use crate::ports::PortSet;
 use crate::protocol::{
@@ -57,6 +57,12 @@ const PATH_LOOKS: u32 = 30;
 /// Configuration of a [`BudServer`].
 #[derive(Clone, Debug)]
 pub struct BudServerConfig {
+    /// What the server looks like from outside. In the HTTP/3 appearance the server
+    /// listens on one port ([`BudServerConfig::hop_ports`] has to be `None`), there
+    /// is no data before the handshake ([`BudServerConfig::accept_zero_rtt`] says
+    /// nothing), and with [`crate::H3ServerConfig::tcp_fallback`] the TCP port of the
+    /// same number is bound as well.
+    pub appearance: ServerAppearance,
     /// The UDP address to listen on.
     pub listen: Endpoint,
     /// More UDP ports of the same address to listen on, for clients that change port
@@ -135,6 +141,7 @@ impl BudServerConfig {
 
     pub fn new(listen: Endpoint, keys: ServerKeys, users: Vec<BudUser>) -> Self {
         Self {
+            appearance: ServerAppearance::Stealth,
             listen,
             hop_ports: None,
             keys,
@@ -154,6 +161,12 @@ impl BudServerConfig {
             response_padding: 0,
             replay_cache_capacity: 1 << 18,
         }
+    }
+
+    /// Sets [`BudServerConfig::appearance`].
+    pub fn with_appearance(mut self, appearance: ServerAppearance) -> Self {
+        self.appearance = appearance;
+        self
     }
 
     pub fn with_congestion(mut self, congestion: CongestionControl) -> Self {
@@ -292,6 +305,15 @@ impl<D: Dialer + 'static> BudServer<D> {
                 "hop_ports needs a listening port other than 0",
             ));
         }
+        #[cfg(feature = "h3")]
+        if let ServerAppearance::H3(h3) = &config.appearance {
+            if config.hop_ports.is_some() {
+                return Err(Error::Config(
+                    "the HTTP/3 appearance listens on one port: no hop_ports",
+                ));
+            }
+            h3.validate()?;
+        }
         // Now rather than when the first listener is bound.
         crate::listener::build_user_table(config.users.clone(), &config.keys.public_key())?;
         if config.listen_ports().len() > MAX_LISTEN_PORTS {
@@ -354,6 +376,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut listener = BudListenerConfig::new(config.keys.clone(), users);
+        listener.appearance = config.appearance.clone();
         listener.transport = config.transport.clone();
         if config.congestion == CongestionControl::Brutal {
             // Clients of a Brutal server usually send with Brutal too, at a rate of
@@ -387,6 +410,12 @@ impl<D: Dialer + 'static> BudServer<D> {
     pub async fn bind(&self) -> Result<Arc<BudListener>> {
         let config = &self.inner.config;
         let address = config.listen.resolve().await.map_err(Error::Core)?;
+        #[cfg(feature = "h3")]
+        if matches!(config.appearance, ServerAppearance::H3(_)) {
+            // With the TCP port of the fallback, when the appearance has one.
+            let listener = BudListener::bind(address, self.listener_config())?;
+            return Ok(self.register(Arc::new(listener)));
+        }
         if config.hop_ports.is_none() {
             return self.bind_socket(std::net::UdpSocket::bind(address)?);
         }
@@ -406,6 +435,19 @@ impl<D: Dialer + 'static> BudServer<D> {
     pub fn bind_sockets(&self, sockets: Vec<std::net::UdpSocket>) -> Result<Arc<BudListener>> {
         let listener = Arc::new(BudListener::from_sockets(sockets, self.listener_config())?);
         Ok(self.register(listener))
+    }
+
+    /// Starts listening in the HTTP/3 appearance on an already bound UDP socket, and
+    /// with the HTTPS fallback on an already bound TCP listener if one is given; see
+    /// [`BudListener::from_h3_sockets`].
+    #[cfg(feature = "h3")]
+    pub fn bind_h3_sockets(
+        &self,
+        udp: std::net::UdpSocket,
+        tcp: Option<std::net::TcpListener>,
+    ) -> Result<Arc<BudListener>> {
+        let listener = BudListener::from_h3_sockets(udp, tcp, self.listener_config())?;
+        Ok(self.register(Arc::new(listener)))
     }
 
     fn register(&self, listener: Arc<BudListener>) -> Arc<BudListener> {
@@ -697,6 +739,13 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.reply_ports_evicted += stats.reply_ports_evicted;
             total.reply_ports_refused += stats.reply_ports_refused;
             total.address_looks += stats.address_looks;
+            total.h3_unauthenticated += stats.h3_unauthenticated;
+            total.h3_authenticated += stats.h3_authenticated;
+            total.h3_auth_failures += stats.h3_auth_failures;
+            total.h3_refused += stats.h3_refused;
+            total.h3_retried += stats.h3_retried;
+            total.h3_requests += stats.h3_requests;
+            total.h3_tcp_connections += stats.h3_tcp_connections;
         }
         total
     }

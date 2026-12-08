@@ -17,6 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const PROTOCOL_NAME: &[u8] = b"Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s";
 const LABEL_PROLOGUE: &[u8] = b"bud prologue";
+const LABEL_PROLOGUE_H3: &[u8] = b"bud h3 prologue";
 const LABEL_EARLY: &[u8] = b"bud 0rtt";
 const LABEL_HS_CLIENT: &[u8] = b"bud hs c";
 const LABEL_HS_SERVER: &[u8] = b"bud hs s";
@@ -56,6 +57,39 @@ pub(crate) fn timestamp_expired(timestamp: u32, now: u32) -> bool {
     diff > TIMESTAMP_WINDOW_SECS as i32
 }
 
+/// What a handshake is bound to besides the keys: it goes into the prologue, so two
+/// ends that disagree about it derive different keys from the first message on.
+#[derive(Clone, Copy)]
+pub(crate) enum Binding<'a> {
+    /// The handshake that takes the place of TLS in the QUIC handshake: the coarse
+    /// time of message 1, which the message also carries in the clear.
+    Stealth { timestamp: u32 },
+    /// The handshake posted over HTTP/3 inside a TLS connection: keying material
+    /// exported from that connection ([`H3_EXPORTER_LABEL`]) and the request path. A
+    /// message 1 made for one TLS connection opens in no other, so it cannot be
+    /// replayed or relayed, and needs no timestamp: the field is zero.
+    #[cfg_attr(not(feature = "h3"), allow(dead_code))]
+    H3 { ekm: &'a [u8; 32], path: &'a [u8] },
+}
+
+impl Binding<'_> {
+    /// The timestamp field of a message 1 under this binding.
+    fn timestamp(&self) -> u32 {
+        match self {
+            Self::Stealth { timestamp } => *timestamp,
+            Self::H3 { .. } => 0,
+        }
+    }
+}
+
+/// The TLS exporter label of [`Binding::H3`]; the context is empty, the length 32.
+#[cfg_attr(not(feature = "h3"), allow(dead_code))]
+pub(crate) const H3_EXPORTER_LABEL: &[u8] = b"EXPORTER-bud-h3-auth-v1";
+
+/// The longest request path [`Binding::H3`] takes.
+#[cfg_attr(not(feature = "h3"), allow(dead_code))]
+pub(crate) const MAX_H3_PATH: usize = 1024;
+
 /// The running handshake hash and chaining key.
 #[derive(Clone)]
 struct Symmetric {
@@ -64,17 +98,31 @@ struct Symmetric {
 }
 
 impl Symmetric {
-    fn new(server_public: &[u8; 32], timestamp: u32) -> Self {
+    fn new(server_public: &[u8; 32], binding: &Binding<'_>) -> Self {
         let ck = crypto::hash(&[PROTOCOL_NAME]);
-        // Prologue: binds the protocol label, the QUIC version, the server identity and the
-        // coarse timestamp into every key derived afterwards.
-        let h = crypto::hash(&[
-            &ck,
-            LABEL_PROLOGUE,
-            &BUD_VERSION.to_be_bytes(),
-            server_public,
-            &timestamp.to_be_bytes(),
-        ]);
+        let h = match binding {
+            // Prologue: binds the protocol label, the QUIC version, the server identity and
+            // the coarse timestamp into every key derived afterwards.
+            Binding::Stealth { timestamp } => crypto::hash(&[
+                &ck,
+                LABEL_PROLOGUE,
+                &BUD_VERSION.to_be_bytes(),
+                server_public,
+                &timestamp.to_be_bytes(),
+            ]),
+            // Prologue of the HTTP/3 appearance: the server identity, the TLS connection
+            // the messages travel in, and the path they are posted to. The hash takes its
+            // parts end to end, so the one part without a fixed length comes last and
+            // behind its length.
+            Binding::H3 { ekm, path } => crypto::hash(&[
+                &ck,
+                LABEL_PROLOGUE_H3,
+                server_public,
+                &ekm[..],
+                &(path.len() as u16).to_be_bytes(),
+                path,
+            ]),
+        };
         let mut sym = Self { h, ck };
         // Pre-message `<- s`.
         sym.mix_hash(server_public);
@@ -183,6 +231,26 @@ impl ClientHandshake {
         payload: &[u8],
         ephemeral_secret: [u8; 32],
     ) -> Result<(Self, Vec<u8>)> {
+        Self::start_with(
+            server_public,
+            user_key,
+            flags,
+            Binding::Stealth { timestamp },
+            payload,
+            ephemeral_secret,
+        )
+    }
+
+    /// [`ClientHandshake::start`] under any binding.
+    pub(crate) fn start_with(
+        server_public: &ServerPublicKey,
+        user_key: &UserKey,
+        flags: u16,
+        binding: Binding<'_>,
+        payload: &[u8],
+        ephemeral_secret: [u8; 32],
+    ) -> Result<(Self, Vec<u8>)> {
+        let timestamp = binding.timestamp();
         // Wiped on every way out of here, the ones that fail included.
         let ephemeral_secret = Zeroizing::new(ephemeral_secret);
         if payload.len() > MAX_PAYLOAD_LEN {
@@ -191,7 +259,7 @@ impl ClientHandshake {
         let uid = user_key.uid(server_public);
         let server_public = server_public.as_bytes();
         let ephemeral_public = crypto::public_key(&ephemeral_secret);
-        let mut sym = Symmetric::new(server_public, timestamp);
+        let mut sym = Symmetric::new(server_public, &binding);
 
         // e
         sym.mix_hash(&ephemeral_public);
@@ -350,7 +418,23 @@ impl ServerHandshake {
         stand_in: &[u8; 32],
         lookup: impl FnOnce(&[u8; UID_LEN]) -> Option<UserKey>,
     ) -> Result<Self> {
-        let mut sym = Symmetric::new(server.public_bytes(), message.timestamp);
+        let binding = Binding::Stealth {
+            timestamp: message.timestamp,
+        };
+        Self::read_with(server, message, stand_in, binding, lookup)
+    }
+
+    /// [`ServerHandshake::read`] under any binding. The timestamp field of the message
+    /// is not looked at: under [`Binding::Stealth`] the caller passes it in the binding,
+    /// under [`Binding::H3`] the caller checks that it is zero.
+    pub(crate) fn read_with(
+        server: &ServerKeys,
+        message: &Message1<'_>,
+        stand_in: &[u8; 32],
+        binding: Binding<'_>,
+        lookup: impl FnOnce(&[u8; UID_LEN]) -> Option<UserKey>,
+    ) -> Result<Self> {
+        let mut sym = Symmetric::new(server.public_bytes(), &binding);
         // e
         sym.mix_hash(&message.ephemeral);
         sym.mix_chain(&message.ephemeral);

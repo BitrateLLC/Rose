@@ -6,7 +6,9 @@ use crate::congestion::{
     BrutalFactory, BrutalHandle, ClosePass, CongestionControl, bbr_factory, cubic_factory,
     is_configurable_rate,
 };
-use crate::connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
+use crate::connector::{
+    BudConnecting, BudConnection, BudConnector, BudConnectorConfig, ClientAppearance,
+};
 use crate::hop::{HopConfig, HopMemory, HopShared, HopStats};
 use crate::protocol::{
     DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, MAX_PADDING, Settings,
@@ -40,6 +42,12 @@ const EARLY_DATAGRAMS: usize = 32;
 /// Configuration of a [`BudClient`].
 #[derive(Clone, Debug)]
 pub struct BudClientConfig {
+    /// What the outer connection looks like from outside; the server has to have the
+    /// same appearance. In the HTTP/3 appearance a request cannot ride in the first
+    /// flight, TLS chooses the cipher and the connection stays on one port:
+    /// [`BudClientConfig::zero_rtt`] and [`BudClientConfig::cipher`] say nothing
+    /// there, and [`BudClientConfig::hop`] has to be `None`.
+    pub appearance: ClientAppearance,
     /// The server's UDP address; a host name is resolved again for every connection.
     ///
     /// A name may resolve to several addresses. A connection goes to the address the
@@ -114,6 +122,7 @@ pub struct BudClientConfig {
 impl BudClientConfig {
     pub fn new(server: Endpoint, server_public_key: ServerPublicKey, user_key: UserKey) -> Self {
         Self {
+            appearance: ClientAppearance::Stealth,
             server,
             server_addresses: Vec::new(),
             server_public_key,
@@ -134,6 +143,12 @@ impl BudClientConfig {
             udp_queue: 1024,
             hop: None,
         }
+    }
+
+    /// Sets [`BudClientConfig::appearance`].
+    pub fn with_appearance(mut self, appearance: ClientAppearance) -> Self {
+        self.appearance = appearance;
+        self
     }
 
     pub fn with_congestion(mut self, congestion: CongestionControl) -> Self {
@@ -202,6 +217,24 @@ impl BudClientConfig {
             hop.validate(self.server.port)?;
             for address in &self.server_addresses {
                 hop.validate(address.port())?;
+            }
+        }
+        match &self.appearance {
+            ClientAppearance::Stealth => {
+                if !self.cipher.is_stealth() {
+                    return Err(Error::Config(
+                        "AES-256-GCM is a cipher of TLS: choose AES-128-GCM or ChaCha20-Poly1305",
+                    ));
+                }
+            }
+            #[cfg(feature = "h3")]
+            ClientAppearance::H3(h3) => {
+                h3.validate()?;
+                if self.hop.is_some() {
+                    return Err(Error::Config(
+                        "the HTTP/3 appearance stays on one port: no port hopping",
+                    ));
+                }
             }
         }
         Ok(())
@@ -313,12 +346,21 @@ impl Shared {
     }
 }
 
+/// How far the outer connection of a new tunnel is.
+enum Opening {
+    /// Its first flight is held back, for a request to ride in it.
+    Flight(BudConnecting),
+    /// Established already: in the HTTP/3 appearance nothing can be sent before.
+    #[cfg(feature = "h3")]
+    Ready(BudConnection),
+}
+
 /// One outer connection and the proxy state that lives and dies with it.
 struct Tunnel {
     connection: quinn::Connection,
     server_addr: SocketAddr,
-    /// The connection attempt until its first flight is released.
-    connecting: Mutex<Option<BudConnecting>>,
+    /// The connection attempt until the tunnel is started.
+    connecting: Mutex<Option<Opening>>,
     /// The established connection, until it ends. Dropping it lets go of the endpoint,
     /// which closes the UDP socket once the connection is drained.
     established: Mutex<Option<BudConnection>>,
@@ -438,7 +480,12 @@ impl Tunnel {
         let (up_rate, quic, dead_peer_timeout) =
             (config.up_rate, config.quic, config.dead_peer_timeout);
         tokio::spawn(async move {
-            match connecting.established().await {
+            let established = match connecting {
+                Opening::Flight(connecting) => connecting.established().await,
+                #[cfg(feature = "h3")]
+                Opening::Ready(connection) => Ok(connection),
+            };
+            match established {
                 Ok(connection) => {
                     let settings =
                         Settings::decode(&connection.server_settings).unwrap_or_default();
@@ -1070,6 +1117,46 @@ impl Inner {
         connector.handshake_timeout = config.handshake_timeout;
         connector.bind_addr = config.bind_addr;
         connector.hop = config.hop.clone();
+        #[cfg(feature = "h3")]
+        if matches!(config.appearance, ClientAppearance::H3(_)) {
+            connector.appearance = config.appearance.clone();
+            // The whole of it here: the TLS handshake and the request that
+            // authenticates. Until both are done the connection carries nothing.
+            let connection = match BudConnector::connect_h3(connector).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    self.shared.failed(Some(server_addr), &error, 1);
+                    return Err(error);
+                }
+            };
+            self.connections_opened.fetch_add(1, Ordering::Relaxed);
+            let outcome = Arc::new(ClientOutcome::default());
+            outcome.peer_finished.store(true, Ordering::Release);
+            return Ok(Arc::new(Tunnel {
+                connection: connection.connection.clone(),
+                server_addr,
+                established: Mutex::new(None),
+                phase: watch::Sender::new(Phase::Handshaking),
+                settings: OnceLock::new(),
+                mux: Mutex::new(Mux::new(
+                    config.flow_table_size,
+                    DEFAULT_FLOW_TABLE_SIZE,
+                    self.counters.clone(),
+                )),
+                dead: AtomicBool::new(false),
+                block_quic: AtomicBool::new(config.quic == Some(QuicPolicy::Block)),
+                brutal,
+                budget: DatagramBudget::new(&connection.connection),
+                early_datagrams: Mutex::new(None),
+                hop: None,
+                hop_silence: None,
+                outcome,
+                silent: AtomicBool::new(false),
+                lost_reported: AtomicBool::new(false),
+                pass: connection.pass().clone(),
+                connecting: Mutex::new(Some(Opening::Ready(connection))),
+            }));
+        }
         let memory = self.shared.hop_memory.clone();
         let connecting = match BudConnector::connect_with_memory(connector, memory).await {
             Ok(connecting) => connecting,
@@ -1104,7 +1191,7 @@ impl Inner {
             silent: AtomicBool::new(false),
             lost_reported: AtomicBool::new(false),
             pass: connecting.pass().clone(),
-            connecting: Mutex::new(Some(connecting)),
+            connecting: Mutex::new(Some(Opening::Flight(connecting))),
         }))
     }
 }

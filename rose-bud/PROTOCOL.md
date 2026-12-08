@@ -16,6 +16,10 @@ ASCII without a terminator.
 Section 12 lists what the design calls for and this version does not implement, and
 every place where the implementation differs from the design document.
 
+Section 19 is a second appearance of the same proxy: standard QUIC with TLS 1.3 and
+HTTP/3 on a server that is a web site to everybody else. It replaces sections 1 to 11
+for a listener that is configured for it and leaves sections 13 to 17 as they are.
+
 ## 1. Overview
 
 Bud is QUIC version 1 (RFC 9000, RFC 9001, RFC 9002, RFC 9221) with these changes:
@@ -1066,7 +1070,14 @@ Not implemented in this crate:
   buckets for the first packets, keep-alive jitter derived from `DK`). The only
   shaping is the per-packet padding jitter of section 6. The first datagram is padded
   by QUIC to 1200 bytes, or is longer (up to 1232) when early data fills it.
-* **The h3 appearance, multi-socket sharding** (no shard number in connection ids).
+* **Multi-socket sharding** (no shard number in connection ids).
+* **The h3 appearance as the design has it.** Section 19 is an HTTP/3 appearance, and
+  differs from the design's sketch where the sketch could not be had honestly: the
+  Client Hello and transport parameters are those of the libraries in use and imitate
+  no browser (section 19.10 says what follows from that); a client authenticates with
+  the handshake messages of section 4 bound to the TLS connection, not with a masked
+  user id; the server serves a site of its own from memory and does not relay to
+  another web server; there is no port hopping and no 0-RTT in this appearance.
 * **Remembered path MTU.** Every connection starts at 1232 bytes and probes upwards;
   a client does not remember what an earlier connection on the same network found.
 
@@ -1918,3 +1929,345 @@ nothing.
 | Brutal: lowest rate | 65 536 B/s |
 | Brutal: window slack | 25 ms |
 | assumed stream credit before message 2 | 2097152 bytes |
+
+## 19. The HTTP/3 appearance
+
+Sections 1 to 11 describe a server that is silent to everybody without its public key
+and whose packets look like nothing known. This section describes a second
+appearance of the same proxy, `h3`, for networks where the opposite is wanted: a
+server that answers everybody, as a web site, and traffic that is classified as
+QUIC with HTTP/3 because it is QUIC with HTTP/3.
+
+A listener has one appearance. Nothing of sections 4.6 to 9 applies in this one: no
+version `0x42756401`, no mask, no padding rule, no key schedule of its own, no replay
+table, no port sets. Sections 13 to 17, the proxy layer, apply unchanged from the
+point where a connection has authenticated (section 19.5).
+
+Section 19.10 says what this appearance hides and what it does not. It is short of
+"looks like a browser talking to a web server", and the section says by how much.
+
+### 19.1 Transport
+
+The transport is QUIC version 1 (`0x00000001`) with TLS 1.3 as RFC 9001 has it:
+Initial keys from the public salt, a certificate, ALPN `h3`. This implementation uses
+`quinn` with `rustls` and adds nothing to either and takes nothing away: the Client
+Hello, the transport parameters and the packet sizes are theirs.
+
+* The server MUST NOT accept 0-RTT data and sends no session tickets. A client MUST
+  NOT offer resumption or early data. Every connection is a full handshake: the
+  authentication of section 19.3 is bound to the handshake of its connection, and a
+  resumed connection would also skip the certificate check.
+* Packet protection is one of the three TLS 1.3 suites both ends have
+  (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
+  `TLS_CHACHA20_POLY1305_SHA256`). Key exchange is X25519 or P-256.
+* A server sends a Retry packet, and refuses connections with
+  `CONNECTION_REFUSED`, as section 19.6 says. Stateless resets and version
+  negotiation are QUIC's.
+
+The transport parameters of a server are those of a web server until a connection has
+authenticated: a connection receive window of 1 MiB, 100 bidirectional and 16
+unidirectional streams. The idle timeout and the receive window of one stream are
+the listener's from the start (180 s and 16 MiB by default), because QUIC cannot
+change them later. When a connection authenticates, the server raises the connection
+window and the number of bidirectional streams to the listener's (`MAX_DATA`,
+`MAX_STREAMS`).
+
+A client sends the transport parameters of section 5.7 where they are settings
+(windows, streams, DATAGRAM frames) and allows the server 16 unidirectional streams.
+
+### 19.2 HTTP/3
+
+Both ends speak HTTP/3 (RFC 9114) with QPACK (RFC 9204) restricted to the static
+table and literals.
+
+* Each end opens a control stream (type `0x00`) that begins with a SETTINGS frame, a
+  QPACK encoder stream (`0x02`) and a QPACK decoder stream (`0x03`), and sends
+  nothing else on the latter two. The SETTINGS are `QPACK_MAX_TABLE_CAPACITY = 0`,
+  `MAX_FIELD_SECTION_SIZE = 16384`, `QPACK_BLOCKED_STREAMS = 0`.
+* **The three streams stay open for as long as the connection lives, and the peer's
+  are read for as long.** This holds after authentication too: the connection stays
+  an HTTP/3 connection to whoever looks at its stream numbers, and an end that closed
+  a critical stream would be closed by a peer that follows RFC 9114 section 6.2.1.
+* A field section MUST have Required Insert Count 0, and then Delta Base 0 with sign
+  0 (RFC 9204 section 4.5.1); a field line that refers to the dynamic table is
+  `QPACK_DECOMPRESSION_FAILED`. A field section has at most 64 field lines and 16384
+  bytes of names and values after decoding (a HEADERS frame longer than 16384 bytes
+  is not read), else the stream is reset with `H3_EXCESSIVE_LOAD`.
+* A request is malformed (`H3_MESSAGE_ERROR` on its stream) unless it has exactly one
+  `:method`, and, when the method is not CONNECT, exactly one non-empty `:scheme` and
+  `:path`, and with the schemes `http` and `https` an `:authority` or `host`; unless
+  all pseudo-header fields come before all other fields; and if it has any other
+  pseudo-header field, a field name with an upper-case letter or a character that is
+  no token character, a connection-specific field (`connection`, `keep-alive`,
+  `proxy-connection`, `transfer-encoding`, `upgrade`, `te` other than `trailers`), a
+  value with NUL, CR or LF, or a `content-length` that is no number or not the length
+  of the body.
+* On a request stream, frames of unknown types are passed over up to 16384 bytes in
+  all; DATA before HEADERS, a second trailer section, DATA after trailers and the
+  frames that belong to control streams are `H3_FRAME_UNEXPECTED` for the connection.
+* A server takes at most 32 unidirectional streams in the life of a connection
+  (`H3_EXCESSIVE_LOAD` at the next), tells a stream of an unknown type to stop
+  (`H3_STREAM_CREATION_ERROR`), closes the connection for a second control or QPACK
+  stream and for a push stream (`H3_STREAM_CREATION_ERROR`), for a critical stream
+  that ends (`H3_CLOSED_CRITICAL_STREAM`), for a control stream that does not begin
+  with SETTINGS (`H3_MISSING_SETTINGS`), and for more than 4096 bytes on a QPACK
+  stream or 16384 on the control stream (`H3_EXCESSIVE_LOAD`).
+
+### 19.3 Authentication
+
+A client authenticates with one request on the connection, the first request it
+makes:
+
+```
+:method         POST
+:scheme         https
+:authority      <the server name>
+:path           <auth_path>
+content-type    application/octet-stream
+content-length  <length of the body>
+
+<message 1>
+```
+
+`auth_path` is configured on both ends: an absolute path of 2 to 1024 bytes of
+printable ASCII without space, `?`, `#` or `\`. The body is message 1 of section 4.2,
+and the body of the `200` response is message 2 of section 4.3, with these
+differences:
+
+* The prologue. With `ekm`, 32 bytes exported from the TLS connection (RFC 8446
+  section 7.5, RFC 5705) under the label `EXPORTER-bud-h3-auth-v1` with an empty
+  context, and `path` the bytes of `:path` as sent:
+
+  ```
+  ck = H("Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s")
+  h  = H(ck || "bud h3 prologue" || S_pub || ekm || len16(path) || path)
+  MixHash(S_pub)
+  ```
+
+* `ts` is zero, and so is `flags`. A server MUST refuse a message 1 in which either
+  is not.
+* `payload1` is the client hello alone, at most 512 bytes, and `payload2` the server
+  settings alone, at most 512 bytes (section 13). The transport parameters went with
+  TLS.
+* Nothing of section 4.4 is used. The packets of the connection stay under the keys
+  of TLS. There are no finish tags: message 1 can only have been made for this TLS
+  connection by somebody who holds the user key, and message 2 only by somebody who
+  holds the server's private key and read message 1 on this TLS connection.
+
+`ekm` is what ties the two handshakes together. Both ends of one TLS connection
+export the same 32 bytes and nobody else can; a party in the middle that completes
+TLS with the client (with a certificate the client accepts, or with a client that
+does not check) has two TLS connections with two different `ekm`, and a message 1
+taken from one opens on the other no more than random bytes do. For the same reason
+a recorded message 1 cannot be replayed, on any connection, and the server keeps no
+table of them and reads no clock.
+
+A response with any other status than `200` is a refusal (`Error::Refused` with the
+status, in this implementation). A client MUST NOT open a stream between sending the
+request and reading the response, and MUST treat a `200` whose body is not a message
+2 that opens as a failed connection.
+
+### 19.4 What a server does with a request
+
+A server answers a GET or HEAD from the site (section 19.7). Every other request is
+a candidate for authentication, and all of them are treated alike, so that neither
+the path nor the place of a request among the requests of its connection shows in
+what the server does or how long it takes:
+
+1. The request is read to its end, or until its body passes 16384 bytes (then the
+   rest is not waited for: `STOP_SENDING` with `H3_NO_ERROR`).
+2. Exactly one message 1 is read, with its X25519 operation and the lookup and AEAD
+   steps of section 4.2 including the stand-in key for an unknown user. It is the body
+   of the request if this is the first request of the connection that is neither GET
+   nor HEAD, the body was read whole and has the form of a message 1, and `:path` is
+   at most 1024 bytes; otherwise it is a *stand-in message* the listener made when it
+   started: a valid X25519 public key and random bytes in the form of a message 1.
+   The prologue is computed with the `:path` of the request (its first 1024 bytes).
+3. Only after that the server decides. The request authenticates the connection if
+   and only if all of these hold, and they are combined without any of them cutting
+   the others short: the message opened for a user the server has; it was the body of
+   this request and not the stand-in; `ts` is zero; `flags` is zero; the client hello
+   is at most 512 bytes; `H(:path)` equals `H(auth_path)` (compared in constant time);
+   the method is POST.
+4. A request that does not authenticate is answered `405` with `allow: GET, HEAD`
+   and a fixed body: the same response, byte for byte apart from `date`, for a wrong
+   key, a wrong path, another method, a second attempt, a body that is no message 1
+   and no body at all. The connection goes on as a visitor's.
+
+So a connection has one attempt, and an attempt costs the server the same whether
+or not it could succeed. A server that cannot take the tunnel now (the application
+has not accepted earlier ones) answers `503` to a request that authenticated; this
+is the one answer only a user can get besides `200`.
+
+### 19.5 From a request to a tunnel
+
+When a request authenticates, the server, in this order:
+
+1. stops taking request streams on the connection, and waits until the task that
+   took them has stopped;
+2. hands the connection to the application as a tunnel, raises the connection's
+   limits (section 19.1), and gives it the congestion controller the proxy layer
+   chose for the user and the declared rate (section 17). A connection is created
+   before anybody knows whose it is, so its controller is a shell that runs the
+   listener's default until then and the chosen one from the next packet on. A
+   listener that may choose Brutal sends without segmentation offload on every
+   connection, because QUIC fixes that when a connection is created;
+3. only then writes the `200` response.
+
+**Every bidirectional stream a client opens after it read the `200` is a stream of
+the tunnel** (section 14), and DATAGRAM frames are the tunnel's (section 15) from
+then on. The order above is what makes this safe without looking at stream numbers:
+when the response leaves, nothing on the server takes a stream as a request any
+more. Requests that were already under way finish on their own streams; a stream
+the client opened before the authentication and has not written to is one of them.
+DATAGRAM frames that arrive before a connection authenticated are dropped.
+
+The critical streams of section 19.2 stay as they are. A tunnel is closed as in the
+other appearance, with the proxy's error codes.
+
+### 19.6 Connections that have not authenticated
+
+A server keeps what such connections can take within these bounds (defaults; all are
+settings of a listener):
+
+| | |
+|---|---|
+| connections that have not authenticated | 256, and 16 of one address (an IPv4 address, or the first 64 bits of an IPv6 address) |
+| Retry | from half of either number on, a connection attempt whose address is not validated gets a Retry packet instead of a connection; an attempt that returns with the token is validated |
+| refusal | at either number, `CONNECTION_REFUSED` |
+| TLS handshake | 10 s |
+| silence | 15 s without a request (a response that is still being read counts as activity; packets that only keep QUIC alive do not) |
+| age | 60 s, whatever the connection does |
+| requests | 64 (streams count from when the server hears of them) |
+| one request | 10 s until it is read, else its stream is reset with `H3_REQUEST_REJECTED` |
+
+When the silence, the age or the request count is reached, the server sends GOAWAY
+with the first stream it will not serve, lets the requests under way finish (for at
+most the time of one request), and closes with `H3_NO_ERROR`. A connection gives its
+place back when it authenticates or ends. The QUIC idle timeout is not shortened for
+any of this: it is a transport parameter, visible to the client and the same for
+visitors and tunnels.
+
+### 19.7 The site
+
+`site_dir` is mandatory: there is no HTTP/3 appearance without something to serve.
+The directory is read into memory once, when the listener starts, and no path a
+client sends reaches the file system. It MUST contain `index.html`; it holds at most
+1024 files of at most 16 MiB, 32 MiB in all, at most 16 directories deep. Names that
+begin with a dot are left out. A symbolic link is followed only to a file inside the
+directory; one that leads out of it fails the start.
+
+A GET or HEAD is answered `200` with the file (for a path that ends in `/`, the
+`index.html` of that directory), `301` to the path with a slash for a directory, and
+`404` otherwise. The query is ignored. A path is percent-decoded once and looked up
+in the table of what was read; a path with an empty segment, a segment that begins
+with a dot (`.` and `..` among them), a control character, a backslash, a broken
+percent-encoding or bytes that are no UTF-8 is `404`. Responses
+carry `date`, `content-type` (from the file name's extension) and `content-length`.
+There are no ranges, no validators and no compression.
+
+### 19.8 The HTTPS fallback on TCP
+
+A web server that offers HTTP/3 also answers on TCP, and a UDP port 443 with nothing
+on TCP port 443 is unusual. With `tcp_fallback` (the default) a listener binds the
+TCP port of the same number and serves the same site there: TLS 1.3 with the same
+certificate, ALPN `http/1.1`, HTTP/1.1 with keep-alive. Every response carries
+`alt-svc: h3=":<UDP port>"; ma=86400`. A listener is not made when that TCP port is
+taken. Where a web server already has the port, let it serve the site and announce
+HTTP/3, and turn `tcp_fallback` off.
+
+Nothing of the tunnel is here. A request that is neither GET nor HEAD is answered
+with the `405` of section 19.4, without reading a body, and the connection is
+closed. The bounds of section 19.6 hold: 15 s of silence between requests (and for
+the TLS handshake), 10 s for one request head however it arrives, 64 requests and
+60 s per connection, 16384 bytes for a request head; 256 connections, 16 of one
+address. A connection ends with a TLS `close_notify`, except when the client has
+broken TLS (then with the alert that says how) or the handshake never finished.
+
+### 19.9 The certificate, and how a client checks it
+
+A client checks the server's certificate in one of four ways:
+
+* against the roots of the system: the file `SSL_CERT_FILE` names, else the first of
+  the usual bundle files of Linux and the BSDs that exists. On systems without such a
+  file this fails with a message that names the two options below;
+* against the CA certificates of a file;
+* against a *pin*: the SHA-256 of the DER encoding of the server's leaf certificate,
+  whole. The client compares the hash of the certificate as it arrived and verifies
+  the signature of the TLS handshake with that certificate's key. It does not parse
+  the certificate beyond what that takes, checks no name, no dates and no chain: the
+  pin is the trust. A renewed certificate is a new pin;
+* not at all.
+
+The tunnel does not rest on this check (section 19.3). What the check protects is
+the request: without it, a party that can answer in the server's place learns that
+the client is a Bud client and what `auth_path` is, and gains nothing else.
+
+For the same reason a server SHOULD have a certificate a browser would accept, for
+the name it is reached by. A self-signed certificate works with a pin, and is a
+property of the server every visitor sees.
+
+### 19.10 What this appearance hides, and what it does not
+
+**To somebody who watches the traffic.** The connection is QUIC version 1 with a TLS
+1.3 handshake anybody can read from the Initial packets: server name, ALPN `h3`, and
+a Client Hello with transport parameters that are those of `rustls` and `quinn`, not
+those of any browser. A classifier that asks "is this QUIC with HTTP/3" says yes. A
+classifier that asks "is this Chrome" says no, and one that lists the fingerprints of
+client libraries finds this one. Nothing here imitates another implementation, and
+no claim is made that the traffic of a tunnel resembles browsing: it is one
+long-lived connection with one request at its start, streams and DATAGRAM frames
+with the sizes and timing of what is tunnelled, and none of the padding of section 6.
+Each connection is a full handshake, never resumed.
+
+**To somebody who connects.** The server is a web site: it serves its files over
+HTTP/3 and HTTPS, sends Retry and refusals under load, and answers every request
+that is no GET or HEAD the same way in the same time, whatever its path. Without a
+user key, nothing distinguishes `auth_path` from any other path, and nothing
+distinguishes this server from the same web server without a tunnel. It is not
+indistinguishable from *another* web server: the SETTINGS, the static-only QPACK,
+the set of response fields, the error pages, HTTP/1.1 without HTTP/2 on TCP and the
+limits of section 19.6 are those of this implementation, and whoever catalogues
+server implementations can recognise it as this one. Running it says "this
+software", not "a tunnel is in use", and the software has no use without the
+tunnel.
+
+**To somebody in the middle of the connection.** With a certificate check (section
+19.9) such a party sees what a watcher sees. Without one, or with a certificate the
+client accepts, it reads the authentication request: it learns that the client is a
+Bud client and the path. It cannot authenticate with what it read, to this server or
+another, cannot answer it, and cannot read or change the tunnel, whose packets are
+under the keys of a TLS connection it is not part of once the client has a `200`
+that opens.
+
+**To a user.** Whoever holds a user key and the server's public key can tell that the
+server is a Bud server, as in the other appearance (section 10), and knows
+`auth_path`. A user who is removed keeps that knowledge.
+
+**What is given up against the other appearance.** The server is not silent: it can
+be found by scanning, it answers probes, and it does an X25519 operation for every
+request that is neither GET nor HEAD (at most 64 per connection, section 19.6). There
+is no datagram mask, no port hopping, no 0-RTT. What is gained is that the protocol
+on the wire is one a network has to allow or forbid as a whole.
+
+Forward secrecy and the secrecy of the tunnel are those of TLS 1.3. The private key
+of the certificate does not open the tunnel to anybody: whoever has it can stand in
+the middle of TLS, and fails at section 19.3 like any other party in the middle.
+
+### 19.11 Constants
+
+| Name | Value |
+|---|---|
+| QUIC version, ALPN | `0x00000001`, `h3` (QUIC), `http/1.1` (TCP) |
+| exporter label, context, length | `EXPORTER-bud-h3-auth-v1`, empty, 32 |
+| prologue label | `bud h3 prologue` |
+| `auth_path` | 2 to 1024 bytes |
+| body of a request that is read | 16384 bytes |
+| body of the response a client reads | 4096 bytes |
+| field section | 64 field lines, 16384 bytes |
+| unidirectional streams | 16 at a time, 32 in the life of a connection |
+| QPACK stream, control stream | 4096 bytes, 16384 bytes |
+| before authentication | connection window 1 MiB, 100 request streams at a time |
+| GOAWAY to close | twice the round-trip time, between 20 and 250 ms |
+| site | 1024 files, 16 MiB a file, 32 MiB in all |
+| error codes | RFC 9114 section 8.1, RFC 9204 section 6 |

@@ -54,6 +54,17 @@ pub(crate) trait Admission: Send + Sync + 'static {
     fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> Admit;
 }
 
+/// The policy of a socket without a mask, which is not asked.
+#[cfg(feature = "h3")]
+struct Unfiltered;
+
+#[cfg(feature = "h3")]
+impl Admission for Unfiltered {
+    fn admit(&self, _: Shape, _: &[u8], _: SocketAddr) -> Admit {
+        Admit::Accept
+    }
+}
+
 /// Datagram counters of one socket.
 #[derive(Default)]
 pub(crate) struct SocketCounters {
@@ -1091,7 +1102,9 @@ pub(crate) struct BudSocket {
     gso: AtomicUsize,
     /// Client with a port set.
     hop: Option<(Arc<HopShared>, Mutex<Hop>)>,
-    mask: Mask,
+    /// `None` for a socket of standard QUIC, whose datagrams go out as quinn made
+    /// them and come in unfiltered.
+    mask: Option<Mask>,
     admission: Arc<dyn Admission>,
     counters: Arc<SocketCounters>,
     id: u64,
@@ -1118,7 +1131,26 @@ impl BudSocket {
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
     ) -> io::Result<Self> {
-        Self::build(vec![socket], None, None, mask, admission, counters)
+        Self::build(vec![socket], None, None, Some(mask), admission, counters)
+    }
+
+    /// Wraps a bound UDP socket for standard QUIC: no mask and no filter. What is
+    /// left is what every socket of this crate does for quinn: the buffer sizes,
+    /// the counters, and the wake-up of a paced sender (`WritePoller`). Must be
+    /// called inside a Tokio runtime.
+    #[cfg(feature = "h3")]
+    pub(crate) fn plain(
+        socket: std::net::UdpSocket,
+        counters: Arc<SocketCounters>,
+    ) -> io::Result<Self> {
+        Self::build(
+            vec![socket],
+            None,
+            None,
+            None,
+            Arc::new(Unfiltered),
+            counters,
+        )
     }
 
     /// The socket of a client that sends to the ports `hop` chooses.
@@ -1129,7 +1161,14 @@ impl BudSocket {
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
     ) -> io::Result<Self> {
-        Self::build(vec![socket], None, Some(hop), mask, admission, counters)
+        Self::build(
+            vec![socket],
+            None,
+            Some(hop),
+            Some(mask),
+            admission,
+            counters,
+        )
     }
 
     /// The sockets of a server that listens on several ports of one address. Each
@@ -1150,14 +1189,14 @@ impl BudSocket {
             ));
         }
         let replies = replies.filter(|_| sockets.len() > 1);
-        Self::build(sockets, replies, None, mask, admission, counters)
+        Self::build(sockets, replies, None, Some(mask), admission, counters)
     }
 
     fn build(
         sockets: Vec<std::net::UdpSocket>,
         replies: Option<Arc<ReplyPorts>>,
         hop: Option<Hop>,
-        mask: Mask,
+        mask: Option<Mask>,
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
     ) -> io::Result<Self> {
@@ -1263,9 +1302,12 @@ impl BudSocket {
             let len = stride.min(total - read);
             let datagram = &mut buf[read..read + len];
             self.counters.received.fetch_add(1, Ordering::Relaxed);
-            let admit = match self.mask.unmask(datagram) {
-                Some(shape) => self.admission.admit(shape, datagram, remote),
-                None => Admit::Drop,
+            let admit = match &self.mask {
+                Some(mask) => match mask.unmask(datagram) {
+                    Some(shape) => self.admission.admit(shape, datagram, remote),
+                    None => Admit::Drop,
+                },
+                None => Admit::Accept,
             };
             match admit {
                 Admit::Drop => {}
@@ -1386,6 +1428,76 @@ impl BudSocket {
     }
 }
 
+impl BudSocket {
+    /// Sends `contents`, the `segments` datagrams of `transmit` as they go on the
+    /// wire, to where and from where this socket set sends for that destination.
+    fn send_segments(&self, transmit: &Transmit, contents: &[u8], segments: u64) -> io::Result<()> {
+        // A client with a port set sends to the port of its choice, a server with
+        // several sockets from the one the client was last heard on.
+        let mut hop = match &self.hop {
+            Some((shared, hop)) if transmit.destination == shared.canonical() => {
+                Some((hop.lock().unwrap(), Instant::now()))
+            }
+            _ => None,
+        };
+        let destination = match &mut hop {
+            Some((hop, now)) => hop.destination(*now, &mut random_below),
+            None => transmit.destination,
+        };
+        let index = match &self.replies {
+            Some(replies) => {
+                // A packet with a long header answers a first flight, and leaves
+                // from the socket of that flight where the entry of the address
+                // is not the flight's to move. Everything else has a short
+                // header and is not asked.
+                let long = transmit
+                    .contents
+                    .first()
+                    .is_some_and(|first| first & 0x80 != 0);
+                long.then(|| replies.flight_port(transmit.destination))
+                    .flatten()
+                    .unwrap_or_else(|| replies.get(transmit.destination))
+                    .min(self.ports.len() - 1)
+            }
+            None => 0,
+        };
+        let port = &self.ports[index];
+        let masked = Transmit {
+            destination,
+            // No ECN marks on the wire: quinn would otherwise set ECT(0) on every packet.
+            ecn: None,
+            contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+        let sent = port.io.try_io(Interest::WRITABLE, || {
+            port.state.send((&port.io).into(), &masked)
+        });
+        if self.ports.len() > 1 {
+            if sent
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+            {
+                BLOCKED.set(Some((self.id(), index)));
+            }
+            // The limit of a socket only ever goes down, after a send that the
+            // kernel refused, so there is next to never anything to write.
+            let segments = port.state.max_gso_segments().max(1);
+            if segments < self.gso.load(Ordering::Relaxed) {
+                self.gso.fetch_min(segments, Ordering::Relaxed);
+            }
+        }
+        sent?;
+        if let Some((hop, now)) = &mut hop {
+            // After the send: quinn offers a refused transmit again, and it must
+            // count once.
+            hop.sent(*now, segments.min(u64::from(u32::MAX)) as u32);
+        }
+        self.counters.sent.fetch_add(segments, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 impl fmt::Debug for BudSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BudSocket")
@@ -1405,6 +1517,15 @@ impl AsyncUdpSocket for BudSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let Some(mask) = &self.mask else {
+            // Standard QUIC: the datagrams leave as quinn made them.
+            let segment = transmit
+                .segment_size
+                .unwrap_or(transmit.contents.len())
+                .max(1);
+            let segments = transmit.contents.len().div_ceil(segment) as u64;
+            return self.send_segments(transmit, transmit.contents, segments);
+        };
         SEND_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             scratch.clear();
@@ -1414,7 +1535,7 @@ impl AsyncUdpSocket for BudSocket {
             // is too short to mask it is left out rather than sent in the clear.
             let (mut masked_len, mut segments) = (0, 0u64);
             for datagram in scratch.chunks_mut(segment) {
-                if !self.mask.mask(datagram) {
+                if !mask.mask(datagram) {
                     self.counters.unmaskable.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
@@ -1424,69 +1545,7 @@ impl AsyncUdpSocket for BudSocket {
             if masked_len == 0 {
                 return Ok(());
             }
-            // A client with a port set sends to the port of its choice, a server with
-            // several sockets from the one the client was last heard on.
-            let mut hop = match &self.hop {
-                Some((shared, hop)) if transmit.destination == shared.canonical() => {
-                    Some((hop.lock().unwrap(), Instant::now()))
-                }
-                _ => None,
-            };
-            let destination = match &mut hop {
-                Some((hop, now)) => hop.destination(*now, &mut random_below),
-                None => transmit.destination,
-            };
-            let index = match &self.replies {
-                Some(replies) => {
-                    // A packet with a long header answers a first flight, and leaves
-                    // from the socket of that flight where the entry of the address
-                    // is not the flight's to move. Everything else has a short
-                    // header and is not asked.
-                    let long = transmit
-                        .contents
-                        .first()
-                        .is_some_and(|first| first & 0x80 != 0);
-                    long.then(|| replies.flight_port(transmit.destination))
-                        .flatten()
-                        .unwrap_or_else(|| replies.get(transmit.destination))
-                        .min(self.ports.len() - 1)
-                }
-                None => 0,
-            };
-            let port = &self.ports[index];
-            let masked = Transmit {
-                destination,
-                // No ECN marks on the wire: quinn would otherwise set ECT(0) on every packet.
-                ecn: None,
-                contents: &scratch[..masked_len],
-                segment_size: transmit.segment_size,
-                src_ip: transmit.src_ip,
-            };
-            let sent = port.io.try_io(Interest::WRITABLE, || {
-                port.state.send((&port.io).into(), &masked)
-            });
-            if self.ports.len() > 1 {
-                if sent
-                    .as_ref()
-                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-                {
-                    BLOCKED.set(Some((self.id(), index)));
-                }
-                // The limit of a socket only ever goes down, after a send that the
-                // kernel refused, so there is next to never anything to write.
-                let segments = port.state.max_gso_segments().max(1);
-                if segments < self.gso.load(Ordering::Relaxed) {
-                    self.gso.fetch_min(segments, Ordering::Relaxed);
-                }
-            }
-            sent?;
-            if let Some((hop, now)) = &mut hop {
-                // After the send: quinn offers a refused transmit again, and it must
-                // count once.
-                hop.sent(*now, segments.min(u64::from(u32::MAX)) as u32);
-            }
-            self.counters.sent.fetch_add(segments, Ordering::Relaxed);
-            Ok(())
+            self.send_segments(transmit, &scratch[..masked_len], segments)
         })
     }
 

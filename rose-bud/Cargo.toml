@@ -2,12 +2,19 @@
 name = "rose-bud"
 version = "0.1.0"
 edition = "2024"
-description = "An async Tokio pure-Rust server and client library for the Bud UDP proxy protocol: QUIC transport machinery with a Noise-style 0-RTT handshake in place of TLS, a zero-overhead datagram mask, TCP and UDP relay, and selectable congestion control"
+description = "An async Tokio pure-Rust server and client library for the Bud UDP proxy protocol: QUIC transport machinery with a Noise-style 0-RTT handshake in place of TLS, a zero-overhead datagram mask, TCP and UDP relay, selectable congestion control, and an optional HTTP/3 appearance"
 license = "GPL-3.0-or-later"
 readme = "README.md"
 include = ["/src/", "/tests/", "/LICENSE", "/README.md", "/PROTOCOL.md"]
 keywords = ["bud", "quic", "noise", "proxy", "tokio"]
 categories = ["network-programming", "asynchronous", "cryptography"]
+
+[features]
+default = ["h3"]
+# The HTTP/3 appearance: standard QUIC and TLS 1.3 through `rose-core`'s `quinn` and
+# `rustls` stack, a static site for everybody and the tunnel for whoever
+# authenticates.
+h3 = ["rose-core/quic"]
 
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
