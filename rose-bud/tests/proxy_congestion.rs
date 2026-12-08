@@ -1377,20 +1377,119 @@ async fn closing_a_paced_connection_reaches_the_peer() {
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
-/// Waits until `connection` has all but stopped sending although it has data: what
-/// it has in flight fills its window, and nothing is acknowledged any more. What
-/// still leaves are the probes of its timer, a packet or two at a time.
-async fn window_full(connection: &quinn::Connection) {
+/// What a sender has sent before its acknowledgements are cut off: enough for it
+/// to be under way, and so little that its window is still small. A window grows by
+/// what was acknowledged, which is no more than what was sent.
+const UNDER_WAY: u64 = 128 * 1024;
+
+/// The window a sender may have when it is found to have stopped, at most. A stream
+/// may have 16 MiB under way before its receiver has to say more (8 MiB next to a
+/// declared rate), and a receiver says so every eighth of that. A sender whose window
+/// was as large would have been stopped by that limit and not by its window, and the
+/// library sends a close past that limit by itself: the tests below would pass
+/// without what they are there for. A window far below it is the only thing left
+/// that stops a sender with data.
+const WINDOW_AT_MOST: u64 = 1 << 20;
+
+/// Waits until `connection` has sent [`UNDER_WAY`] bytes: its handshake is over and
+/// the transfer the test started runs.
+async fn under_way(connection: &quinn::Connection) {
+    within("a transfer under way", async {
+        while connection.stats().udp_tx.bytes < UNDER_WAY {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+}
+
+/// Waits until `connection` has all but stopped sending although it has data, and
+/// gives its window: what it has in flight fills it, and nothing is acknowledged any
+/// more. What still leaves are the probes of its timer, a packet or two at a time.
+///
+/// It has stopped when no more than four datagrams left in 250 ms during which this
+/// task was woken in time. A wake-up that comes late says that the machine, or the
+/// runtime, did not run this task, and then it may not have run the sender either:
+/// such a stretch shows nothing, and a sender that goes on after it is seen to.
+async fn window_full(what: &str, connection: &quinn::Connection) -> u64 {
+    const NAP: Duration = Duration::from_millis(10);
+    const QUIET: Duration = Duration::from_millis(250);
     within("a full window", async {
-        loop {
-            let before = connection.stats().udp_tx.datagrams;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if connection.stats().udp_tx.datagrams - before <= 4 {
-                break;
+        let mut sent = connection.stats().udp_tx.datagrams;
+        let mut quiet = Duration::ZERO;
+        while quiet < QUIET {
+            let asked = Instant::now();
+            tokio::time::sleep(NAP).await;
+            let late = asked.elapsed().saturating_sub(NAP);
+            let now = connection.stats().udp_tx.datagrams;
+            if now - sent > 4 {
+                (sent, quiet) = (now, Duration::ZERO);
+            } else if late < PAUSE {
+                quiet += NAP;
             }
         }
     })
     .await;
+    let window = connection.stats().path.cwnd;
+    assert!(
+        window <= WINDOW_AT_MOST,
+        "{what}: a window of {window} bytes: flow control may have stopped the sender first"
+    );
+    window
+}
+
+/// How a client's connection is closed in [`close_past_a_full_window`].
+#[derive(Clone, Copy, Debug)]
+enum ClosedBy {
+    /// `BudClient::close`.
+    Client,
+    /// quinn's own `Connection::close`, on the connection a `BudClient` holds.
+    Library,
+}
+
+/// Closes the connection of a client that uploads, has a full window and hears
+/// nothing from the server, and asks that the server learns of it at once.
+async fn close_past_a_full_window(control: CongestionControl, by: ClosedBy) {
+    let what = format!("{control}, closed by {by:?}");
+    let server = ProxyServer::start_with(|config| config.congestion = control).await;
+    let relay = DelayRelay::start(server.addr, Duration::from_millis(10)).await;
+    let config = server.client_config_via(relay.addr);
+    let config = match control {
+        CongestionControl::Brutal => brutal_client(config, 250_000, 0),
+        other => config.with_congestion(other),
+    };
+    let client = connected(config).await;
+    let (downward, upward) = (
+        server.connection(0).await,
+        client.connection().expect("connection"),
+    );
+    let _upload = Load::upload(&client).await;
+    under_way(&upward).await;
+    // From here on the client hears nothing; what it sends still arrives.
+    relay.cut(Dir::ToClient);
+    let window = window_full(&what, &upward).await;
+    let closing = Instant::now();
+    let code = match by {
+        ClosedBy::Client => {
+            client.close();
+            0u32
+        }
+        ClosedBy::Library => {
+            upward.close(3u32.into(), b"");
+            3
+        }
+    };
+    let reason = tokio::time::timeout(Duration::from_secs(5), downward.closed())
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the close did not arrive"));
+    let took = closing.elapsed();
+    println!("{what}: close of a client with a full window of {window} bytes seen after {took:?}");
+    match reason {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, code.into(), "{what}");
+        }
+        other => panic!("{what}: {other:?}"),
+    }
+    assert!(took < Duration::from_secs(1), "{what}: {took:?}");
 }
 
 /// The packet that closes a connection is not subject to congestion control (RFC 9002
@@ -1405,35 +1504,25 @@ async fn a_close_leaves_past_a_full_window() {
         CongestionControl::Bbr,
         CongestionControl::Brutal,
     ] {
-        let server = ProxyServer::start_with(|config| config.congestion = control).await;
-        let relay = DelayRelay::start(server.addr, Duration::from_millis(10)).await;
-        let config = server.client_config_via(relay.addr);
-        let config = match control {
-            CongestionControl::Brutal => brutal_client(config, 250_000, 0),
-            other => config.with_congestion(other),
-        };
-        let client = connected(config).await;
-        let (downward, upward) = (
-            server.connection(0).await,
-            client.connection().expect("connection"),
-        );
-        let _upload = Load::upload(&client).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        // From here on the client hears nothing; what it sends still arrives.
-        relay.cut(Dir::ToClient);
-        window_full(&upward).await;
-        let closing = Instant::now();
-        client.close();
-        let reason = tokio::time::timeout(Duration::from_secs(5), downward.closed())
-            .await
-            .unwrap_or_else(|_| panic!("{control}: the close did not arrive"));
-        let took = closing.elapsed();
-        println!("{control}: close of a client with a full window seen after {took:?}");
-        assert!(
-            matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
-            "{control}: {reason:?}"
-        );
-        assert!(took < Duration::from_secs(1), "{control}: {took:?}");
+        close_past_a_full_window(control, ClosedBy::Client).await;
+    }
+}
+
+/// A client's connection that was closed without `BudClient::close` tells the server
+/// as well. Here the test closes it with the library's own `close`. The library
+/// closes one by itself when a packet it received breaks the protocol, and a client
+/// treats that the same way: it lets the last packet of a connection out whatever
+/// closed it. No peer in these tests can be made to break the protocol, so that
+/// beginning is not shown here; what follows it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_s_connection_closed_by_the_library_tells_the_server() {
+    let _quiet = quiet().await;
+    for control in [
+        CongestionControl::Cubic,
+        CongestionControl::Bbr,
+        CongestionControl::Brutal,
+    ] {
+        close_past_a_full_window(control, ClosedBy::Library).await;
     }
 }
 
@@ -1463,17 +1552,19 @@ async fn closing_a_listener_reaches_clients_past_full_windows() {
         );
         assert_eq!(controller_kind(&downward), Some(control));
         let _download = Load::download(&client).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        under_way(&downward).await;
         // From here on the server hears nothing; what it sends still arrives.
         relay.cut(Dir::ToServer);
-        window_full(&downward).await;
+        let window = window_full(&what, &downward).await;
         let closing = Instant::now();
         server.listener.close(7u32.into(), b"shutdown");
         let reason = tokio::time::timeout(Duration::from_secs(5), upward.closed())
             .await
             .unwrap_or_else(|_| panic!("{what}: the close did not arrive"));
         let took = closing.elapsed();
-        println!("{what}: close of a server with a full window seen after {took:?}");
+        println!(
+            "{what}: close of a server with a full window of {window} bytes seen after {took:?}"
+        );
         match reason {
             quinn::ConnectionError::ApplicationClosed(close) => {
                 assert_eq!(close.error_code, 7u32.into(), "{what}");

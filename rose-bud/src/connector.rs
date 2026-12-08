@@ -506,8 +506,10 @@ impl BudConnection {
     ///
     /// `quinn::Connection::close` on [`BudConnection::connection`] does not send its
     /// packet while data waits behind a full window, and neither does dropping the
-    /// last handle of the connection: the server then keeps its end until its idle
-    /// timeout (section 12 of `PROTOCOL.md`).
+    /// last handle of the connection, nor quinn when it closes the connection over a
+    /// packet that broke the protocol: the server then keeps its end until its idle
+    /// timeout (section 12 of `PROTOCOL.md`). A `BudClient` watches its connection
+    /// and lets that packet out whatever closed it.
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         self.pass.close(&self.connection, error_code, reason);
     }

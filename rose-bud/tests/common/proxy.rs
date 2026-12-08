@@ -654,27 +654,37 @@ impl DelayRelay {
                 }
             }
         }));
-        // Writers deliver in order when the time has come.
-        tasks.push(tokio::spawn(async move {
-            while let Some((at, data)) = up_rx.recv().await {
-                tokio::time::sleep_until(at.into()).await;
-                let _ = back.send_to(&data, server).await;
+        // Writers deliver in order when the time has come, unless the direction was
+        // cut while the datagram was under way.
+        tasks.push(tokio::spawn({
+            let cut = cut[0].clone();
+            async move {
+                while let Some((at, data)) = up_rx.recv().await {
+                    tokio::time::sleep_until(at.into()).await;
+                    if !cut.load(Ordering::Relaxed) {
+                        let _ = back.send_to(&data, server).await;
+                    }
+                }
             }
         }));
-        tasks.push(tokio::spawn(async move {
-            while let Some((at, data)) = down_rx.recv().await {
-                tokio::time::sleep_until(at.into()).await;
-                let to = *client.lock().unwrap();
-                if let Some(to) = to {
-                    let _ = front.send_to(&data, to).await;
+        tasks.push(tokio::spawn({
+            let cut = cut[1].clone();
+            async move {
+                while let Some((at, data)) = down_rx.recv().await {
+                    tokio::time::sleep_until(at.into()).await;
+                    let to = *client.lock().unwrap();
+                    if let (Some(to), false) = (to, cut.load(Ordering::Relaxed)) {
+                        let _ = front.send_to(&data, to).await;
+                    }
                 }
             }
         }));
         Self { addr, cut, tasks }
     }
 
-    /// Drops every datagram of one direction from now on: the side that sends the
-    /// other way gets no acknowledgement any more, and hears nothing else either.
+    /// Drops every datagram of one direction from now on, those under way included:
+    /// the side that sends the other way gets no acknowledgement any more, and hears
+    /// nothing else either.
     pub fn cut(&self, dir: Dir) {
         let index = match dir {
             Dir::ToServer => 0,

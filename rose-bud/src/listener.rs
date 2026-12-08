@@ -811,9 +811,11 @@ impl BudListener {
     /// only serves the connections that are closing down.
     ///
     /// Every client is told, whatever the congestion window of its connection says.
-    /// That is not so for one connection closed by `quinn::Connection::close`, or by
-    /// dropping its last handle, while data waits behind a full window: its client
-    /// then keeps its end until its idle timeout (section 12 of `PROTOCOL.md`).
+    /// That is not so for one connection closed by `quinn::Connection::close`, by
+    /// quinn itself over a packet that broke the protocol, or by dropping its last
+    /// handle, while data waits behind a full window: its client is not told then,
+    /// and gives the connection up when it hears nothing (section 12 of
+    /// `PROTOCOL.md`).
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         // Order matters: first stop feeding quinn connection attempts, then close it.
         self.shared.closed.store(true, Ordering::Release);
@@ -1074,7 +1076,8 @@ async fn accept_loop(
         };
         match sender.try_send(incoming) {
             Ok(()) => {}
-            // Backlog full: dropping the value closes the connection.
+            // Backlog full: dropping the value closes the connection, which has
+            // nothing of the application's to send yet.
             Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => break,
         }

@@ -1036,14 +1036,33 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   which keeps its end until its idle timeout. Every controller here therefore reports
   a window without bound once its connection was closed through this implementation
   (`ClosePass` in `congestion.rs`): the connection a client closes or gives up
-  (`BudClient::close`, `BudConnection::close`), an attempt whose handshake timed out,
-  and every connection of a listener that is closed (`BudListener::close`, the
-  orderly shutdown of section 5.6). Not covered is one connection that is closed with the
-  library's own `close`, or by dropping its last handle: a server does that to a
-  connection whose handshake was not confirmed in time, and to nothing else. The
-  window is opened after the library has the connection as closed, so that nothing
-  but that packet leaves past it, and closing it a second time is what wakes the
-  library to send; `a_close_leaves_past_a_full_window` and
+  (`BudClient::close`, `BudConnection::close`, `BudConnecting::close`), an attempt
+  whose handshake timed out, and every connection of a listener that is closed
+  (`BudListener::close`, the orderly shutdown of section 5.6). A `BudClient` does the
+  same for a connection of its own that anything else closed, as soon as it learns of
+  it: the library's own `close`, or the library itself, which closes a connection
+  when a packet it received breaks the protocol or exceeds what the library keeps
+  (1024 gaps in the data of one stream, for one).
+
+  Not covered is one connection of a server, and one that is held without a
+  `BudClient` (`BudConnection`), when it is closed by the library's own `close`, by
+  the library itself, or by dropping its last handle. The window of a server's
+  connections is opened for all connections of a listener at once, so it cannot be
+  opened for one. A server closes one connection in two places: one whose handshake
+  was not confirmed in time, and one that it cannot hand out because the accept
+  backlog is full, which it drops. Where the close of a server's connection is held
+  back, a client learns of it by the server's silence (section 5.6), or by its idle
+  timeout when it sends nothing.
+
+  The window is opened after the library has the connection as closed, so that
+  nothing but that packet leaves past it. A listener closes its connections by a
+  message to each, so there a connection that is sending at that moment may let out
+  what is left of one turn of sending, under thirty datagrams, before it reads the
+  message. The library looks at the window again when it is woken: by closing a
+  second time where this implementation closed the connection, by setting a limit of
+  the connection where something else did (a second close would put its own reason in
+  the place of the one the connection has). `a_close_leaves_past_a_full_window`,
+  `a_client_s_connection_closed_by_the_library_tells_the_server` and
   `closing_a_listener_reaches_clients_past_full_windows` in
   `tests/proxy_congestion.rs` MUST be re-run for every library upgrade.
 

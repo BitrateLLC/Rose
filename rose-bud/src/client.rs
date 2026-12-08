@@ -514,6 +514,9 @@ impl Tunnel {
         tokio::spawn(async move {
             this.connection.closed().await;
             this.dead.store(true, Ordering::Release);
+            // Whatever closed it, quinn itself over a packet that broke the protocol
+            // included: its last packet is not held back by a full window.
+            this.pass.release(&this.connection);
             this.release_endpoint();
             this.report_lost(&shared_);
         });
@@ -1309,7 +1312,8 @@ impl BudClient {
         }
     }
 
-    /// The current outer connection, if one is open.
+    /// The current outer connection, if one is open. Closed with quinn's own
+    /// `close`, it tells the server like [`BudClient::close`] does, a moment later.
     pub fn connection(&self) -> Option<quinn::Connection> {
         self.inner.live().map(|tunnel| tunnel.connection.clone())
     }

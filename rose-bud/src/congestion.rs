@@ -1045,7 +1045,8 @@ impl Controller for Witnessed {
 /// The controllers of a connection, or of every connection of a listener, share one
 /// of these and report a window without bound once it is open. It is opened for
 /// connections that are closed already, which send that packet and nothing else,
-/// by closing through it ([`ClosePass::close`], [`ClosePass::close_endpoint`]).
+/// by closing through it ([`ClosePass::close`], [`ClosePass::close_endpoint`]), or
+/// for one that was closed some other way ([`ClosePass::release`]).
 #[derive(Default)]
 pub(crate) struct ClosePass {
     open: AtomicBool,
@@ -1094,6 +1095,26 @@ impl ClosePass {
         endpoint.close(error_code, reason);
         self.open.store(true, Ordering::Release);
         endpoint.close(error_code, reason);
+    }
+
+    /// Opens the pass for a `connection` that is closed already, by whatever closed
+    /// it, and does nothing for one that is not. A connection is closed without the
+    /// pass by quinn itself, which does that when a packet it received breaks the
+    /// protocol, and by whoever calls quinn's own `close`.
+    ///
+    /// The driver found the window full when the connection was closed, and nothing
+    /// is certain to wake it again: a packet from the peer does, or a stream that is
+    /// dropped, when there is one. Closing once more would, and would put
+    /// `LocallyClosed` in the place of the reason the connection has. Setting a limit
+    /// of the connection wakes it as well (quinn `connection.rs`,
+    /// `Connection::set_send_window`), and the limit on what a closed connection
+    /// keeps to send limits nothing: it takes nothing more.
+    pub(crate) fn release(&self, connection: &quinn::Connection) {
+        if connection.close_reason().is_none() {
+            return;
+        }
+        self.open.store(true, Ordering::Release);
+        connection.set_send_window(0);
     }
 
     fn is_open(&self) -> bool {
