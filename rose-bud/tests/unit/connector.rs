@@ -39,7 +39,7 @@ fn admit(admission: &ClientAdmission, datagram: &[u8]) -> bool {
     } else {
         Shape::Long
     };
-    admission.admit(shape, datagram, SERVER.parse().unwrap())
+    admission.passes(shape, datagram, SERVER.parse().unwrap())
 }
 
 #[test]
@@ -50,11 +50,11 @@ fn only_the_server_is_heard_and_only_while_the_connection_lives() {
     assert!(admit(&a, &initial));
     assert!(admit(&a, &short));
     for other in ["192.0.2.7:4434", "192.0.2.8:4433", "[2001:db8::7]:4433"] {
-        assert!(!a.admit(Shape::Long, &initial, other.parse().unwrap()));
-        assert!(!a.admit(Shape::Short, &short, other.parse().unwrap()));
+        assert!(!a.passes(Shape::Long, &initial, other.parse().unwrap()));
+        assert!(!a.passes(Shape::Short, &short, other.parse().unwrap()));
     }
     // The server's IPv4 address as a dual-stack socket reports it.
-    assert!(a.admit(
+    assert!(a.passes(
         Shape::Long,
         &initial,
         "[::ffff:192.0.2.7]:4433".parse().unwrap()

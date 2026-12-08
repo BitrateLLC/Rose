@@ -43,6 +43,7 @@ fn fixture_waiting(
         settings,
         cid: CidAuthenticator::random(),
         stand_in: Zeroizing::new(crypto::random_array()),
+        replies: None,
         counters: FilterCounters::default(),
         closed: AtomicBool::new(false),
     });
@@ -138,6 +139,7 @@ fn early_packet(dcid: &[u8; 16]) -> Vec<u8> {
 fn admit(f: &Fixture, datagram: &[u8]) -> bool {
     f.shared
         .admit(Shape::Long, datagram, REMOTE.parse().unwrap())
+        .passes()
 }
 
 #[test]
@@ -184,28 +186,53 @@ fn a_valid_first_flight_is_admitted_once() {
 
 /// What a reply table takes for a client without a connection: the first flight
 /// that was verified, from the address it was verified from, while its handshake
-/// runs.
+/// runs; and of the datagrams that carry it, each packet number once.
 #[test]
-fn a_verified_first_flight_begins_a_connection_from_its_address_only() {
+fn a_verified_first_flight_is_heard_from_its_address_once_per_packet_number() {
     let f = fixture();
     let remote: SocketAddr = REMOTE.parse().unwrap();
     let other: SocketAddr = "203.0.113.77:9".parse().unwrap();
     let dcid = crypto::random_array();
     let message = message1(&f, &f.user, clock(), 1, &payload(b"hello"));
-    let flight = first_flight(&f, &dcid, &message);
+    let numbered = |number: u32| datagram(&f, &dcid, number, crypto_frame(0, &message));
+    let admits = |datagram: &[u8], remote| f.shared.admit(Shape::Long, datagram, remote);
+    let (fresh, copy) = (
+        Admit::FirstFlight { fresh: true },
+        Admit::FirstFlight { fresh: false },
+    );
 
-    // Not before it was verified.
-    assert!(!f.shared.begins(Shape::Long, &flight, remote));
-    assert!(admit(&f, &flight));
-    assert!(f.shared.begins(Shape::Long, &flight, remote));
-    // The recorded datagram from elsewhere is not let through, and is no first flight.
-    assert!(!f.shared.admit(Shape::Long, &flight, other));
-    assert!(!f.shared.begins(Shape::Long, &flight, other));
-    assert_eq!(count(&f.shared.counters.replayed), 1);
-    // Neither is an Initial packet for another connection id, or a short packet.
+    assert_eq!(admits(&numbered(0), remote), fresh);
+    // The same datagram again passes on to quinn, which drops it as a duplicate, and
+    // says nothing new: anybody can send it again, to any port.
+    assert_eq!(admits(&numbered(0), remote), copy);
+    // QUIC sends the flight again under the next number, once.
+    assert_eq!(admits(&numbered(1), remote), fresh);
+    assert_eq!(admits(&numbered(1), remote), copy);
+    assert_eq!(admits(&numbered(0), remote), copy);
+    // Numbers may be left out, and what was left out stays a copy when it comes late.
+    assert_eq!(admits(&numbered(5), remote), fresh);
+    for late in [2, 3, 4, 5] {
+        assert_eq!(admits(&numbered(late), remote), copy, "{late}");
+    }
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+
+    // A recorded datagram from elsewhere is not let through, whatever its number.
+    assert_eq!(admits(&numbered(5), other), Admit::Drop);
+    assert_eq!(admits(&numbered(6), other), Admit::Drop);
+    assert_eq!(count(&f.shared.counters.replayed), 2);
+    // That did not use the number up for the address of the flight.
+    assert_eq!(admits(&numbered(6), remote), fresh);
+    // Neither is the message under another connection id a first flight.
     let unknown = first_flight(&f, &crypto::random_array(), &message);
-    assert!(!f.shared.begins(Shape::Long, &unknown, remote));
-    assert!(!f.shared.begins(Shape::Short, &flight, remote));
+    assert_eq!(admits(&unknown, remote), Admit::Drop);
+    // 0-RTT packets and everything else that passes is no first flight.
+    assert_eq!(admits(&early_packet(&dcid), remote), Admit::Accept);
+
+    // While the handshake runs the flight is still heard; not after it.
+    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid, Instant::now()).unwrap();
+    assert_eq!(admits(&numbered(7), remote), fresh);
+    f.shared.cache.finish(&ephemeral);
+    assert_eq!(admits(&numbered(8), remote), Admit::Drop);
 }
 
 /// Until its handshake is over, a first flight is heard at the address it was
@@ -223,7 +250,7 @@ fn nothing_of_a_first_flight_is_taken_from_another_address() {
     let flight = first_flight(&f, &dcid, &message);
     let again = datagram(&f, &dcid, 1, crypto_frame(0, &message));
     let early = early_packet(&dcid);
-    let admits = |datagram: &[u8], remote| f.shared.admit(Shape::Long, datagram, remote);
+    let admits = |datagram: &[u8], remote| f.shared.admit(Shape::Long, datagram, remote).passes();
 
     // A first flight with its 0-RTT packet behind it, in one datagram.
     let mut both = flight.clone();
@@ -278,7 +305,7 @@ async fn a_connection_is_known_at_the_address_that_lasted_and_the_current_one() 
     let socket = Arc::new(
         BudSocket::listening(
             sockets,
-            ReplyPorts::new(Duration::from_secs(60), 16),
+            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
             Mask::new(f.shared.deployment.mask_key()),
             f.shared.clone(),
             Arc::new(SocketCounters::default()),
@@ -297,6 +324,7 @@ async fn a_connection_is_known_at_the_address_that_lasted_and_the_current_one() 
         stable: first,
         current: first,
         known: true,
+        settled: false,
     };
     let known = |addresses: [SocketAddr; 4]| addresses.map(|address| replies.knows(address));
     assert_eq!(watch.follow(first), Follow::Same);
@@ -376,7 +404,7 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
     let socket = Arc::new(
         BudSocket::listening(
             sockets,
-            ReplyPorts::new(Duration::from_secs(60), 16),
+            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
             Mask::new(f.shared.deployment.mask_key()),
             f.shared.clone(),
             Arc::new(SocketCounters::default()),
@@ -386,12 +414,14 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
     let replies = socket.replies().unwrap();
     let at = |port: u16| SocketAddr::from(([198, 51, 100, 7], port));
     let (first, second) = (at(4000), at(4001));
+    // Four connections that began at the address and completed their handshakes.
     let mut others: Vec<_> = (0..4).map(|_| Arc::new(PathKick::default())).collect();
     for other in &others {
-        assert!(replies.claim(first, other));
+        other.confirm();
+        assert!(replies.claim_began(first, other));
     }
     let kick = Arc::new(PathKick::default());
-    let known = replies.claim(first, &kick);
+    let known = replies.claim_began(first, &kick);
     assert!(!known);
     let mut watch = PathWatch {
         kick: kick.clone(),
@@ -399,10 +429,16 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
         stable: first,
         current: first,
         known,
+        settled: false,
     };
     assert_eq!(watch.follow(first), Follow::Held);
-    replies.heard_at(first, 1, 1);
-    assert!(others.iter().all(|other| other.open()) && !kick.open());
+    // The address is theirs: a packet of this connection does not move its entry,
+    // and one of theirs kicks nobody but its own connection.
+    replies.heard_authenticated(first, 1, &kick, false);
+    assert_eq!((replies.get(first), replies.withheld()), (0, 1));
+    replies.heard_authenticated(first, 1, &others[0], false);
+    assert_eq!(replies.get(first), 1);
+    assert!(others[0].open() && !others[1].open() && !kick.open());
 
     // To another address and back, which is still not this connection's.
     assert_eq!(watch.follow(second), Follow::Moved);
@@ -414,10 +450,12 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
     // One of the others ended.
     others.pop();
     assert_eq!(watch.follow(first), Follow::Same);
-    drop(others);
     assert!(replies.knows(first));
-    replies.heard_at(first, 0, 2);
+    // It began here as well, so the address is as much its own as theirs.
+    replies.heard_authenticated(first, 0, &kick, false);
+    assert_eq!((replies.get(first), replies.withheld()), (0, 1));
     assert!(kick.open());
+    drop(others);
 
     // An address that lasted is the connection's own in any case.
     let mut others: Vec<_> = (0..4).map(|_| Arc::new(PathKick::default())).collect();
@@ -432,6 +470,7 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
         stable: third,
         current: third,
         known: replies.claim(third, &late),
+        settled: false,
     };
     assert_eq!(watch.follow(second), Follow::Moved);
     watch.settle();
@@ -454,7 +493,7 @@ async fn a_connection_that_lost_its_place_asks_again() {
     let socket = Arc::new(
         BudSocket::listening(
             sockets,
-            ReplyPorts::new(Duration::from_secs(60), 16),
+            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
             Mask::new(f.shared.deployment.mask_key()),
             f.shared.clone(),
             Arc::new(SocketCounters::default()),
@@ -478,6 +517,7 @@ async fn a_connection_that_lost_its_place_asks_again() {
             stable: first,
             current: first,
             known,
+            settled: false,
         }
     };
     // The client's connection, and three that somebody began with its address and
@@ -495,6 +535,7 @@ async fn a_connection_that_lost_its_place_asks_again() {
         stable: tried,
         current: tried,
         known: false,
+        settled: false,
     };
     elsewhere.kick.confirm();
     assert_eq!(elsewhere.follow(tried), Follow::Same);
@@ -534,7 +575,7 @@ async fn a_completed_handshake_asks_for_its_place_by_itself() {
         .collect();
     let socket = BudSocket::listening(
         sockets,
-        ReplyPorts::new(Duration::from_secs(60), 16),
+        Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
         Mask::new(f.shared.deployment.mask_key()),
         f.shared.clone(),
         Arc::new(SocketCounters::default()),
@@ -560,7 +601,8 @@ async fn a_completed_handshake_asks_for_its_place_by_itself() {
     assert!(client.confirmed());
     assert_eq!(places(&client), 1);
     assert_eq!(begun.iter().map(places).sum::<usize>(), 3);
-    replies.heard_at(remote, 1, 1);
+    replies.heard_authenticated(remote, 1, &client, false);
+    assert_eq!(replies.get(remote), 1);
     assert!(client.open());
 }
 
@@ -823,9 +865,9 @@ fn later_packets_need_an_issued_connection_id() {
     let mut short = vec![0x40];
     short.extend_from_slice(&issued);
     short.extend_from_slice(&[0u8; 40]);
-    assert!(f.shared.admit(Shape::Short, &short, remote));
+    assert!(f.shared.admit(Shape::Short, &short, remote).passes());
     short[1..9].copy_from_slice(&made_up);
-    assert!(!f.shared.admit(Shape::Short, &short, remote));
+    assert!(!f.shared.admit(Shape::Short, &short, remote).passes());
 
     // Initial and Handshake packets after the first flight.
     for first in [0xc0u8, 0xe0] {
@@ -955,6 +997,7 @@ fn every_packet_of_a_datagram_is_checked() {
     assert!(
         !f.shared
             .admit(Shape::Short, &unfixed, REMOTE.parse().unwrap())
+            .passes()
     );
     assert!(!admit(&f, &joined(&unfixed)));
     // The same holds behind a 1-RTT packet's long-header company in third place.
@@ -1107,6 +1150,7 @@ fn session_state_machine() {
             client_hello: b"client hello".to_vec(),
             timestamp: clock(),
             outcome: outcome.clone(),
+            hop: None,
         });
         assert!(
             client_config
@@ -1340,6 +1384,7 @@ fn session_without_zero_rtt() {
         client_hello: Vec::new(),
         timestamp: clock(),
         outcome: outcome.clone(),
+        hop: None,
     })
     .start_session(BUD_VERSION, "bud", &local_params())
     .unwrap();
@@ -1409,6 +1454,7 @@ impl Handshaken {
             client_hello: b"client hello".to_vec(),
             timestamp: clock(),
             outcome: outcome.clone(),
+            hop: None,
         })
         .session(BUD_VERSION, &local_params())
         .unwrap();
@@ -1714,6 +1760,7 @@ fn a_client_refuses_settings_that_are_too_long() {
             client_hello: Vec::new(),
             timestamp: clock(),
             outcome: outcome.clone(),
+            hop: None,
         })
         .session(BUD_VERSION, &local_params())
         .unwrap();
@@ -1769,6 +1816,7 @@ fn message_two_has_room_for_the_largest_settings() {
         client_hello: vec![3u8; MAX_CLIENT_HELLO],
         timestamp: clock(),
         outcome: outcome.clone(),
+        hop: None,
     })
     .session(BUD_VERSION, &local_params())
     .unwrap();
@@ -1815,6 +1863,7 @@ fn admit_at(f: &Fixture, datagram: &[u8], now: Instant, wall: Option<u32>) -> bo
     let header = LongHeader::parse(datagram).unwrap();
     f.shared
         .admit_first_flight_at(datagram, &header, REMOTE.parse().unwrap(), now, wall)
+        .passes()
 }
 
 /// A clock that gives no time (it is set before 1970) lets nobody in: there is no
@@ -2094,5 +2143,5 @@ fn a_closed_listener_admits_no_initial_packets() {
         &f,
         &long_header(0xe0, BUD_VERSION, &issued, &[], false)
     ));
-    assert!(f.shared.admit(Shape::Short, &short, remote));
+    assert!(f.shared.admit(Shape::Short, &short, remote).passes());
 }

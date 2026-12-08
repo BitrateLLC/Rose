@@ -90,6 +90,7 @@
 //! # }
 //! ```
 
+mod arrival;
 pub mod bbr;
 mod budget;
 mod cid;

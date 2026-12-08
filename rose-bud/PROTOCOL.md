@@ -597,9 +597,39 @@ set works with a server that has one (it uses one of the ports).
 Server:
 
 * Sections 8 and 8.1 apply to every port. A connection is not bound to a port.
-* A server MUST send each datagram for a client address from the port on which it last
-  received a datagram from that address that passed section 8, and MUST accept the
-  datagrams of a connection on any of its ports at any time.
+* A server MUST accept the datagrams of a connection on any of its ports at any time,
+  and MUST send each datagram for a client address from the port on which it last
+  **heard** that address. It has heard an address on a port when a datagram from
+  that address arrived there and
+  (a) one of its packets was a Handshake or 1-RTT packet that the keys of a
+  connection opened, and whose packet number was above every packet number those
+  keys had opened before in the same packet number space, through all key updates
+  (the **new** packets; a Handshake packet is new only until the first 1-RTT packet
+  of its connection was opened); or
+  (b) it was a first flight that passed section 8.1, for the first time or again
+  under an Initial packet number above every number it came under before.
+  That a datagram passed section 8 says nothing: that takes no key (section 10). No
+  other Initial packet counts, and no 0-RTT packet. When datagrams with the same
+  packet arrive on several ports before the packet was opened, the port of the first
+  one counts.
+* A packet under (a) says which connection it belongs to and not where it came from:
+  the addresses of a datagram are not under any key. So a server MUST NOT take such
+  a packet for hearing an address when another connection, whose handshake
+  completed, has a better claim to that address than the packet's own connection.
+  The claims of a connection, best first: the address its first flight came from;
+  an address QUIC has had its client at for 30 seconds; an address QUIC has its
+  client at now; none. Equal claims do not exclude each other. The one exception: a
+  Handshake packet that arrived from the address of its connection's first flight
+  is heard whatever lives there, since only somebody who received message 2 at that
+  address can have made it.
+* A first flight under (b) has an address that nothing verified. Where a connection
+  whose handshake completed is known at that address, a server MUST NOT change the
+  port of the address for the flight. It SHOULD then send the packets with a long
+  header for that address, and no others, from the port of the flight for a short
+  time (this implementation: until the end of the next second; a connection whose
+  handshake completed sends no such packets), so that a client that began again from
+  the same address gets its answer; the Handshake packet that follows is heard
+  under (a).
 
 Client:
 
@@ -612,8 +642,7 @@ Client:
   time drawn uniformly between 24 and 36 seconds, drawn anew for every change).
 * A client SHOULD leave its current port
   (a) when at least 3 datagrams were sent to it, at least 2 seconds passed since the
-  third, and no datagram from that port was accepted in between (the **datagram
-  rule**); and
+  third, and the port did not **answer** in between (the **datagram rule**); and
   (b) when frames that must be acknowledged were sent and no packet was newly
   acknowledged for 2 seconds (the **acknowledgement rule**).
   (This implementation looks every 100 ms at how many such frames were sent and how
@@ -622,6 +651,9 @@ Client:
   acknowledgement and the look that finds it start no count of their own, since the
   two numbers do not say whether that acknowledgement covered them; if it did not,
   the count starts with their first retransmission, one probe timeout later.)
+  A port has answered when a datagram from it carried a Handshake or 1-RTT packet
+  that the client's keys opened and that was new, as defined for the server above.
+  A datagram that only passed section 8.2 is no answer: that takes no key either.
   Datagrams accepted from other ports of the set are processed, but do not count for
   (a). Rule (a) notices a port that is blocked in both directions, or towards the
   client. Rule (b) notices one that is blocked towards the server only: what the
@@ -655,14 +687,15 @@ So both sides send at once, past the congestion window:
 
 * A client that leaves a port under rule (b) SHOULD send a probe (section 15.2) to the
   new port right away.
-* A server that receives a datagram of a connection on another port than the one it
-  last heard that client on SHOULD at once send what it has to send (acknowledgements
-  included), and a probe after it. The acknowledgement of that probe is what tells a
-  server with nothing left to send that its last packets were lost.
+* A server that hears the client of a connection on another port than before, by a
+  packet of that connection, SHOULD at once send what that connection has to send
+  (acknowledgements included), and a probe after it. The acknowledgement of that
+  probe is what tells a server with nothing left to send that its last packets were
+  lost. No other connection is touched, and a first flight makes nobody send.
 
 Each of the two is bounded to a few datagrams (this implementation: 2 beyond what is
-in flight, at most once in 250 ms per connection), since a change of the server's reply
-port can be forced from outside (section 10).
+in flight, at most once in 250 ms per connection), since somebody on the path can
+still force a change of the server's reply port (section 10).
 
 ## 9. Replay protection
 
@@ -774,37 +807,83 @@ than the amplification limit of section 8 allows.
   the server already processed gets nothing. Behind a symmetric address mapping or a
   redirect rule, every change of port of a client with a port set (section 8.3) is
   such a migration.
-* **Port sets: the reply port can be moved.** A short-header datagram passes section 8
-  on every port when its connection id carries a valid check value, and every user of
-  the deployment holds such ids and the mask key. A user who can send datagrams with
-  another client's source address can therefore make the server answer that client
-  from another port of the set, until the client's next datagram; reading the path is
-  not needed. No key is needed either by somebody who reads the path: a recorded
-  datagram of the client, sent again unchanged to another port of the set with the
-  client's source address, passes section 8 as well (the mask does not cover the
-  port, and the connection only finds the duplicate after the reply port was noted).
-  The same holds in the other direction for the datagram rule of section 8.3: a
-  recorded datagram of the server, sent again with the source port the client
-  currently uses, counts as an answer from that port, so somebody who blocks a port
-  and can also send with the server's address can keep a client on it for as long as
-  the acknowledgement rule does not apply (a client that sends nothing that must be
-  acknowledged). A recording is not even needed: a client checks no key before a
-  datagram reaches QUIC, so of made-up datagrams with that source address and port
-  about one in four counts (those that unmask to a short header with the fixed bit).
-  The acknowledgement rule itself rests on authenticated packets and cannot be fooled
-  this way. Binding the note of the reply port, and the datagram rule, to packets
-  that decrypted and were new is not part of this version. A client behind an address
-  mapping that only admits ports it sent to then hears nothing until it sends again:
-  its next acknowledgement, the probe of section 15.2 after a second or so, or its
-  keep-alive. Each such move also makes the server send two datagrams past its
-  congestion window, at most every 250 ms.
-* **Port sets: the table of reply ports can be filled.** The same recorded datagram
-  passes section 8 with any source address written on it, and each such address on a
-  port other than the first takes an entry in the server's table of reply ports. A
-  full table makes room, and the entries it gives up must not be those of clients:
-  a quiet client that lost its entry is answered from the first port until it sends
-  again. The address of a connected client can be written on a datagram like any
-  other, so nothing such a datagram shows may cost another client its entry. A
+* **Port sets: what moves the reply port, and what no longer does.** A short-header
+  datagram passes section 8 on every port when its connection id carries a valid
+  check value, and every user of the deployment holds such ids and the mask key;
+  a client checks no key at all before a datagram reaches QUIC, so that of made-up
+  datagrams about one in four passes section 8.2 (those that unmask to a short
+  header with the fixed bit). Were the reply port of a server, or the datagram rule
+  of a client, to follow the datagrams that pass, anybody who can write a source
+  address on a datagram could move the one and hold off the other. Section 8.3
+  therefore binds both to packets that were opened and were new. That excludes:
+  - made-up datagrams, and whatever else no key of a connection opens;
+  - a recorded datagram sent again, to another port or with the address of the port
+    a client uses: its packet opens a second time (the library looks for a duplicate
+    only after it decrypted, which is why the endpoints count packet numbers
+    themselves), and its number is not new;
+  - a datagram that was held back while later ones went through, and sent on
+    afterwards: its packet opens for the first time, with a number below theirs;
+  - what somebody makes who has the server public key and nothing else: Initial
+    packets, which do not count apart from a verified first flight, and a copy of an
+    earlier datagram of such a flight, which comes under a number that is not new;
+  - 0-RTT packets, which a server that lost its table of first flights accepts a
+    second time (section 9);
+  - a user of the server who writes another client's address on packets of his own
+    connection. They open under his keys and are new. The server's QUIC library
+    takes them for a change of address and tries the address, so that his connection
+    is known there; the claims of section 8.3 put the connection that began at an
+    address before one that stayed there, and that one before one that is only
+    tried. He does not get to "began there": the handshake of a first flight
+    completes only for somebody who receives message 2 at its address. He gets to
+    "stayed there" only by keeping the library at the address for 30 seconds, which
+    it leaves three probe timeouts after each of his packets unless something
+    answers from there;
+  - a first flight of such a user with another client's address on it: it moves
+    nothing where a connection whose handshake completed is known, and only the
+    packets that answer the flight leave from its port.
+  The table of reply ports is written for such packets only, so that datagrams that
+  merely pass section 8 no longer cost a write to it.
+
+  What is left:
+  - *Somebody on the path who gets a datagram before its receiver does.* A datagram
+    that has not arrived yet, taken out and delivered to another port of the
+    server, or a copy sent ahead of it, carries a packet that opens and is new: the
+    server answers the client from that port until the client's next new packet
+    arrives on its own. The same in the other direction: a new datagram of the
+    server delivered with another source port of the set counts as the answer of
+    that port, or not as the answer of the port it left from. The ports of a
+    datagram cannot be put under the packet's key without giving up redirect rules
+    and address mappings between client and server, which change them; this is
+    QUIC's migration exception (above) on the scale of a port. Each such move makes
+    the server send two datagrams past its congestion window, at most every 250 ms,
+    and a client behind an address mapping that only admits ports it sent to hears
+    nothing until it sends again: its next acknowledgement, the probe of section
+    15.2 after a second or so, or its keep-alive.
+  - *A user of the server, for addresses that are nobody's.* On packets of his own
+    connection he can write addresses at which no connection whose handshake
+    completed has a better claim than his own. Each takes an entry in the table of
+    reply ports (bounded as described next). That includes an address a client
+    moved to less than 30 seconds ago, where that client's connection is only tried
+    like his own, and the address of a client whose handshake still runs: a first
+    flight of his with that address on it has the server answer the client's flight
+    from another port, until the client's Handshake packet or its next
+    retransmission arrives.
+  - *Floods.* Where a datagram arrived is kept until its packet was opened, in a
+    table of fixed size (this implementation: 16 384 notes on a server, 1024 on a
+    client, placed by a keyed hash, four to a bucket). Datagrams that pass section 8
+    and that no key opens can push a note out before its packet was opened: the
+    change of port is then heard one datagram later. Such a note lapses after 2
+    seconds, and costs a short lock on one sixty-fourth of the table.
+  The acknowledgement rule rests on authenticated packets as before.
+* **Port sets: the table of reply ports can be filled.** A user of the server can
+  write any source address on the packets of a connection of his own and on first
+  flights of his own, and each such address on a port other than the first takes an
+  entry in the server's table of reply ports (nobody without a user's key can: see
+  above). A full table makes room, and the entries it gives up must not be those of
+  clients: a quiet client that lost its entry is answered from the first port until
+  it sends again. The address of a connected client can be written on a datagram
+  like any other, so nothing such a datagram shows may cost another client its
+  entry. A
   server SHOULD therefore never give up the entry of an address at which it knows a
   connection for the entry of another address, and SHOULD bound only the entries
   of addresses without a connection. (This implementation does both: a full table
@@ -838,25 +917,27 @@ than the amplification limit of section 8 allows.
   until that connection's handshake completed. Somebody with a user's key can do
   more: complete handshakes from an address of his own and then write the
   client's address on datagrams of those connections, which the library takes
-  for a change of address and tries; a connection whose handshake completed is
-  not displaced, and the library gives the address up only three probe timeouts
-  later, a time the sender stretches with the `max_ack_delay` he declares (past
-  the 30 seconds after which the address counts as his connection's own). Four
-  such connections keep a new connection of the client from being known at that
-  address for as long as their owner goes on. What that costs is bounded all the
-  same: it takes a connection that begins at the very address and port of the
-  places taken, or moves there; that connection is not answered at once when its
-  client changes port
-  and has what QUIC does about a path that stopped answering, while the entry
-  of its address is kept and a connection the table knew before is not touched.
+  for a change of address and tries; the library gives the address up only three
+  probe timeouts later, a time the sender stretches with the `max_ack_delay` he
+  declares (past the 30 seconds after which the address counts as one his
+  connection stayed at). A connection whose first flight came from the address
+  takes the place of one of those all the same, so that they hold no place against
+  a connection that begins there. Four of them do keep a connection that *moves* to
+  that address from being known there, for as long as their owner goes on. What
+  that costs is bounded: it takes a connection that moves to the very address and
+  port of the places taken; its packets still move the port of that address, since
+  the claims of the four are no better than its own, while the table does not keep
+  the entry of the address for it and does not follow it further; and a connection
+  the table knew before is not touched.
   When the connected clients fill the table by
   themselves, entries of addresses without a connection still go by sixteenths,
   although the address that asked gets none. The first datagram from a new
   address of a client arrives before the library has seen it: when the table is full of connected clients it gets no
   entry, and the library's first answer to the new address leaves from the first
-  port; the second datagram gets the entry. A flood of made-up addresses below
-  the table's size costs a write to the table for each new address, which the
-  senders of all connections wait for.)
+  port; the second datagram gets the entry. Made-up addresses below the table's
+  size cost a write to the table for each new address, which the senders of all
+  connections wait for; each takes a new packet that opened under a user's keys,
+  or a verified first flight.)
 * **Port sets: what an observer can do.** A change of port is visible: the same client
   address continues an established exchange with a new port of the same server without
   a handshake-sized datagram, and all ports a client uses are linked by its unchanged
@@ -899,6 +980,8 @@ than the amplification limit of section 8 allows.
 | port set: scheduled change | every 24 to 36 s (default) |
 | port set: a dead port is passed over for | 600 s |
 | port set: ports a server listens on | at most 1024 (this implementation) |
+| port set: an arrival waits for its packet to be decrypted | 2 s on a server; 16 384 at a time on a server, 1024 on a client (this implementation) |
+| port set: a first flight at the address of a connected client is answered from its own port for | 2 s (this implementation) |
 
 Labels, all ASCII: `Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s`, `bud prologue`, `bud 0rtt`,
 `bud hs c`, `bud hs s`, `bud app c`, `bud app s`, `bud exp`, `bud fin c`, `bud fin s`,
@@ -1110,7 +1193,22 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   (up to ten with segmentation offload); `Controller::on_end_acks` carries the bytes
   in flight, and the wrapper follows them from there with what `on_sent` and
   `on_congestion_event` report, so that the window of (4) closes inside a call. The
-  server keeps, per client address, the socket it last heard from
+  server keeps, per client address, the socket it last heard from in the sense of
+  section 8.3. The library decrypts a packet in the task of its connection and
+  hands nothing along with the bytes, so the socket leaves a note of where a
+  datagram arrived under the last 16 bytes of each of its Handshake and 1-RTT
+  packets (the authentication tag, which removing the header protection does not
+  touch), and the receive keys of those two packet number spaces, also the ones
+  `next_1rtt_keys` makes, take the note out when a packet opened. They count packet
+  numbers themselves: the library looks for a duplicate after it decrypted
+  (`Connection::handle_packet`). Nearly every datagram leaves no note: a server
+  asks for one only when the address is not known on that socket already or was
+  not heard there in this second, a client only while its current port has not
+  answered since it last sent. A listener on one port and a client without a port
+  set build none of this. (6) `Incoming::accept_with` makes the connection's
+  session, and only then reads the first packet: the handle through which a
+  connection is told of a change of port is left with the first flight before it.
+  The table of reply ports holds
   (65 536 entries by default; when the table is full a sixteenth of it makes room,
   the entries heard longest ago among the addresses without a connection; the
   entry of a connected client is not given up, and a connected client or a verified

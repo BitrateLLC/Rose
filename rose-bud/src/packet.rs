@@ -4,8 +4,11 @@
 //! XOR packet number, header as associated data, AES-ECB or ChaCha20 header mask); only the
 //! key schedule differs.
 
+use crate::congestion::PathKick;
 use crate::crypto::{self, HASH_LEN, TAG_LEN};
+use crate::hop::HopShared;
 use crate::keys::Deployment;
+use crate::socket::ReplyPorts;
 use aes::Aes128;
 use aes::cipher::{BlockCipherEncrypt, KeyInit as BlockKeyInit};
 use aes_gcm::Aes128Gcm;
@@ -17,8 +20,9 @@ use chacha20::{ChaChaCore, R20};
 use chacha20poly1305::ChaCha20Poly1305;
 use quinn::crypto::{CryptoError, HeaderKey, KeyPair, Keys, PacketKey};
 use quinn_proto::Side;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use zeroize::Zeroize;
 
 const LABEL_KEY: &[u8] = b"bud key";
@@ -459,6 +463,156 @@ pub(crate) fn handshake_keys(
     keys
 }
 
+/// Who is told where a datagram arrived once a packet of it was authenticated: the
+/// hopping state of a client with a port set, or the reply table of a server on
+/// several ports together with the handle of the packet's connection.
+#[derive(Clone)]
+pub(crate) enum Binding {
+    Client(Arc<HopShared>),
+    Server {
+        replies: Arc<ReplyPorts>,
+        kick: Arc<PathKick>,
+        /// The address the first flight of the connection came from.
+        began: SocketAddr,
+    },
+}
+
+impl Binding {
+    /// A packet with the authentication tag `tag` was decrypted; see
+    /// [`BoundKey::decrypt`] on `fresh`. `handshake`: it was a Handshake packet.
+    fn authenticated(&self, tag: &[u8; TAG_LEN], fresh: bool, handshake: bool) {
+        match self {
+            Self::Client(hop) => hop.authenticated(tag, fresh),
+            Self::Server {
+                replies,
+                kick,
+                began,
+            } => replies.authenticated(tag, fresh, kick, handshake.then_some(*began)),
+        }
+    }
+}
+
+/// The receive keys of one connection that tell a [`Binding`] of what they
+/// authenticate: the one of the Handshake space and every one of the 1-RTT space,
+/// through all key updates. A connection of a client without a port set, or of a
+/// server on one port, has none of this and the plain keys.
+pub(crate) struct Bound {
+    binding: Binding,
+    /// One more than the highest packet number authenticated in the 1-RTT space,
+    /// whatever the key phase; 0: none yet.
+    data_next: Arc<AtomicU64>,
+}
+
+impl Bound {
+    pub(crate) fn new(binding: Binding) -> Self {
+        Self {
+            binding,
+            data_next: Arc::default(),
+        }
+    }
+
+    /// The receive key of the Handshake space for `secret`; `seen` as for
+    /// [`handshake_keys`].
+    pub(crate) fn handshake_key(
+        &self,
+        cipher: BudCipher,
+        secret: &[u8; HASH_LEN],
+        seen: Arc<AtomicBool>,
+    ) -> Box<dyn PacketKey> {
+        Box::new(BoundKey {
+            inner: BudPacketKey::new(cipher, secret),
+            seen: Some(seen),
+            next: Arc::default(),
+            later: Some(self.data_next.clone()),
+            binding: self.binding.clone(),
+        })
+    }
+
+    /// A receive key of the 1-RTT space for `secret`.
+    pub(crate) fn data_key(
+        &self,
+        cipher: BudCipher,
+        secret: &[u8; HASH_LEN],
+    ) -> Box<dyn PacketKey> {
+        Box::new(BoundKey {
+            inner: BudPacketKey::new(cipher, secret),
+            seen: None,
+            next: self.data_next.clone(),
+            later: None,
+            binding: self.binding.clone(),
+        })
+    }
+}
+
+/// A receive key that tells a [`Binding`] of every packet it authenticates.
+struct BoundKey {
+    inner: BudPacketKey,
+    /// Handshake key: set by the first packet, as [`WitnessKey`] does.
+    seen: Option<Arc<AtomicBool>>,
+    /// One more than the highest packet number this key's packet number space has
+    /// authenticated; 0: none yet. Shared by the keys of the space.
+    next: Arc<AtomicU64>,
+    /// Handshake key: `next` of the 1-RTT space.
+    later: Option<Arc<AtomicU64>>,
+    binding: Binding,
+}
+
+impl PacketKey for BoundKey {
+    fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+        self.inner.encrypt(packet, buf, header_len);
+    }
+
+    /// Nothing is touched before the packet opened: a packet that fails leaves no
+    /// trace here, whoever sent it.
+    ///
+    /// What opened is *fresh* when its number is above every number this packet
+    /// number space authenticated before. quinn-proto 0.11.19 decrypts first and
+    /// looks for a duplicate after (`Connection::handle_packet`), so a recorded
+    /// packet that is sent again opens here a second time; and a packet that was
+    /// held back while later ones went through opens for the first time with a
+    /// number below theirs. Neither says where the peer is now. A Handshake
+    /// packet says it only until the first 1-RTT packet did: what was sent before
+    /// must not undo what was sent after.
+    fn decrypt(
+        &self,
+        packet: u64,
+        header: &[u8],
+        payload: &mut BytesMut,
+    ) -> Result<(), CryptoError> {
+        // The tag as it arrived: the header protection that was taken off before
+        // changed the first byte and the packet number, which lie at least twenty
+        // bytes before the end, and opening the packet cuts the tag off.
+        let tag = payload.last_chunk::<TAG_LEN>().copied();
+        self.inner.decrypt(packet, header, payload)?;
+        if let Some(seen) = &self.seen {
+            seen.store(true, Ordering::Release);
+        }
+        let above = packet.saturating_add(1);
+        let fresh = self.next.fetch_max(above, Ordering::Relaxed) < above
+            && self
+                .later
+                .as_ref()
+                .is_none_or(|later| later.load(Ordering::Relaxed) == 0);
+        if let Some(tag) = tag {
+            self.binding
+                .authenticated(&tag, fresh, self.later.is_some());
+        }
+        Ok(())
+    }
+
+    fn tag_len(&self) -> usize {
+        self.inner.tag_len()
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        self.inner.confidentiality_limit()
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.inner.integrity_limit()
+    }
+}
+
 /// Packet keys only, as needed for 1-RTT key updates.
 pub(crate) fn packet_keys(
     cipher: BudCipher,
@@ -521,14 +675,17 @@ pub(crate) fn initial_keys(deployment: &Deployment, dst_cid: &[u8], side: Side) 
 /// Removes header protection from, and decrypts, a client Initial packet held in `packet`
 /// (exactly one QUIC packet, starting at its first byte).
 ///
-/// `pn_offset` is the offset of the packet number field. On success returns the range of
-/// the decrypted frames within `packet`.
+/// `pn_offset` is the offset of the packet number field. On success returns the packet
+/// number and the range of the decrypted frames within `packet`. The number is the
+/// one the packet was sealed under: the bytes of its field, which is all of it for
+/// the first packets of a connection, and a sender who left bytes out made a packet
+/// that does not open here.
 pub(crate) fn open_client_initial(
     deployment: &Deployment,
     dst_cid: &[u8],
     packet: &mut [u8],
     pn_offset: usize,
-) -> Option<std::ops::Range<usize>> {
+) -> Option<(u64, std::ops::Range<usize>)> {
     if packet.len() < pn_offset + 4 + HP_SAMPLE_LEN {
         return None;
     }
@@ -548,7 +705,7 @@ pub(crate) fn open_client_initial(
     let packet_key = BudPacketKey::new(INITIAL_CIPHER, &client_secret);
     let (header, body) = packet.split_at_mut(header_len);
     let plain_len = packet_key.open(number, header, body).ok()?;
-    Some(header_len..header_len + plain_len)
+    Some((number, header_len..header_len + plain_len))
 }
 
 #[cfg(test)]

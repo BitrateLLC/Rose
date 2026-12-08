@@ -11,10 +11,11 @@
 use crate::config::{BUD_VERSION, MAX_SERVER_SETTINGS, zero_rtt_parameters};
 use crate::crypto::{self, HASH_LEN};
 use crate::flight::Flight;
+use crate::hop::HopShared;
 use crate::keys::{Deployment, ServerPublicKey, UserKey};
 use crate::listener::ServerShared;
 use crate::noise::{self, ClientHandshake, FINISH_LEN, TrafficSecrets};
-use crate::packet::{self, BudCipher, Level};
+use crate::packet::{self, Binding, Bound, BudCipher, Level};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use quinn::crypto::{
@@ -120,6 +121,9 @@ pub(crate) struct ClientCrypto {
     /// The `ts` of message 1: the clock when the attempt began.
     pub(crate) timestamp: u32,
     pub(crate) outcome: Arc<ClientOutcome>,
+    /// The hopping state of a client with a port set: it is told of every packet
+    /// from the server that was authenticated (section 8.3 of `PROTOCOL.md`).
+    pub(crate) hop: Option<Arc<HopShared>>,
 }
 
 impl qcrypto::ClientConfig for ClientCrypto {
@@ -169,6 +173,7 @@ impl ClientCrypto {
             exporter: None,
             next_secrets: None,
             handshake_seen: Arc::new(AtomicBool::new(false)),
+            bound: self.hop.clone().map(|hop| Bound::new(Binding::Client(hop))),
             peer_finish: None,
             finish_received: Vec::new(),
             peer_finished: false,
@@ -240,6 +245,8 @@ impl ServerCrypto {
             exporter: None,
             next_secrets: None,
             handshake_seen: Arc::new(AtomicBool::new(false)),
+            // Known once the flight of the connection is (`server_accept`).
+            bound: None,
             peer_finish: None,
             finish_received: Vec::new(),
             peer_finished: false,
@@ -254,6 +261,18 @@ impl ServerCrypto {
                 flight: None,
             },
         }
+    }
+}
+
+/// The secret of what the peer of `side` sends.
+fn remote_secret<'a>(
+    side: Side,
+    client: &'a [u8; HASH_LEN],
+    server: &'a [u8; HASH_LEN],
+) -> &'a [u8; HASH_LEN] {
+    match side {
+        Side::Client => server,
+        Side::Server => client,
     }
 }
 
@@ -309,6 +328,10 @@ pub(crate) struct BudSession {
     /// CRYPTO byte after the handshake message is Initial-level data, which anyone holding
     /// the server public key can forge.
     handshake_seen: Arc<AtomicBool>,
+    /// Who the receive keys of the Handshake and 1-RTT spaces tell of what they
+    /// authenticate: a client with a port set, a server on several ports. `None`
+    /// for everybody else, whose keys are the plain ones.
+    bound: Option<Bound>,
     /// The finish tag the peer has to send. Gone once it was compared.
     peer_finish: Option<[u8; FINISH_LEN]>,
     /// What arrived of the peer's finish tag so far (CRYPTO data may arrive in pieces).
@@ -380,6 +403,20 @@ impl BudSession {
         self.cipher = shared_flight.cipher;
         // The accept loop reads this flag to tell a live client from a replay.
         self.handshake_seen = shared_flight.confirmed_flag();
+        // On several ports: the accept loop left the connection's handle with the
+        // flight before it had quinn make this session (`Incoming::accept_with`
+        // calls `start_session`, and the first packet is read after that).
+        self.bound = shared
+            .replies
+            .as_ref()
+            .zip(shared_flight.kick())
+            .map(|(replies, kick)| {
+                Bound::new(Binding::Server {
+                    replies: replies.clone(),
+                    kick: kick.clone(),
+                    began: shared_flight.remote,
+                })
+            });
         self.peer_params = Some(verified.transport_parameters);
         self.peer_payload = shared_flight.client_hello.clone();
         self.zero_rtt = shared.accept_zero_rtt;
@@ -582,13 +619,25 @@ impl Session for BudSession {
                 }
                 let secrets = self.secrets.as_ref()?;
                 self.stage = Stage::DataKeys;
-                Some(packet::handshake_keys(
+                let mut keys = packet::handshake_keys(
                     self.cipher,
                     self.side,
                     &secrets.handshake_client,
                     &secrets.handshake_server,
                     self.handshake_seen.clone(),
-                ))
+                );
+                if let Some(bound) = &self.bound {
+                    keys.packet.remote = bound.handshake_key(
+                        self.cipher,
+                        remote_secret(
+                            self.side,
+                            &secrets.handshake_client,
+                            &secrets.handshake_server,
+                        ),
+                        self.handshake_seen.clone(),
+                    );
+                }
+                Some(keys)
             }
             Stage::DataKeys => {
                 // The client finishes only after the server did. The server treats the
@@ -610,20 +659,32 @@ impl Session for BudSession {
                     packet::next_secret(&secrets.app_server),
                 ));
                 self.exporter = Some(secrets.exporter);
-                Some(packet::keys(
+                let mut keys = packet::keys(
                     self.cipher,
                     self.side,
                     Level::Short,
                     &secrets.app_client,
                     &secrets.app_server,
-                ))
+                );
+                if let Some(bound) = &self.bound {
+                    keys.packet.remote = bound.data_key(
+                        self.cipher,
+                        remote_secret(self.side, &secrets.app_client, &secrets.app_server),
+                    );
+                }
+                Some(keys)
             }
         }
     }
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
         let (client, server) = self.next_secrets.as_mut()?;
-        let keys = packet::packet_keys(self.cipher, self.side, client, server);
+        let mut keys = packet::packet_keys(self.cipher, self.side, client, server);
+        if let Some(bound) = &self.bound {
+            // Every key phase: a key update must not end what the keys before it
+            // told.
+            keys.remote = bound.data_key(self.cipher, remote_secret(self.side, client, server));
+        }
         let (next_client, next_server) = (packet::next_secret(client), packet::next_secret(server));
         client.zeroize();
         server.zeroize();

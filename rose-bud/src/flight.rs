@@ -3,6 +3,7 @@
 //! message 1), the handshake session (which continues from the verified state) and the
 //! accept loop (which learns who connected).
 
+use crate::congestion::PathKick;
 use crate::crypto;
 use crate::listener::BudUser;
 use crate::noise::{self, ServerHandshake};
@@ -11,7 +12,7 @@ use quinn_proto::transport_parameters::TransportParameters;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Length of the destination connection id a client must choose for its first Initial.
@@ -46,6 +47,11 @@ pub(crate) struct Flight {
     /// connection can be lost between the two, after a Handshake packet that carried
     /// something else or a wrong tag.
     completed: AtomicBool,
+    /// On a listener with several ports: what the connection of this flight is
+    /// kicked through when its client is heard on another port. The accept loop
+    /// leaves it here before the connection's session is made, for the keys of
+    /// that session (`crate::packet`).
+    kick: OnceLock<Arc<PathKick>>,
 }
 
 impl Flight {
@@ -62,7 +68,18 @@ impl Flight {
             remote,
             confirmed: Arc::new(AtomicBool::new(false)),
             completed: AtomicBool::new(false),
+            kick: OnceLock::new(),
         }
+    }
+
+    /// Leaves the handle of the flight's connection; the first one stays.
+    pub(crate) fn set_kick(&self, kick: Arc<PathKick>) {
+        let _ = self.kick.set(kick);
+    }
+
+    /// The handle of the flight's connection, on a listener with several ports.
+    pub(crate) fn kick(&self) -> Option<&Arc<PathKick>> {
+        self.kick.get()
     }
 
     /// The flag behind [`Flight::is_confirmed`], for the key that sets it.
@@ -105,6 +122,8 @@ pub(crate) struct Record<'a> {
     pub(crate) message: &'a [u8],
     /// Its `ts`.
     pub(crate) timestamp: u32,
+    /// The number of the Initial packet that carried it.
+    pub(crate) number: u64,
     pub(crate) flight: Arc<Flight>,
     pub(crate) verified: Box<Verified>,
 }
@@ -129,6 +148,10 @@ struct Entry {
     timestamp: u32,
     /// `H(message 1)`: what QUIC sends again is the same message, byte for byte.
     message_hash: [u8; crypto::HASH_LEN],
+    /// One more than the highest number of an Initial packet that carried the
+    /// flight so far. QUIC sends a flight again under a new number; the same number
+    /// again is the same datagram again, which anybody can send.
+    initial_next: u64,
     /// Present until the entry is [`FlightState::Finished`].
     flight: Option<Arc<Flight>>,
     verified: Option<Box<Verified>>,
@@ -236,8 +259,10 @@ pub(crate) enum Seen {
     /// Never seen: continue with full verification.
     New,
     /// QUIC's own retransmission of a flight whose handshake is still running, from
-    /// the address the flight was verified from.
-    Retransmission,
+    /// the address the flight was verified from. `fresh`: under a packet number
+    /// above every one the flight came under before, which a copy of an earlier
+    /// datagram of it does not have.
+    Retransmission { fresh: bool },
     /// A replay (different connection id, another address, another message under the
     /// same key, or the handshake is over).
     Replay,
@@ -259,18 +284,20 @@ impl ReplayCache {
     }
 
     /// Classifies a first-flight datagram by its ephemeral key, its connection id, the
-    /// address it came from and `message`, the message 1 it carries.
+    /// address it came from, `message`, the message 1 it carries, and `number`, the
+    /// packet number it came under (which is noted for a retransmission).
     pub(crate) fn check(
         &self,
         ephemeral: &[u8; 32],
         dcid: &[u8; INITIAL_DCID_LEN],
         remote: SocketAddr,
         message: &[u8],
+        number: u64,
         now: Instant,
     ) -> Seen {
         let mut inner = self.lock();
         inner.settle(now);
-        match inner.by_ephemeral.get(ephemeral) {
+        match inner.by_ephemeral.get_mut(ephemeral) {
             None => Seen::New,
             // The message is compared as well: the fields before it are all readable
             // by whoever holds the server public key, who could send them with
@@ -280,7 +307,11 @@ impl ReplayCache {
                     && entry.begun_by(remote)
                     && crypto::ct_eq(&crypto::hash(&[message]), &entry.message_hash) =>
             {
-                Seen::Retransmission
+                let fresh = number >= entry.initial_next;
+                if fresh {
+                    entry.initial_next = number.saturating_add(1);
+                }
+                Seen::Retransmission { fresh }
             }
             Some(_) => Seen::Replay,
         }
@@ -312,6 +343,7 @@ impl ReplayCache {
                 recorded: now,
                 timestamp: record.timestamp,
                 message_hash: crypto::hash(&[record.message]),
+                initial_next: record.number.saturating_add(1),
                 flight: Some(record.flight),
                 verified: Some(record.verified),
             },

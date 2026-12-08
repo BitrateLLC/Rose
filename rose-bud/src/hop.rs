@@ -7,8 +7,8 @@
 //! answering:
 //!
 //! * the *datagram rule*, kept here: at least three datagrams were sent to the current
-//!   port, some time passed since the third, and nothing was accepted from that port in
-//!   between;
+//!   port, some time passed since the third, and no datagram from that port carried a
+//!   packet that was authenticated and new in between;
 //! * the *acknowledgement rule*, kept by the tunnel (`crate::client`): frames that must
 //!   be acknowledged were sent and no packet was newly acknowledged for that time. The
 //!   tunnel asks for the change through [`HopShared::request_leave`].
@@ -16,7 +16,9 @@
 //! A change takes effect with the next datagram, so the first datagram on the new port
 //! is what tells the server.
 
+use crate::arrival::ArrivalTable;
 use crate::congestion::PathKick;
+use crate::crypto::TAG_LEN;
 use crate::ports::PortSet;
 use crate::session::ClientOutcome;
 use std::net::{IpAddr, SocketAddr};
@@ -149,7 +151,12 @@ impl HopMemory {
     }
 }
 
-/// What the receive path and the tunnel touch; no lock.
+/// The table of a client's arrivals: 16 shards of 16 buckets, 1024 notes.
+const ARRIVAL_SHARDS: usize = 16;
+const ARRIVAL_BUCKETS: usize = 16;
+
+/// What the receive path and the tunnel touch; no lock but the short ones of
+/// `arrivals`.
 pub(crate) struct HopShared {
     /// The address quinn connected to.
     canonical: SocketAddr,
@@ -157,9 +164,13 @@ pub(crate) struct HopShared {
     ip: IpAddr,
     ports: PortSet,
     current: AtomicU16,
-    /// Port + 1 of the last accepted datagram that came from the then-current port;
-    /// 0: none since the send path looked.
+    /// Port + 1 of the last datagram from the then-current port of which a packet was
+    /// authenticated and new (see [`HopShared::authenticated`]); 0: none since the
+    /// send path looked.
     answered: AtomicU32,
+    /// The port each datagram came from that may still be the answer of the current
+    /// port, under the authentication tags of its packets.
+    arrivals: ArrivalTable<u16>,
     /// The number of changes so far.
     generation: AtomicU64,
     /// Generation + 1 of the port the tunnel wants left; 0: none.
@@ -187,11 +198,55 @@ impl HopShared {
             .then_some(remote.port())
     }
 
-    /// A datagram from server port `port` was accepted.
+    /// The port datagrams go to.
+    pub(crate) fn current(&self) -> u16 {
+        self.current.load(Ordering::Relaxed)
+    }
+
+    /// Whether `port` has answered since the send path looked.
+    pub(crate) fn answered(&self, port: u16) -> bool {
+        self.answered.load(Ordering::Relaxed) == u32::from(port) + 1
+    }
+
+    /// A datagram from server port `port` passed the socket's filter, and one of
+    /// its packets has the authentication tag `tag`. That counts for nothing yet
+    /// (the filter of a client asks for no key); it is noted for the moment the
+    /// packet is decrypted. Only the first arrival of a tag is noted.
+    pub(crate) fn arrived(&self, tag: &[u8; TAG_LEN], port: u16) {
+        self.arrivals.insert(tag, port, 0);
+    }
+
+    /// A packet with the authentication tag `tag` was decrypted. `fresh` says that
+    /// its number was above every number authenticated before in its packet number
+    /// space: only then is it an answer, and not a datagram of the server that
+    /// somebody recorded and sends again. The note of its arrival is taken out
+    /// either way.
+    pub(crate) fn authenticated(&self, tag: &[u8; TAG_LEN], fresh: bool) {
+        let current = self.current();
+        if self.answered(current) {
+            // Nothing to learn until the send path looked.
+            return;
+        }
+        // The note is taken out whatever the packet was: it is read once.
+        if let Some(port) = self.arrivals.take(tag)
+            && fresh
+        {
+            self.accepted_from(port);
+        }
+    }
+
+    /// A datagram from server port `port` carried a packet that was authenticated
+    /// and new.
     pub(crate) fn accepted_from(&self, port: u16) {
         if port == self.current.load(Ordering::Relaxed) {
             self.answered.store(u32::from(port) + 1, Ordering::Relaxed);
         }
+    }
+
+    /// Notes of arrivals that wait for their packets.
+    #[cfg(test)]
+    pub(crate) fn arrivals_pending(&self) -> usize {
+        self.arrivals.pending()
     }
 
     /// How many ports the set has.
@@ -297,6 +352,7 @@ impl Hop {
             ports: config.ports.clone(),
             current: AtomicU16::new(first),
             answered: AtomicU32::new(0),
+            arrivals: ArrivalTable::new(ARRIVAL_SHARDS, ARRIVAL_BUCKETS, 0),
             generation: AtomicU64::new(0),
             leave: AtomicU64::new(0),
             acked: AtomicU64::new(0),

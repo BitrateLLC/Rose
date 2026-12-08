@@ -62,6 +62,7 @@ fn record<'a>(sample: &'a Sample, verified: Box<Verified>) -> Record<'a> {
         dcid: sample.dcid,
         message: &sample.message,
         timestamp: TS,
+        number: 0,
         flight: sample.flight.clone(),
         verified,
     }
@@ -81,15 +82,26 @@ fn insert(cache: &ReplayCache, start: Instant, now: Instant) -> Option<Sample> {
     insert_at(cache, now, Some(wall))
 }
 
+/// What the cache says to the flight of `sample` when it comes again under the
+/// packet number it was recorded under.
 fn check(cache: &ReplayCache, sample: &Sample, now: Instant) -> Seen {
+    check_numbered(cache, sample, 0, now)
+}
+
+/// The same under packet number `number`.
+fn check_numbered(cache: &ReplayCache, sample: &Sample, number: u64, now: Instant) -> Seen {
     cache.check(
         &sample.ephemeral,
         &sample.dcid,
         sample.flight.remote,
         &sample.message,
+        number,
         now,
     )
 }
+
+/// A flight that comes again under the number it came under before: a copy.
+const AGAIN: Seen = Seen::Retransmission { fresh: false };
 
 #[test]
 fn life_of_an_entry() {
@@ -110,8 +122,8 @@ fn life_of_an_entry() {
     assert_eq!(cache.pending(), 1);
     // Pending: QUIC's own retransmissions pass, the same handshake message under another
     // connection id or from another address is a replay.
-    assert_eq!(check(&cache, &s, now), Seen::Retransmission);
-    let seen = |dcid, remote| cache.check(&s.ephemeral, dcid, remote, &s.message, now);
+    assert_eq!(check(&cache, &s, now), AGAIN);
+    let seen = |dcid, remote| cache.check(&s.ephemeral, dcid, remote, &s.message, 0, now);
     assert_eq!(seen(&other_dcid, remote), Seen::Replay);
     assert_eq!(seen(&s.dcid, elsewhere), Seen::Replay);
     assert!(cache.begun_by(&s.dcid, remote, now));
@@ -129,12 +141,12 @@ fn life_of_an_entry() {
     drop(flight);
     assert_eq!(cache.pending(), 0);
     assert!(cache.begin_accept(&s.dcid, now).is_none());
-    assert_eq!(check(&cache, &s, now), Seen::Retransmission);
+    assert_eq!(check(&cache, &s, now), AGAIN);
     assert_eq!(seen(&s.dcid, elsewhere), Seen::Replay);
     assert!(cache.begun_by(&s.dcid, remote, now));
     // A handshake that runs is not held to the time a flight may wait.
     let later = now + PENDING_LIFETIME * 4;
-    assert_eq!(check(&cache, &s, later), Seen::Retransmission);
+    assert_eq!(check(&cache, &s, later), AGAIN);
     assert!(cache.begun_by(&s.dcid, remote, later));
 
     // The verified state is handed out once.
@@ -196,7 +208,7 @@ fn duplicates_are_refused() {
     assert_eq!(cache.len(), 1);
     assert_eq!(cache.pending(), 1);
     assert_eq!(
-        cache.check(&c.ephemeral, &a.dcid, c.flight.remote, &c.message, now),
+        cache.check(&c.ephemeral, &a.dcid, c.flight.remote, &c.message, 0, now),
         Seen::New
     );
     assert!(!cache.begun_by(&b.dcid, b.flight.remote, now));
@@ -209,9 +221,10 @@ fn a_retransmission_carries_the_same_message() {
     let cache = ReplayCache::new(16, 16);
     let now = Instant::now();
     let s = insert(&cache, now, now).unwrap();
-    assert_eq!(check(&cache, &s, now), Seen::Retransmission);
+    assert_eq!(check(&cache, &s, now), AGAIN);
 
-    let seen = |message: &[u8]| cache.check(&s.ephemeral, &s.dcid, s.flight.remote, message, now);
+    let seen =
+        |message: &[u8]| cache.check(&s.ephemeral, &s.dcid, s.flight.remote, message, 0, now);
     let mut changed = s.message.clone();
     *changed.last_mut().unwrap() ^= 1;
     assert_eq!(seen(&changed), Seen::Replay);
@@ -220,7 +233,7 @@ fn a_retransmission_carries_the_same_message() {
     assert_eq!(seen(&changed), Seen::Replay);
     assert_eq!(seen(&s.message[..s.message.len() - 1]), Seen::Replay);
     assert_eq!(seen(&[]), Seen::Replay);
-    assert_eq!(seen(&s.message), Seen::Retransmission);
+    assert_eq!(seen(&s.message), AGAIN);
 }
 
 #[test]
@@ -237,7 +250,7 @@ fn capacity_and_expiry() {
     // Full: nothing is evicted early, new flights are turned away.
     assert!(insert(&cache, start, at(250)).is_none());
     assert_eq!(cache.len(), 3);
-    assert_eq!(check(&cache, &first, at(250)), Seen::Retransmission);
+    assert_eq!(check(&cache, &first, at(250)), AGAIN);
 
     // Just before the first entry's lifetime ends it still counts.
     let almost = start + ENTRY_LIFETIME - Duration::from_millis(1);
@@ -248,7 +261,7 @@ fn capacity_and_expiry() {
     assert_eq!(cache.len(), 3);
     assert_eq!(check(&cache, &first, end), Seen::New);
     assert!(!cache.begun_by(&first.dcid, first.flight.remote, end));
-    assert_eq!(check(&cache, &second, end), Seen::Retransmission);
+    assert_eq!(check(&cache, &second, end), AGAIN);
 
     // Much later everything old is gone at once, and the freed connection ids with it.
     let later = start + ENTRY_LIFETIME * 3;
@@ -279,7 +292,7 @@ fn a_flight_that_is_not_accepted_in_time_is_over() {
     assert_eq!(Arc::strong_count(&s.flight), 2);
 
     let almost = start + PENDING_LIFETIME - Duration::from_millis(1);
-    assert_eq!(check(&cache, &s, almost), Seen::Retransmission);
+    assert_eq!(check(&cache, &s, almost), AGAIN);
     assert!(cache.begun_by(&s.dcid, remote, almost));
     assert_eq!(cache.pending(), 1);
 
@@ -322,7 +335,7 @@ fn a_flight_that_is_not_accepted_in_time_is_over() {
         .unwrap();
     let late = begun + PENDING_LIFETIME + Duration::from_secs(1);
     assert_eq!(check(&cache, &waiting, late), Seen::Replay);
-    assert_eq!(check(&cache, &accepted, late), Seen::Retransmission);
+    assert_eq!(check(&cache, &accepted, late), AGAIN);
     assert!(cache.take_verified(&accepted.ephemeral).is_some());
 }
 
@@ -357,10 +370,10 @@ fn no_more_flights_wait_than_the_bound() {
         assert_eq!(check(&cache, over, end), Seen::Replay);
     }
     for waiting in [&e, &f] {
-        assert_eq!(check(&cache, waiting, end), Seen::Retransmission);
+        assert_eq!(check(&cache, waiting, end), AGAIN);
     }
     // The handshake that was accepted is still the one it was.
-    assert_eq!(check(&cache, &a, end), Seen::Retransmission);
+    assert_eq!(check(&cache, &a, end), AGAIN);
 
     // A cache without a place for a waiting flight records nothing.
     let none = ReplayCache::new(100, 0);

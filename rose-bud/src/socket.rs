@@ -5,7 +5,9 @@
 //! coalescing (GRO) and the don't-fragment setting that path MTU discovery needs all stay
 //! in effect: the mask never changes a datagram's length.
 
+use crate::arrival::{ArrivalTable, each_tag};
 use crate::congestion::PathKick;
+use crate::crypto::TAG_LEN;
 use crate::hop::{Hop, HopShared, random_below};
 use crate::mask::{Mask, Shape};
 use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
@@ -15,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -23,18 +25,33 @@ use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
 
+/// What an [`Admission`] says about a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admit {
+    /// Dropped without a trace.
+    Drop,
+    /// Passed on to quinn.
+    Accept,
+    /// Passed on to quinn, and it begins a connection whose first flight this side
+    /// verified from the datagram's address: the one kind of datagram from an
+    /// address without a connection that is known to come from a client. `fresh`:
+    /// the flight for the first time, or again under a packet number above every
+    /// one it came under before. A copy of an earlier datagram of the flight is
+    /// passed on as well (quinn drops it as a duplicate) but says nothing new.
+    FirstFlight { fresh: bool },
+}
+
+impl Admit {
+    /// Whether quinn gets to see the datagram.
+    pub(crate) fn passes(self) -> bool {
+        self != Self::Drop
+    }
+}
+
 /// Decides which received datagrams quinn gets to see.
 pub(crate) trait Admission: Send + Sync + 'static {
-    /// `datagram` is already unmasked. Returning `false` drops it without a trace.
-    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool;
-
-    /// Whether a datagram from `remote` that was just admitted begins a connection
-    /// whose first flight this side verified from that address: the one kind of
-    /// datagram from an address without a connection that is known to come from a
-    /// client.
-    fn begins(&self, _shape: Shape, _datagram: &[u8], _remote: SocketAddr) -> bool {
-        false
-    }
+    /// `datagram` is already unmasked.
+    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> Admit;
 }
 
 /// Datagram counters of one socket.
@@ -273,19 +290,42 @@ impl Wake for PortWaker {
 /// For each client address of a server with several sockets, the socket it was last
 /// heard on. Entries exist only for sockets other than the first.
 ///
-/// A datagram gets an entry by passing the socket's filter, which needs no key: a
-/// recorded datagram passes it from any source address somebody writes on it. So
-/// the entry of an address at which a connection is known is never given up for
-/// another address: a full table gives up entries of addresses without a
-/// connection only, and an address with a connection or with a verified first
-/// flight gets its entry also when nothing can go for it. The size of the table
-/// bounds the entries of addresses without a connection; the others are two per
-/// connection at most (the address that lasted and the one after it) and those
-/// of the first flights of a moment ago. For an address without a connection a
-/// full table is searched at most once per second unless a whole share of it can
-/// go, so that made-up addresses cost no search each.
+/// *Heard* means that a packet of the datagram was authenticated and new: a
+/// Handshake or 1-RTT packet that the keys of a connection opened and whose number
+/// was above every one before it, or a first flight that passed section 8.1 of
+/// `PROTOCOL.md` for the first time or under a new packet number. A datagram that
+/// only passed the socket's filter, which needs no key, writes nothing here: the
+/// socket notes where it arrived (`arrivals`), and the key that opens its packet
+/// reads the note ([`ReplyPorts::authenticated`]). And a packet of one connection
+/// does not move the entry of an address that is another connection's
+/// ([`ReplyPorts::may_move`]): whoever has a user's key can write any source
+/// address on the packets of a connection of his own.
+///
+/// Such a user can still take entries for addresses at which no connection is
+/// known. So the entry of an address at which a connection is known is never
+/// given up for another address: a full table gives up entries of addresses
+/// without a connection only, and an address with a connection or with a
+/// verified first flight gets its entry also when nothing can go for it. The size
+/// of the table bounds the entries of addresses without a connection; the others
+/// are two per connection at most (the address that lasted and the one after it)
+/// and those of the first flights of a moment ago. For an address without a
+/// connection a full table is searched at most once per second unless a whole
+/// share of it can go, so that made-up addresses cost no search each.
 pub(crate) struct ReplyPorts {
     map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
+    /// Where the datagrams arrived whose packets may still move an entry: the
+    /// socket and the address, under the authentication tags of those packets.
+    arrivals: ArrivalTable<(u16, SocketAddr)>,
+    /// The second `arrivals` was last looked through for notes nobody read.
+    arrivals_swept: AtomicU32,
+    /// The sockets of first flights from addresses whose entry is not theirs to
+    /// move; see [`ReplyPorts::heard_first_flight`].
+    flights: Mutex<Flights>,
+    /// The size of `flights`, so that nobody locks an empty table.
+    flights_len: AtomicUsize,
+    /// Packets that were authenticated and new, and did not move the entry of
+    /// their address because it is another connection's.
+    withheld: AtomicU64,
     /// The connections to tell when their client is heard on another socket: for
     /// each address the connections known there, [`PATHS_PER_ADDRESS`] at most.
     paths: Mutex<Paths>,
@@ -353,12 +393,78 @@ const PATHS_MIN_SWEEP: usize = 1024;
 /// handshake did not when all places are taken.
 const PATHS_PER_ADDRESS: usize = 4;
 
-type Paths = HashMap<SocketAddr, Vec<Weak<PathKick>>>;
+/// How a connection came to an address, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Claim {
+    /// quinn has the connection's client there now. It changes to an address before
+    /// it has verified it, for one packet with that source address written on it.
+    Tried,
+    /// quinn had the client there for long enough to have verified the address, or
+    /// to have gone back (`PATH_LOOKS` of `crate::server`). A sender who goes on
+    /// writing the address on his packets gets there as well.
+    Stayed,
+    /// The first flight of the connection came from there. Its handshake completes
+    /// for somebody who receives at that address and for nobody else: message 2
+    /// goes there, and without it there are no keys.
+    Began,
+}
+
+/// A connection the table knows at an address.
+struct Known {
+    kick: Weak<PathKick>,
+    claim: Claim,
+}
+
+impl Known {
+    fn is(&self, kick: &Arc<PathKick>) -> bool {
+        std::ptr::eq(self.kick.as_ptr(), Arc::as_ptr(kick))
+    }
+
+    fn lives(&self) -> bool {
+        self.kick.strong_count() > 0
+    }
+
+    /// Whether the connection lives and its handshake completed.
+    fn confirmed(&self) -> bool {
+        self.kick.upgrade().is_some_and(|kick| kick.confirmed())
+    }
+}
+
+type Paths = HashMap<SocketAddr, Vec<Known>>;
+
+/// The sockets of the first flights of a moment ago that came from addresses at
+/// which a connection whose handshake completed is known.
+#[derive(Default)]
+struct Flights {
+    /// For each such address the socket and the second from which the entry no
+    /// longer counts.
+    ports: HashMap<SocketAddr, (u16, u32)>,
+    /// The second in which entries that no longer count were last taken out.
+    purged: u32,
+}
+
+/// The table of a server's arrivals: 64 shards of 64 buckets, 16 384 notes, made
+/// once (about 800 kB).
+const ARRIVAL_SHARDS: usize = 64;
+const ARRIVAL_BUCKETS: usize = 64;
+
+/// A note of an arrival is given up when its packet was not decrypted within this
+/// many seconds: it was not one any key of this server opens.
+const ARRIVAL_SECONDS: u32 = 2;
 
 impl ReplyPorts {
     pub(crate) fn new(ttl: Duration, capacity: usize) -> Self {
         Self {
             map: RwLock::new(HashMap::new()),
+            arrivals: ArrivalTable::new(
+                ARRIVAL_SHARDS,
+                ARRIVAL_BUCKETS,
+                (0, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)),
+            ),
+            arrivals_swept: AtomicU32::new(0),
+            flights: Mutex::default(),
+            flights_len: AtomicUsize::new(0),
+            withheld: AtomicU64::new(0),
             paths: Mutex::new(HashMap::new()),
             paths_sweep_at: AtomicUsize::new(PATHS_MIN_SWEEP),
             ttl: ttl.as_secs().min(u64::from(u32::MAX)) as u32,
@@ -393,10 +499,9 @@ impl ReplyPorts {
             .map_or(0, |entry| usize::from(entry.index.load(Ordering::Relaxed)))
     }
 
-    /// The client of the connection that `kick` belongs to is at `remote`: has
-    /// `kick` given whenever a client at that address is heard on another socket
-    /// than before, for as long as somebody else holds `kick`. Returns whether the
-    /// table knows the connection there now.
+    /// quinn has the client of the connection that `kick` belongs to at `remote`
+    /// now: has the table know the connection there ([`Claim::Tried`]), for as
+    /// long as somebody else holds `kick`. Returns whether it does.
     ///
     /// Several connections can be known at one address, and none of them costs
     /// another its place when it ends: a connection that begins where another one
@@ -407,24 +512,32 @@ impl ReplyPorts {
     /// When [`PATHS_PER_ADDRESS`] others live at the address, the connection is
     /// not known there, and it is worth asking again.
     pub(crate) fn claim(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
-        self.place(remote, kick, false)
+        self.place(remote, kick, Claim::Tried)
     }
 
-    /// [`ReplyPorts::claim`] for the address the client has shown to be at: that
-    /// of its first flight, or one that lasted. When all places there are taken, a
-    /// connection whose handshake completed takes the place of one whose
-    /// handshake did not, which is told so that it asks again. An address quinn
-    /// only tries for a connection takes nobody's place: anybody on the path can
-    /// make quinn try one.
-    pub(crate) fn claim_shown(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
-        self.place(remote, kick, true)
+    /// [`ReplyPorts::claim`] for the address the connection's first flight came
+    /// from ([`Claim::Began`]). When all places there are taken, a connection
+    /// whose handshake completed takes the place of one whose handshake did not,
+    /// or else of one that did not begin there; the one that goes is told so that
+    /// it asks again.
+    pub(crate) fn claim_began(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
+        self.place(remote, kick, Claim::Began)
     }
 
-    fn place(&self, remote: SocketAddr, kick: &Arc<PathKick>, shown: bool) -> bool {
+    /// [`ReplyPorts::claim`] for an address that lasted ([`Claim::Stayed`]). When
+    /// all places there are taken, a connection whose handshake completed takes
+    /// the place of one whose handshake did not. An address quinn only tries for
+    /// a connection takes nobody's place: anybody on the path can make quinn try
+    /// one.
+    pub(crate) fn claim_stayed(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
+        self.place(remote, kick, Claim::Stayed)
+    }
+
+    fn place(&self, remote: SocketAddr, kick: &Arc<PathKick>, claim: Claim) -> bool {
         let mut paths = self.paths.lock().unwrap();
         if paths.len() >= self.paths_sweep_at.load(Ordering::Relaxed) {
             paths.retain(|_, known| {
-                known.retain(|kick| kick.strong_count() > 0);
+                known.retain(Known::lives);
                 !known.is_empty()
             });
             // Twice what is left: a table that stays near one size is not swept for
@@ -433,28 +546,35 @@ impl ReplyPorts {
                 .store((paths.len() * 2).max(PATHS_MIN_SWEEP), Ordering::Relaxed);
         }
         let known = paths.entry(Self::key(remote)).or_default();
-        known.retain(|kick| kick.strong_count() > 0);
-        if known
-            .iter()
-            .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
-        {
+        known.retain(Known::lives);
+        if let Some(own) = known.iter_mut().find(|known| known.is(kick)) {
+            // A connection that began at an address began there for good.
+            own.claim = own.claim.max(claim);
             return true;
         }
         if known.len() >= PATHS_PER_ADDRESS {
-            if !shown || !kick.confirmed() {
+            if claim == Claim::Tried || !kick.confirmed() {
                 return false;
             }
-            let unconfirmed = known
+            let gone = known
                 .iter()
-                .position(|known| known.upgrade().is_none_or(|known| !known.confirmed()));
-            let Some(unconfirmed) = unconfirmed else {
+                .position(|known| !known.confirmed())
+                .or_else(|| {
+                    (claim == Claim::Began)
+                        .then(|| known.iter().position(|known| known.claim < Claim::Began))
+                        .flatten()
+                });
+            let Some(gone) = gone else {
                 return false;
             };
-            if let Some(gone) = known.swap_remove(unconfirmed).upgrade() {
+            if let Some(gone) = known.swap_remove(gone).kick.upgrade() {
                 gone.path_changed();
             }
         }
-        known.push(Arc::downgrade(kick));
+        known.push(Known {
+            kick: Arc::downgrade(kick),
+            claim,
+        });
         true
     }
 
@@ -464,44 +584,260 @@ impl ReplyPorts {
         let remote = Self::key(remote);
         let mut paths = self.paths.lock().unwrap();
         if let Some(known) = paths.get_mut(&remote) {
-            known.retain(|known| !std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)));
+            known.retain(|known| !known.is(kick));
             if known.is_empty() {
                 paths.remove(&remote);
             }
         }
     }
 
-    /// A client at `key` changed socket: every connection known there is kicked.
-    fn moved(&self, key: SocketAddr) {
+    /// Whether a packet of the connection that `kick` belongs to may move the entry
+    /// of `key`: unless the address is more another connection's than its own.
+    ///
+    /// A packet that opened under a connection's keys says who sent it, and not
+    /// from where: the source address is not under the keys (it could not be, with
+    /// address mappings on the path), and a user of the server writes what he
+    /// likes on the packets of his own connection. quinn takes such a packet for a
+    /// change of address and tries the address, whereupon the table knows the
+    /// connection there ([`Claim::Tried`]), and after half a minute of such
+    /// packets as one that stayed ([`Claim::Stayed`]). So every claim is weighed
+    /// against those of the other connections whose handshakes completed and that
+    /// are known at the address: the packet moves the entry when none of them has
+    /// a better claim than its own connection. An address at which a connection
+    /// began is that connection's against everybody who came later, and one at
+    /// which a connection stayed against everybody who only tried it. Where
+    /// nobody is known, or only connections that tried, the first packet of a
+    /// connection from a new address (a new address mapping, or a new mapping for
+    /// every port) moves the entry before quinn has heard of the address at all.
+    fn may_move(&self, key: &SocketAddr, kick: &Arc<PathKick>) -> bool {
         let mut paths = self.paths.lock().unwrap();
-        if let Some(known) = paths.get_mut(&key) {
-            known.retain(|kick| match kick.upgrade() {
-                Some(kick) => {
-                    kick.kick();
-                    true
-                }
-                None => false,
-            });
-            if known.is_empty() {
-                paths.remove(&key);
+        let Some(known) = paths.get_mut(key) else {
+            return true;
+        };
+        // Connections that ended are forgotten with the next move at their address.
+        known.retain(Known::lives);
+        let (mut own, mut others) = (Claim::Tried, Claim::Tried);
+        for known in known.iter() {
+            if known.is(kick) {
+                own = known.claim;
+            } else if known.confirmed() {
+                others = others.max(known.claim);
             }
+        }
+        if known.is_empty() {
+            paths.remove(key);
+        }
+        own >= others
+    }
+
+    /// The stamp to note the arrival of a datagram from `remote` on socket `index`
+    /// with, or `None` when the arrival would change nothing whatever its packets
+    /// turn out to be: the address is heard on the first socket and has no entry,
+    /// or it has the entry of this socket and was heard there in this second.
+    /// That is nearly every datagram, and it costs what the old note of every
+    /// datagram cost: one look into the table under the lock readers share.
+    pub(crate) fn needs_arrival(&self, remote: SocketAddr, index: usize) -> Option<u16> {
+        let key = Self::key(remote);
+        let now = self.now();
+        self.expire_arrivals(now);
+        let known = match self.map.read().unwrap().get(&key) {
+            None => index == 0,
+            Some(entry) => {
+                usize::from(entry.index.load(Ordering::Relaxed)) == index
+                    && entry.seen.load(Ordering::Relaxed) == now
+            }
+        };
+        // A first flight that waits for its Handshake packet is not known yet.
+        (!known || self.flight_at(&key, now).is_some()).then_some(now as u16)
+    }
+
+    /// A datagram from `remote` passed the filter on socket `index`, and one of its
+    /// packets has the authentication tag `tag`; `stamp` is what
+    /// [`ReplyPorts::needs_arrival`] gave. Only the first arrival of a tag is
+    /// noted.
+    pub(crate) fn arrived(
+        &self,
+        tag: &[u8; TAG_LEN],
+        index: usize,
+        remote: SocketAddr,
+        stamp: u16,
+    ) {
+        self.arrivals
+            .insert(tag, (index as u16, Self::key(remote)), stamp);
+    }
+
+    /// Gives up the notes of arrivals whose packets nobody decrypted: datagrams
+    /// that passed the filter and were nobody's, which anybody can send. Without
+    /// this one of them would have every packet of every connection look into
+    /// the table for good.
+    fn expire_arrivals(&self, now: u32) {
+        if self.arrivals.pending() == 0 {
+            return;
+        }
+        let swept = self.arrivals_swept.load(Ordering::Relaxed);
+        if now.wrapping_sub(swept) >= ARRIVAL_SECONDS
+            && self
+                .arrivals_swept
+                .compare_exchange(swept, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.arrivals.expire(now as u16, ARRIVAL_SECONDS as u16);
         }
     }
 
-    /// An admitted datagram from `remote` arrived on socket `index`; `flight` says
-    /// that it was a verified first flight.
-    fn heard(&self, remote: SocketAddr, index: usize, flight: bool) {
-        self.note(remote, index, self.now(), flight);
+    /// The key of the connection that `kick` belongs to opened a packet with the
+    /// authentication tag `tag`. `fresh`: its number was above every number
+    /// authenticated before in its packet number space (`crate::packet`);
+    /// `began`: it was a Handshake packet, and the first flight of the connection
+    /// came from that address. With no note waiting, which is nearly always, this
+    /// is one load.
+    pub(crate) fn authenticated(
+        &self,
+        tag: &[u8; TAG_LEN],
+        fresh: bool,
+        kick: &Arc<PathKick>,
+        began: Option<SocketAddr>,
+    ) {
+        if self.arrivals.pending() == 0 {
+            return;
+        }
+        // The note is taken out whatever the packet was: it is read once.
+        if let Some((index, remote)) = self.arrivals.take(tag)
+            && fresh
+        {
+            // The note is that of the first datagram with this tag, and quinn
+            // took the packet from the first flight's address: when the two
+            // differ, somebody on the path sent a copy ahead with another
+            // address on it, and the packet counts as any other at that one.
+            let handshake = began.is_some_and(|began| Self::key(began) == remote);
+            self.heard_authenticated(remote, usize::from(index), kick, handshake);
+        }
     }
 
-    /// [`ReplyPorts::heard`] at second `now` for a datagram that is no first flight.
-    #[cfg(test)]
-    pub(crate) fn heard_at(&self, remote: SocketAddr, index: usize, now: u32) {
-        self.note(remote, index, now, false);
-    }
-
-    fn note(&self, remote: SocketAddr, index: usize, now: u32, flight: bool) {
+    /// A packet of the connection that `kick` belongs to was authenticated and new,
+    /// and its datagram came from `remote` on socket `index`: the client is
+    /// answered from that socket now, and when that is another one than before,
+    /// the connection is kicked. Not when the address is another connection's
+    /// ([`ReplyPorts::may_move`]).
+    ///
+    /// A Handshake packet from the address of its connection's first flight
+    /// (`handshake`) is not asked whose the address is. quinn takes the packets
+    /// of a handshake from one address only, that of the first flight
+    /// (`Connection::handle_packet`), and a server drops the keys of the
+    /// Handshake space in the step that completes the handshake: a Handshake
+    /// packet that opened came from where message 2 went, and whoever made it
+    /// received message 2 there.
+    pub(crate) fn heard_authenticated(
+        &self,
+        remote: SocketAddr,
+        index: usize,
+        kick: &Arc<PathKick>,
+        handshake: bool,
+    ) {
         let key = Self::key(remote);
+        if handshake {
+            // The connection of the first flight noted for this address is here.
+            self.forget_flight(&key);
+        } else if !self.may_move(&key, kick) {
+            self.withheld.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.note(key, index, self.now(), false) {
+            kick.kick();
+        }
+    }
+
+    /// A first flight that passed section 8.1 of `PROTOCOL.md` came from `remote`
+    /// on socket `index`, for the first time or under a new packet number: its
+    /// answer leaves from that socket.
+    ///
+    /// The address on a first flight is not verified by anything yet: whoever has
+    /// a user's key can write a client's address on a flight of his own. So where
+    /// a connection whose handshake completed is known at the address, the entry
+    /// of the address stays as it is and nobody is kicked; the socket of the
+    /// flight is kept aside for [`FLIGHT_SECONDS`], for the packets with a long
+    /// header that go to the address ([`ReplyPorts::flight_port`]). Those are the
+    /// answers to the flight and nothing else: a connection whose handshake
+    /// completed sends none. When it was the client itself that began again from
+    /// the same address, the Handshake packet that follows moves the entry.
+    pub(crate) fn heard_first_flight(&self, remote: SocketAddr, index: usize) {
+        let key = Self::key(remote);
+        let now = self.now();
+        let confirmed = self
+            .paths
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|known| known.iter().any(Known::confirmed));
+        if !confirmed {
+            self.note(key, index, now, true);
+            return;
+        }
+        let mut flights = self.flights.lock().unwrap();
+        Self::purge_flights(&mut flights, now);
+        flights
+            .ports
+            .insert(key, (index as u16, now.saturating_add(FLIGHT_SECONDS)));
+        self.flights_len
+            .store(flights.ports.len(), Ordering::Relaxed);
+    }
+
+    /// Takes out the first flights that no longer count, once per second.
+    fn purge_flights(flights: &mut Flights, now: u32) {
+        if flights.purged != now {
+            flights.purged = now;
+            flights.ports.retain(|_, (_, until)| now < *until);
+        }
+    }
+
+    /// The socket of a first flight of a moment ago from `key`, if one is kept
+    /// aside.
+    fn flight_at(&self, key: &SocketAddr, now: u32) -> Option<usize> {
+        if self.flights_len.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut flights = self.flights.lock().unwrap();
+        Self::purge_flights(&mut flights, now);
+        self.flights_len
+            .store(flights.ports.len(), Ordering::Relaxed);
+        flights
+            .ports
+            .get(key)
+            .filter(|(_, until)| now < *until)
+            .map(|(index, _)| usize::from(*index))
+    }
+
+    /// The socket a packet with a long header for `remote` leaves from, when it is
+    /// not the one of the address's entry: see [`ReplyPorts::heard_first_flight`].
+    /// One load when no first flight is kept aside.
+    pub(crate) fn flight_port(&self, remote: SocketAddr) -> Option<usize> {
+        if self.flights_len.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.flight_at(&Self::key(remote), self.now())
+    }
+
+    fn forget_flight(&self, key: &SocketAddr) {
+        if self.flights_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut flights = self.flights.lock().unwrap();
+        flights.ports.remove(key);
+        self.flights_len
+            .store(flights.ports.len(), Ordering::Relaxed);
+    }
+
+    /// [`ReplyPorts::note`] at second `now` for a datagram that is no first flight
+    /// and was heard.
+    #[cfg(test)]
+    pub(crate) fn heard_at(&self, remote: SocketAddr, index: usize, now: u32) -> bool {
+        self.note(Self::key(remote), index, now, false)
+    }
+
+    /// The client at `key` was heard on socket `index` in second `now`; `flight`
+    /// says that it was a verified first flight. Returns whether that is another
+    /// socket than the one the address was answered from before.
+    fn note(&self, key: SocketAddr, index: usize, now: u32, flight: bool) -> bool {
         {
             let map = self.map.read().unwrap();
             match map.get(&key) {
@@ -513,13 +849,9 @@ impl ReplyPorts {
                             .begun
                             .store(now.saturating_add(FLIGHT_SECONDS), Ordering::Relaxed);
                     }
-                    drop(map);
-                    if usize::from(before) != index {
-                        self.moved(key);
-                    }
-                    return;
+                    return usize::from(before) != index;
                 }
-                None if index == 0 => return,
+                None if index == 0 => return false,
                 // What `make_room` would refuse is refused here, without the lock
                 // that keeps every reader and sender out.
                 None if !flight
@@ -528,26 +860,21 @@ impl ReplyPorts {
                     && !Self::connected(&self.paths.lock().unwrap(), &key) =>
                 {
                     self.refused.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return false;
                 }
                 _ => {}
             }
         }
         let mut map = self.map.write().unwrap();
         if index == 0 {
-            let known = map.remove(&key).is_some();
-            drop(map);
-            if known {
-                self.moved(key);
-            }
-            return;
+            return map.remove(&key).is_some();
         }
         if !map.contains_key(&key) {
             if map.len() >= self.capacity {
                 if !self.make_room(&mut map, key, now, flight) {
                     // Answered from the first socket.
                     self.refused.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return false;
                 }
             } else if map.len() >= self.sweep_at.load(Ordering::Relaxed) {
                 self.sweep(&mut map, now);
@@ -570,11 +897,8 @@ impl ReplyPorts {
                 begun: AtomicU32::new(begun),
             },
         );
-        drop(map);
-        // From the first socket, or (after a race with another reader) from another one.
-        if before.is_none_or(|entry| usize::from(entry.index.into_inner()) != index) {
-            self.moved(key);
-        }
+        // From the first socket, or (after a race with another task) from another one.
+        before.is_none_or(|entry| usize::from(entry.index.into_inner()) != index)
     }
 
     /// Drops the entries that lapsed.
@@ -604,7 +928,7 @@ impl ReplyPorts {
     fn connected(paths: &Paths, key: &SocketAddr) -> bool {
         paths
             .get(key)
-            .is_some_and(|known| known.iter().any(|kick| kick.strong_count() > 0))
+            .is_some_and(|known| known.iter().any(Known::lives))
     }
 
     /// A full table and the new address `key`: returns whether the address gets an
@@ -702,11 +1026,38 @@ impl ReplyPorts {
         self.refused.load(Ordering::Relaxed)
     }
 
+    /// Packets that were authenticated and new, and whose connection may not move
+    /// the entry of the address written on them.
+    #[cfg(test)]
+    pub(crate) fn withheld(&self) -> u64 {
+        self.withheld.load(Ordering::Relaxed)
+    }
+
+    /// Notes of arrivals that wait for their packets.
+    #[cfg(test)]
+    pub(crate) fn arrivals_pending(&self) -> usize {
+        self.arrivals.pending()
+    }
+
     /// The connections known at `remote`.
     #[cfg(test)]
     pub(crate) fn paths_at(&self, remote: SocketAddr) -> Vec<Weak<PathKick>> {
         let paths = self.paths.lock().unwrap();
-        paths.get(&Self::key(remote)).cloned().unwrap_or_default()
+        paths
+            .get(&Self::key(remote))
+            .map(|known| known.iter().map(|known| known.kick.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// How the connection that `kick` belongs to is known at `remote`.
+    #[cfg(test)]
+    pub(crate) fn claim_at(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> Option<Claim> {
+        let paths = self.paths.lock().unwrap();
+        paths
+            .get(&Self::key(remote))?
+            .iter()
+            .find(|known| known.is(kick))
+            .map(|known| known.claim)
     }
 
     /// Whether a connection is known at `remote`.
@@ -728,8 +1079,9 @@ pub(crate) struct BudSocket {
     ready: Option<Arc<Ready>>,
     /// The pause of the one socket of a set without `ready`.
     pause: Arc<Pause>,
-    /// Server on several ports.
-    replies: Option<ReplyPorts>,
+    /// Server on several ports. The sessions of its connections hold the table as
+    /// well: their keys tell it what they authenticated.
+    replies: Option<Arc<ReplyPorts>>,
     /// The lowest segmentation limit of the sockets.
     gso: AtomicUsize,
     /// Client with a port set.
@@ -777,10 +1129,10 @@ impl BudSocket {
 
     /// The sockets of a server that listens on several ports of one address. Each
     /// client is answered from the socket it was last heard on; `replies` remembers
-    /// which.
+    /// which, and is only kept for more than one socket.
     pub(crate) fn listening(
         sockets: Vec<std::net::UdpSocket>,
-        replies: ReplyPorts,
+        replies: Arc<ReplyPorts>,
         mask: Mask,
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
@@ -797,7 +1149,7 @@ impl BudSocket {
 
     fn build(
         sockets: Vec<std::net::UdpSocket>,
-        replies: Option<ReplyPorts>,
+        replies: Option<Arc<ReplyPorts>>,
         hop: Option<Hop>,
         mask: Mask,
         admission: Arc<dyn Admission>,
@@ -865,7 +1217,7 @@ impl BudSocket {
 
     /// The reply table of a server on several ports.
     pub(crate) fn replies(&self) -> Option<&ReplyPorts> {
-        self.replies.as_ref()
+        self.replies.as_deref()
     }
 
     /// The hopping state of a client with a port set.
@@ -874,30 +1226,61 @@ impl BudSocket {
         self.hop.as_ref().map(|(shared, _)| shared)
     }
 
-    /// Unmasks and filters every datagram in one receive buffer, compacting the survivors
-    /// to the front so they stay aligned to `meta.stride`. Returns whether any is left,
-    /// and whether one of them is a verified first flight ([`Admission::begins`]; only
-    /// asked of a socket with a reply table).
-    fn filter(&self, buf: &mut [u8], meta: &mut RecvMeta) -> (bool, bool) {
+    /// What every receive buffer goes through; `index` is the socket it was read
+    /// from. Unmasks and filters every datagram in the buffer, compacting the
+    /// survivors to the front so they stay aligned to `meta.stride`.
+    ///
+    /// Where a survivor arrived is not taken for anything here, since it passed
+    /// without a key. It is noted under the authentication tags of its packets, for
+    /// whoever decrypts them, and only when that could change something: for a
+    /// client with a port set while its current port has not answered, for a
+    /// server on several sockets when the address is not known on this socket
+    /// already. A verified first flight is the one datagram that is heard at
+    /// once.
+    fn accept(&self, index: usize, buf: &mut [u8], meta: &mut RecvMeta) {
+        // A buffer holds datagrams of one source. For a client with a port set, every
+        // port of the server's set is the server: quinn knows it by one address.
+        let unanswered = self.hop.as_ref().and_then(|(shared, _)| {
+            let port = shared.server_port(meta.addr)?;
+            meta.addr = shared.canonical();
+            (port == shared.current() && !shared.answered(port)).then_some((shared, port))
+        });
+        let replies = self.replies.as_deref();
+        let remote = meta.addr;
+        // Asked of the reply table once per buffer, when the first datagram passed.
+        let mut stamp: Option<Option<u16>> = None;
+
         let total = meta.len.min(buf.len());
         let stride = if meta.stride == 0 { total } else { meta.stride };
         let (mut read, mut write) = (0, 0);
-        let mut flight = false;
         while read < total {
             let len = stride.min(total - read);
             let datagram = &mut buf[read..read + len];
             self.counters.received.fetch_add(1, Ordering::Relaxed);
-            let keep = match self.mask.unmask(datagram) {
-                Some(shape) => {
-                    let keep = self.admission.admit(shape, datagram, meta.addr);
-                    if keep && shape == Shape::Long && self.replies.is_some() {
-                        flight |= self.admission.begins(shape, datagram, meta.addr);
-                    }
-                    keep
-                }
-                None => false,
+            let admit = match self.mask.unmask(datagram) {
+                Some(shape) => self.admission.admit(shape, datagram, remote),
+                None => Admit::Drop,
             };
-            if keep {
+            match admit {
+                Admit::Drop => {}
+                Admit::Accept => {
+                    if let Some((shared, port)) = unanswered {
+                        each_tag(datagram, |tag| shared.arrived(tag, port));
+                    } else if let Some(replies) = replies {
+                        let stamp =
+                            *stamp.get_or_insert_with(|| replies.needs_arrival(remote, index));
+                        if let Some(stamp) = stamp {
+                            each_tag(datagram, |tag| replies.arrived(tag, index, remote, stamp));
+                        }
+                    }
+                }
+                Admit::FirstFlight { fresh } => {
+                    if let Some(replies) = replies.filter(|_| fresh) {
+                        replies.heard_first_flight(remote, index);
+                    }
+                }
+            }
+            if admit.passes() {
                 if write != read {
                     buf.copy_within(read..read + len, write);
                 }
@@ -911,28 +1294,6 @@ impl BudSocket {
         if meta.stride == 0 {
             // quinn splits buffers by `stride`; zero would never make progress.
             meta.stride = write;
-        }
-        (write > 0, flight)
-    }
-
-    /// What every receive buffer goes through: `index` is the socket it was read from.
-    fn accept(&self, index: usize, buf: &mut [u8], meta: &mut RecvMeta) {
-        // A buffer holds datagrams of one source. For a client with a port set, every
-        // port of the server's set is the server: quinn knows it by one address.
-        let server_port = self.hop.as_ref().and_then(|(shared, _)| {
-            let port = shared.server_port(meta.addr)?;
-            meta.addr = shared.canonical();
-            Some((shared, port))
-        });
-        let (any, flight) = self.filter(buf, meta);
-        if !any {
-            return;
-        }
-        if let Some((shared, port)) = server_port {
-            shared.accepted_from(port);
-        }
-        if let Some(replies) = &self.replies {
-            replies.heard(meta.addr, index, flight);
         }
     }
 
@@ -1070,7 +1431,20 @@ impl AsyncUdpSocket for BudSocket {
                 None => transmit.destination,
             };
             let index = match &self.replies {
-                Some(replies) => replies.get(transmit.destination).min(self.ports.len() - 1),
+                Some(replies) => {
+                    // A packet with a long header answers a first flight, and leaves
+                    // from the socket of that flight where the entry of the address
+                    // is not the flight's to move. Everything else has a short
+                    // header and is not asked.
+                    let long = transmit
+                        .contents
+                        .first()
+                        .is_some_and(|first| first & 0x80 != 0);
+                    long.then(|| replies.flight_port(transmit.destination))
+                        .flatten()
+                        .unwrap_or_else(|| replies.get(transmit.destination))
+                        .min(self.ports.len() - 1)
+                }
                 None => 0,
             };
             let port = &self.ports[index];

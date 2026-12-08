@@ -60,6 +60,28 @@ pub struct Hopped {
     pub at: Duration,
 }
 
+/// A datagram the relay kept: a copy of one it forwarded, or one it held back.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub way: Way,
+    /// As in [`Hopped`].
+    pub port: usize,
+    pub data: Vec<u8>,
+    /// Time since the relay started.
+    pub at: Duration,
+}
+
+/// Says of a datagram, as it is on the wire, whether it is one to hold back.
+type Pick = Box<dyn Fn(&[u8]) -> bool + Send>;
+
+/// Which datagrams to hold back.
+struct Hold {
+    way: Way,
+    /// How many more.
+    left: usize,
+    pick: Pick,
+}
+
 #[derive(Default)]
 struct State {
     client: Option<SocketAddr>,
@@ -73,6 +95,11 @@ struct State {
     /// The client's address mapping changed: the server sees another address.
     rebound: bool,
     log: Vec<Hopped>,
+    /// Copies are kept of what is forwarded.
+    keeping: bool,
+    kept: Vec<Kept>,
+    hold: Option<Hold>,
+    held: Vec<Kept>,
 }
 
 struct Shared {
@@ -83,21 +110,43 @@ struct Shared {
 
 impl Shared {
     /// Records a datagram and says whether it is forwarded.
-    fn pass(&self, way: Way, port: usize, from: Option<SocketAddr>) -> bool {
+    fn pass(&self, way: Way, port: usize, from: Option<SocketAddr>, data: &[u8]) -> bool {
         let mut state = self.state.lock().unwrap();
         if way == Way::Up {
             state.client = from.or(state.client);
             state.last_up = Some(port);
             state.opened[port] = true;
         }
-        let forwarded = !state.cut
+        let mut forwarded = !state.cut
             && !state.blocked[port].is_some_and(|block| block.covers(way))
             && !(way == Way::Down && self.nat == Nat::Restricted && !state.opened[port]);
+        let at = self.started.elapsed();
+        if forwarded {
+            let kept = || Kept {
+                way,
+                port,
+                data: data.to_vec(),
+                at,
+            };
+            let held = state
+                .hold
+                .as_mut()
+                .filter(|hold| hold.way == way && hold.left > 0 && (hold.pick)(data))
+                .map(|hold| hold.left -= 1)
+                .is_some();
+            if held {
+                // Held back: it never reaches the other side through the relay.
+                forwarded = false;
+                state.held.push(kept());
+            } else if state.keeping {
+                state.kept.push(kept());
+            }
+        }
         state.log.push(Hopped {
             way,
             port,
             forwarded,
-            at: self.started.elapsed(),
+            at,
         });
         forwarded
     }
@@ -156,6 +205,10 @@ pub struct HopRelay {
     pub front: Vec<u16>,
     shared: Arc<Shared>,
     tasks: Vec<JoinHandle<()>>,
+    front_sockets: Vec<Arc<UdpSocket>>,
+    upstream: Vec<Arc<UdpSocket>>,
+    servers: Vec<SocketAddr>,
+    mapping: Vec<usize>,
 }
 
 impl HopRelay {
@@ -247,7 +300,7 @@ impl HopRelay {
             tasks.push(tokio::spawn(async move {
                 let mut buf = vec![0u8; 65535];
                 while let Ok((len, from)) = socket.recv_from(&mut buf).await {
-                    if shared.pass(Way::Up, port, Some(from)) {
+                    if shared.pass(Way::Up, port, Some(from), &buf[..len]) {
                         let _ = up.send((port, buf[..len].to_vec()));
                     }
                 }
@@ -288,7 +341,7 @@ impl HopRelay {
                             None => continue,
                         }
                     };
-                    if shared.pass(Way::Down, port, None) {
+                    if shared.pass(Way::Down, port, None, &buf[..len]) {
                         let _ = down.send((port, buf[..len].to_vec()));
                     }
                 }
@@ -300,7 +353,74 @@ impl HopRelay {
             front,
             shared,
             tasks,
+            front_sockets,
+            upstream,
+            servers,
+            mapping,
         }
+    }
+
+    /// Keeps copies of the datagrams forwarded from now on (`true`), or stops.
+    pub fn keep(&self, keeping: bool) {
+        self.shared.state.lock().unwrap().keeping = keeping;
+    }
+
+    /// The copies kept so far.
+    pub fn kept(&self) -> Vec<Kept> {
+        self.shared.state.lock().unwrap().kept.clone()
+    }
+
+    /// Holds back the next `count` datagrams in direction `way` that `pick`
+    /// accepts and that would have been forwarded: they do not reach the other
+    /// side, as with somebody on the path who takes them out.
+    pub fn hold(&self, way: Way, count: usize, pick: impl Fn(&[u8]) -> bool + Send + 'static) {
+        self.shared.state.lock().unwrap().hold = Some(Hold {
+            way,
+            left: count,
+            pick: Box::new(pick),
+        });
+    }
+
+    /// The datagrams held back so far.
+    pub fn held(&self) -> Vec<Kept> {
+        self.shared.state.lock().unwrap().held.clone()
+    }
+
+    /// Waits until `count` datagrams were held back, and returns them.
+    pub async fn held_when(&self, count: usize) -> Vec<Kept> {
+        super::within("datagrams to hold back", async {
+            loop {
+                let held = self.held();
+                if held.len() >= count {
+                    return held;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+    }
+
+    /// Sends `data` to the client from the front port with index `port`, at once
+    /// and past every block: what somebody does who writes the address of that
+    /// server port on a datagram of his own.
+    pub fn inject_down(&self, port: usize, data: &[u8]) {
+        let client = self.shared.state.lock().unwrap().client;
+        if let Some(client) = client {
+            let _ = self.front_sockets[port].try_send_to(data, client);
+        }
+    }
+
+    /// Sends `data` to the server port that the front port with index `port`
+    /// leads to, from the address the server sees the client at, at once and past
+    /// every block: what somebody does who writes the client's address on a
+    /// datagram of his own.
+    pub fn inject_up(&self, port: usize, data: &[u8]) {
+        let socket = if self.shared.nat == Nat::Symmetric {
+            &self.upstream[port]
+        } else {
+            &self.upstream[usize::from(self.shared.state.lock().unwrap().rebound)]
+        };
+        let _ = socket.try_send_to(data, self.servers[self.mapping[port]]);
     }
 
     /// From now on the server sees the client at another address, as after a new

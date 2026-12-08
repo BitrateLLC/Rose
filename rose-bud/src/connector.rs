@@ -10,7 +10,7 @@ use crate::keys::{Deployment, ServerPublicKey, UserKey};
 use crate::mask::{Mask, Shape};
 use crate::packet::BudCipher;
 use crate::session::{ClientCrypto, ClientOutcome, ResetKey, unix_now};
-use crate::socket::{Admission, BudSocket, SocketCounters};
+use crate::socket::{Admission, Admit, BudSocket, SocketCounters};
 use crate::wire::{FIXED_BIT, LongHeader, LongType};
 use crate::{Error, Result};
 use quinn::{AsyncTimer, AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, VarInt};
@@ -99,7 +99,18 @@ struct ClientAdmission {
 }
 
 impl Admission for ClientAdmission {
-    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
+    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> Admit {
+        if self.passes(shape, datagram, remote) {
+            Admit::Accept
+        } else {
+            Admit::Drop
+        }
+    }
+}
+
+impl ClientAdmission {
+    /// Whether quinn gets to see `datagram`, which is already unmasked.
+    fn passes(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
         // Compare address and port only: an IPv6 socket address also carries a flow label
         // and a scope id, and an IPv4 peer shows up IPv4-mapped on a dual-stack socket.
         if remote.port() != self.server_addr.port()
@@ -381,6 +392,7 @@ impl BudConnector {
             client_hello: config.client_hello,
             timestamp,
             outcome: outcome.clone(),
+            hop: hop_shared.clone(),
         })));
         client_config
             .version(BUD_VERSION)

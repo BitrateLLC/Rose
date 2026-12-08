@@ -500,7 +500,9 @@ fn initial_packets() {
         assert!(!packet.windows(32).any(|w| w == &frames[..32]));
 
         let mut scratch = packet.clone();
-        let range = open_client_initial(&deployment, &dcid, &mut scratch, pn_offset).unwrap();
+        let (opened, range) =
+            open_client_initial(&deployment, &dcid, &mut scratch, pn_offset).unwrap();
+        assert_eq!(opened, u64::from(number));
         assert_eq!(scratch[range], frames[..]);
 
         // Wrong connection id, wrong deployment, any flipped bit: nothing.
@@ -532,4 +534,187 @@ fn initial_packets() {
     assert_ne!(c, s);
     assert_ne!(initial_secrets(&deployment, &[0x12u8; 16]).0, c);
     assert_eq!(INITIAL_CIPHER, BudCipher::Aes128Gcm);
+}
+
+/// A packet protected with `local`: its header, and what quinn hands a receive
+/// key behind it (the packet number is part of the header here).
+fn sealed(local: &dyn PacketKey, number: u64) -> ([u8; 10], BytesMut) {
+    let header = [0x43u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut packet = header.to_vec();
+    packet.extend_from_slice(b"frames of a packet");
+    packet.extend_from_slice(&[0u8; TAG_LEN]);
+    local.encrypt(number, &mut packet, header.len());
+    (header, BytesMut::from(&packet[header.len()..]))
+}
+
+fn tag_of(payload: &[u8]) -> [u8; TAG_LEN] {
+    *payload.last_chunk::<TAG_LEN>().unwrap()
+}
+
+/// The receive keys of a server on several ports move the reply port of a client
+/// for a packet that opened and whose number is above every number before it,
+/// and for nothing else.
+#[test]
+fn bound_keys_move_the_reply_port_for_new_packets_only() {
+    use std::time::Duration;
+    for cipher in CIPHERS {
+        let replies = Arc::new(ReplyPorts::new(Duration::from_secs(60), 16));
+        let kick = Arc::new(PathKick::default());
+        let client: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let bound = Bound::new(Binding::Server {
+            replies: replies.clone(),
+            kick: kick.clone(),
+            began: client,
+        });
+        let (hs_secret, data_secret) = ([3u8; 32], [5u8; 32]);
+        let seen = Arc::new(AtomicBool::new(false));
+        let handshake = bound.handshake_key(cipher, &hs_secret, seen.clone());
+        let data = bound.data_key(cipher, &data_secret);
+        let updated = bound.data_key(cipher, &next_secret(&data_secret));
+        let send_hs = BudPacketKey::new(cipher, &hs_secret);
+        let send_data = BudPacketKey::new(cipher, &data_secret);
+        let send_updated = BudPacketKey::new(cipher, &next_secret(&data_secret));
+        let stranger = BudPacketKey::new(cipher, &[9u8; 32]);
+
+        // A datagram with packet `number` of `local` arrives on socket `index` and
+        // is given to `key`. Returns whether it opened.
+        let arrives =
+            |local: &BudPacketKey, key: &dyn PacketKey, number: u64, index: usize| -> bool {
+                let (header, mut payload) = sealed(local, number);
+                replies.arrived(&tag_of(&payload), index, client, 0);
+                key.decrypt(number, &header, &mut payload).is_ok()
+            };
+
+        // A packet that does not open changes nothing: not the table, not the
+        // note of its arrival, not the flag, and not what counts as new after it.
+        assert!(!arrives(&stranger, &*handshake, 40, 2));
+        assert!(!arrives(&stranger, &*data, 41, 2));
+        assert_eq!((replies.get(client), replies.arrivals_pending()), (0, 2));
+        assert!(!seen.load(Ordering::Acquire) && !kick.open());
+
+        // The Handshake packets of the client on the second socket.
+        assert!(arrives(&send_hs, &*handshake, 0, 1));
+        assert_eq!(replies.get(client), 1);
+        assert!(seen.load(Ordering::Acquire) && kick.open());
+        // The same packet again to another socket, as somebody who recorded it
+        // sends it: it opens once more, and is not new.
+        assert!(arrives(&send_hs, &*handshake, 0, 2));
+        assert_eq!(replies.get(client), 1);
+        // One that was held back while a later one went through, and then sent
+        // on to another socket: opened for the first time, and not new either.
+        assert!(arrives(&send_hs, &*handshake, 2, 2));
+        assert_eq!(replies.get(client), 2);
+        assert!(arrives(&send_hs, &*handshake, 1, 3));
+        assert_eq!(replies.get(client), 2);
+
+        // 1-RTT packets count from their own first number.
+        assert!(arrives(&send_data, &*data, 0, 3));
+        assert_eq!(replies.get(client), 3);
+        // A Handshake packet no longer moves anything, however high its number:
+        // it was sent before every 1-RTT packet.
+        assert!(arrives(&send_hs, &*handshake, 9, 1));
+        assert_eq!(replies.get(client), 3);
+        assert!(arrives(&send_data, &*data, 7, 1));
+        assert_eq!(replies.get(client), 1);
+        assert!(arrives(&send_data, &*data, 7, 2));
+        assert!(arrives(&send_data, &*data, 6, 2));
+        assert_eq!(replies.get(client), 1);
+
+        // The keys after an update count on where those before them stopped.
+        assert!(arrives(&send_updated, &*updated, 7, 2));
+        assert_eq!(replies.get(client), 1);
+        assert!(arrives(&send_updated, &*updated, 8, 2));
+        assert_eq!(replies.get(client), 2);
+        assert!(arrives(&send_data, &*data, 5, 3));
+        assert!(arrives(&send_updated, &*updated, 8, 3));
+        assert_eq!(replies.get(client), 2);
+        assert!(arrives(&send_data, &*data, 20, 0));
+        assert_eq!(replies.len(), 0, "back on the first socket");
+
+        // Every packet that opened took its note along; those of the two that did
+        // not are still there.
+        assert_eq!(replies.arrivals_pending(), 2);
+        // Too short to end in a tag: refused like by the plain key.
+        let mut short = BytesMut::from(&[0u8; TAG_LEN - 1][..]);
+        assert!(data.decrypt(21, &[0x43; 10], &mut short).is_err());
+        // The highest packet number there is does not wrap anything.
+        assert!(arrives(&send_data, &*data, u64::MAX, 1));
+        assert!(arrives(&send_data, &*data, u64::MAX, 2));
+        assert_eq!(replies.get(client), 1);
+        assert_eq!(data.tag_len(), TAG_LEN);
+        assert_eq!(replies.withheld(), 0);
+    }
+}
+
+/// The receive keys of a client with a port set: its current port has answered
+/// when a packet from there opened and was new.
+#[test]
+fn bound_keys_take_new_packets_for_the_answer_of_a_port() {
+    use crate::hop::{Hop, HopConfig, random_below};
+    use crate::ports::PortSet;
+    use std::time::Instant;
+
+    let mut config = HopConfig::new(PortSet::parse("4001,4002,4003").unwrap());
+    config.interval = None;
+    config.first_port = Some(4002);
+    let mut hop = Hop::new(
+        "192.0.2.1:4001".parse().unwrap(),
+        config,
+        Arc::default(),
+        Arc::default(),
+        Instant::now(),
+        &mut random_below,
+    );
+    let shared = hop.shared().clone();
+    let bound = Bound::new(Binding::Client(shared.clone()));
+    let cipher = BudCipher::Aes128Gcm;
+    let (hs_secret, data_secret) = ([3u8; 32], [5u8; 32]);
+    let seen = Arc::new(AtomicBool::new(false));
+    let handshake = bound.handshake_key(cipher, &hs_secret, seen.clone());
+    let data = bound.data_key(cipher, &data_secret);
+    let send_hs = BudPacketKey::new(cipher, &hs_secret);
+    let send_data = BudPacketKey::new(cipher, &data_secret);
+    let stranger = BudPacketKey::new(cipher, &[9u8; 32]);
+
+    let arrives = |local: &BudPacketKey, key: &dyn PacketKey, number: u64, port: u16| -> bool {
+        let (header, mut payload) = sealed(local, number);
+        shared.arrived(&tag_of(&payload), port);
+        key.decrypt(number, &header, &mut payload).is_ok()
+    };
+    // The send path looks whether the port answered, before every datagram.
+    let mut looks = || {
+        hop.destination(Instant::now(), &mut random_below);
+    };
+
+    // Whatever does not open is no answer, however much of it comes.
+    for number in 0..50 {
+        assert!(!arrives(&stranger, &*data, number, 4002));
+        assert!(!arrives(&stranger, &*handshake, number, 4002));
+    }
+    assert!(!shared.answered(4002) && !seen.load(Ordering::Acquire));
+
+    // The server's Handshake packet from the port in use is.
+    assert!(arrives(&send_hs, &*handshake, 0, 4002));
+    assert!(shared.answered(4002) && seen.load(Ordering::Acquire));
+    looks();
+    assert!(!shared.answered(4002));
+    // The same packet again, as often as somebody likes to send it, is not; nor
+    // is a new packet from another port than the one in use.
+    for _ in 0..5 {
+        assert!(arrives(&send_hs, &*handshake, 0, 4002));
+    }
+    assert!(arrives(&send_hs, &*handshake, 1, 4003));
+    assert!(!shared.answered(4002) && !shared.answered(4003));
+
+    assert!(arrives(&send_data, &*data, 3, 4002));
+    assert!(shared.answered(4002));
+    looks();
+    // A recorded 1-RTT packet, one that was held back, and a Handshake packet
+    // after 1-RTT packets came.
+    assert!(arrives(&send_data, &*data, 3, 4002));
+    assert!(arrives(&send_data, &*data, 2, 4002));
+    assert!(arrives(&send_hs, &*handshake, 7, 4002));
+    assert!(!shared.answered(4002));
+    assert!(arrives(&send_data, &*data, 4, 4002));
+    assert!(shared.answered(4002));
 }

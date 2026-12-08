@@ -13,7 +13,9 @@ use crate::noise::{self, Message1, ServerHandshake};
 use crate::packet::{self, BudCipher};
 use crate::ports::PortSet;
 use crate::session::{ResetKey, ServerCrypto, TokenKey, decode_payload, unix_now};
-use crate::socket::{Admission, BudSocket, REPLY_PORTS_CAPACITY, ReplyPorts, SocketCounters};
+use crate::socket::{
+    Admission, Admit, BudSocket, REPLY_PORTS_CAPACITY, ReplyPorts, SocketCounters,
+};
 use crate::wire::{FIXED_BIT, LongHeader, LongType, first_flight_crypto};
 use crate::{Error, Result};
 use quinn::congestion::ControllerFactory;
@@ -274,6 +276,10 @@ pub(crate) struct ServerShared {
     /// ([`ServerHandshake::read`]): random, of this listener alone, never sent or
     /// shown. Nobody outside can seal anything under it.
     stand_in: Zeroizing<[u8; 32]>,
+    /// The reply table of a listener on several ports, for the sessions of its
+    /// connections: their keys tell it where a client was heard (section 8.3 of
+    /// `PROTOCOL.md`). `None` on one port.
+    pub(crate) replies: Option<Arc<ReplyPorts>>,
     counters: FilterCounters,
     /// Set when the listener is closed or dropped: nothing that could start a connection
     /// is passed to quinn any more, because a closed quinn endpoint refuses new
@@ -291,13 +297,14 @@ impl ServerShared {
     }
 
     /// The checks of section 4.4 for a datagram that would start a new connection, in
-    /// order of increasing cost. Only a datagram that passes all of them reaches quinn.
+    /// order of increasing cost. Only a datagram that passes all of them reaches quinn,
+    /// as a first flight ([`Admit::FirstFlight`]).
     fn admit_first_flight(
         &self,
         datagram: &[u8],
         header: &LongHeader<'_>,
         remote: SocketAddr,
-    ) -> bool {
+    ) -> Admit {
         self.admit_first_flight_at(datagram, header, remote, Instant::now(), unix_now())
     }
 
@@ -310,11 +317,11 @@ impl ServerShared {
         remote: SocketAddr,
         now: Instant,
         wall: Option<u32>,
-    ) -> bool {
+    ) -> Admit {
         let counters = &self.counters;
         let malformed = || {
             counters.malformed.fetch_add(1, Ordering::Relaxed);
-            false
+            Admit::Drop
         };
         // QUIC requires 1200 bytes; this also bounds what a spoofed source can make us do.
         // Retry and NEW_TOKEN are not used, so a first Initial never carries a token.
@@ -327,7 +334,7 @@ impl ServerShared {
 
         // 1. Decrypt the Initial packet with the keys derived from the deployment key.
         let mut scratch = datagram[..header.packet_len].to_vec();
-        let Some(frames) =
+        let Some((number, frames)) =
             packet::open_client_initial(&self.deployment, &dcid, &mut scratch, header.pn_offset)
         else {
             return malformed();
@@ -343,22 +350,31 @@ impl ServerShared {
         // nobody in: no timestamp can be judged by it.
         if !wall.is_some_and(|wall| noise::timestamp_fresh(message.timestamp, wall)) {
             counters.stale.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return Admit::Drop;
         }
 
-        // 3. Replay cache, read-only.
-        match self
-            .cache
-            .check(&message.ephemeral, &dcid, remote, &crypto_stream, now)
-        {
+        // 3. Replay cache: nothing is recorded, but the packet number of a flight
+        // that is sent again is noted.
+        match self.cache.check(
+            &message.ephemeral,
+            &dcid,
+            remote,
+            &crypto_stream,
+            number,
+            now,
+        ) {
             Seen::New => {}
-            // QUIC retransmitting its own first flight: quinn deduplicates by packet number.
-            Seen::Retransmission => return true,
+            // QUIC retransmitting its own first flight: quinn deduplicates by packet
+            // number. So does the table of reply ports, in its way: a flight that
+            // comes again under a number it came under before is a copy of an
+            // earlier datagram, which anybody can send to any port, and says
+            // nothing about where the client is.
+            Seen::Retransmission { fresh } => return Admit::FirstFlight { fresh },
             // Also a flight on record that is sent again from another address while
             // its handshake runs: see `admit_long` on 0-RTT packets.
             Seen::Replay => {
                 counters.replayed.fetch_add(1, Ordering::Relaxed);
-                return false;
+                return Admit::Drop;
             }
         }
 
@@ -372,7 +388,7 @@ impl ServerShared {
         });
         let (Ok(handshake), Some(user)) = (handshake, user) else {
             counters.unauthenticated.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return Admit::Drop;
         };
 
         // From here on the sender is a known user. Anything still wrong is dropped just as
@@ -412,6 +428,7 @@ impl ServerShared {
             dcid,
             message: &crypto_stream,
             timestamp: message.timestamp,
+            number,
             flight,
             verified: Box::new(Verified {
                 handshake,
@@ -421,10 +438,10 @@ impl ServerShared {
         };
         if !self.cache.insert(record, now, wall) {
             counters.overflow.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return Admit::Drop;
         }
         counters.accepted.fetch_add(1, Ordering::Relaxed);
-        true
+        Admit::FirstFlight { fresh: true }
     }
 }
 
@@ -516,21 +533,13 @@ impl Admission for ServerShared {
     /// with the address it came from, until its handshake is over. The same
     /// datagram sent again from another address is not let through, and is nobody's
     /// first flight.
-    fn begins(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
-        shape == Shape::Long
-            && LongHeader::parse(datagram).is_some_and(|header| {
-                header.ty == LongType::Initial
-                    && <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
-                        .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote, Instant::now()))
-            })
-    }
-
-    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
+    fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> Admit {
+        let passes = |passes: bool| if passes { Admit::Accept } else { Admit::Drop };
         match shape {
-            Shape::Short => self.admit_short(datagram),
+            Shape::Short => passes(self.admit_short(datagram)),
             Shape::Long => {
                 let Some(header) = LongHeader::parse(datagram) else {
-                    return false;
+                    return Admit::Drop;
                 };
                 match header.ty {
                     // quinn creates connections from Initial packets only; a closed
@@ -539,7 +548,7 @@ impl Admission for ServerShared {
                     // but acknowledgements of a packet number space it is about to
                     // drop, and one that is gone would have quinn take the packet for
                     // a new attempt.
-                    LongType::Initial if self.closed.load(Ordering::Acquire) => false,
+                    LongType::Initial if self.closed.load(Ordering::Acquire) => Admit::Drop,
                     // A new connection attempt: a client-chosen 16-byte connection id.
                     LongType::Initial
                         if header.dcid.len() == INITIAL_DCID_LEN
@@ -548,13 +557,20 @@ impl Admission for ServerShared {
                     {
                         // What follows is looked at first: a first flight that is let
                         // through is recorded, and must then reach quinn.
-                        self.admit_rest(&datagram[header.packet_len..], Some(header.dcid), remote)
-                            && self.admit_first_flight(datagram, &header, remote)
+                        if self.admit_rest(
+                            &datagram[header.packet_len..],
+                            Some(header.dcid),
+                            remote,
+                        ) {
+                            self.admit_first_flight(datagram, &header, remote)
+                        } else {
+                            Admit::Drop
+                        }
                     }
-                    _ => {
+                    _ => passes(
                         self.admit_long(&header, remote)
-                            && self.admit_rest(&datagram[header.packet_len..], None, remote)
-                    }
+                            && self.admit_rest(&datagram[header.packet_len..], None, remote),
+                    ),
                 }
             }
         }
@@ -720,6 +736,14 @@ impl BudListener {
         // The connection id key is private to this process and unrelated to the
         // deployment key.
         let cid = CidAuthenticator::random();
+        // The reply table of several ports; the socket set drops it for one port, and
+        // nothing else keeps it then. An entry outlives the connection it served by
+        // a little, so that the datagrams that close the connection still leave from
+        // the right port.
+        let replies = Arc::new(ReplyPorts::new(
+            config.transport.max_idle_timeout + Duration::from_secs(30),
+            config.reply_ports_capacity,
+        ));
 
         let shared = Arc::new(ServerShared {
             keys: config.keys,
@@ -733,17 +757,12 @@ impl BudListener {
             settings: config.settings,
             cid: cid.clone(),
             stand_in: Zeroizing::new(crypto::random_array()),
+            replies: (sockets.len() > 1).then(|| replies.clone()),
             counters: FilterCounters::default(),
             closed: AtomicBool::new(false),
         });
 
         let socket_counters = Arc::new(SocketCounters::default());
-        // An entry outlives the connection it served by a little, so that the datagrams
-        // that close the connection still leave from the right port.
-        let replies = ReplyPorts::new(
-            config.transport.max_idle_timeout + Duration::from_secs(30),
-            config.reply_ports_capacity,
-        );
         let socket = Arc::new(BudSocket::listening(
             sockets,
             replies,
@@ -940,13 +959,14 @@ impl PerConnection {
             factory = Some(AckWitness::kicked(factory.take(), kick.clone()));
             let known = socket
                 .replies()
-                .is_some_and(|replies| replies.claim(remote, &kick));
+                .is_some_and(|replies| replies.claim_began(remote, &kick));
             PathWatch {
                 kick,
                 socket: socket.clone(),
                 stable: ReplyPorts::key(remote),
                 current: ReplyPorts::key(remote),
                 known,
+                settled: false,
             }
         });
         transport.congestion = Some(self.pass.wrap(factory));
@@ -983,6 +1003,9 @@ pub(crate) struct PathWatch {
     /// it knows at one address, or when one of those took its place before its
     /// handshake completed.
     known: bool,
+    /// Whether `stable` is an address that lasted, and not that of the first
+    /// flight any more.
+    settled: bool,
 }
 
 /// What [`PathWatch::follow`] found.
@@ -1014,7 +1037,11 @@ impl PathWatch {
         replies.looked();
         // Asked every time: the table may not have known the connection so far, and
         // a connection whose handshake completed may have taken its place since.
-        self.known = replies.claim_shown(self.stable, &self.kick);
+        self.known = if self.settled {
+            replies.claim_stayed(self.stable, &self.kick)
+        } else {
+            replies.claim_began(self.stable, &self.kick)
+        };
         if remote != self.current {
             if remote != self.stable && !replies.claim(remote, &self.kick) {
                 return Follow::Held;
@@ -1039,11 +1066,15 @@ impl PathWatch {
     /// would have gone back. The address before it is the client's no longer.
     pub(crate) fn settle(&mut self) {
         if self.current != self.stable {
-            if let Some(replies) = self.socket.replies() {
-                replies.release(self.stable, &self.kick);
-            }
-            self.stable = self.current;
+            let before = std::mem::replace(&mut self.stable, self.current);
+            self.settled = true;
             self.known = true;
+            if let Some(replies) = self.socket.replies() {
+                replies.release(before, &self.kick);
+                // At once, and not with the next look: from here on the address
+                // is the connection's against one that only tries it.
+                self.known = replies.claim_stayed(self.stable, &self.kick);
+            }
         }
     }
 }
@@ -1057,7 +1088,7 @@ impl PathWatch {
 fn confirm_path(kick: &Arc<PathKick>, socket: &BudSocket, remote: SocketAddr) {
     kick.confirm();
     if let Some(replies) = socket.replies() {
-        replies.claim_shown(remote, kick);
+        replies.claim_began(remote, kick);
     }
 }
 
@@ -1083,7 +1114,14 @@ async fn accept_loop(
             .as_ref()
             .and_then(|per| per.server_config(&flight.user, &flight.client_hello, flight.remote));
         let (accepted, path_kick) = match custom {
-            Some((config, kick)) => (incoming.accept_with(config), kick),
+            Some((config, watch)) => {
+                // Before quinn makes the session: its keys take the handle from the
+                // flight (`BudSession::server_accept`).
+                if let Some(watch) = &watch {
+                    flight.set_kick(watch.kick.clone());
+                }
+                (incoming.accept_with(config), watch)
+            }
             None => (incoming.accept(), None),
         };
         let connecting = match accepted {

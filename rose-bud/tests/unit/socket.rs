@@ -10,8 +10,12 @@ use std::time::Duration;
 struct RejectMarked;
 
 impl Admission for RejectMarked {
-    fn admit(&self, _shape: Shape, datagram: &[u8], _remote: SocketAddr) -> bool {
-        datagram[1] != 0xee
+    fn admit(&self, _shape: Shape, datagram: &[u8], _remote: SocketAddr) -> Admit {
+        if datagram[1] != 0xee {
+            Admit::Accept
+        } else {
+            Admit::Drop
+        }
     }
 }
 
@@ -67,7 +71,7 @@ async fn filter_unmasks_and_compacts_coalesced_receives() {
         stride: 100,
         ..RecvMeta::default()
     };
-    socket.filter(&mut buf, &mut meta);
+    socket.accept(0, &mut buf, &mut meta);
     assert_eq!((meta.len, meta.stride), (260, 100));
     assert_eq!(buf[..100], segments[0][..]);
     assert_eq!(buf[100..200], segments[2][..]);
@@ -82,7 +86,7 @@ async fn filter_unmasks_and_compacts_coalesced_receives() {
         stride: 80,
         ..RecvMeta::default()
     };
-    socket.filter(&mut buf, &mut meta);
+    socket.accept(0, &mut buf, &mut meta);
     assert_eq!(meta.len, 0);
 
     // Too short to have been masked: dropped, whatever it contains.
@@ -92,7 +96,7 @@ async fn filter_unmasks_and_compacts_coalesced_receives() {
         stride: 31,
         ..RecvMeta::default()
     };
-    socket.filter(&mut buf, &mut meta);
+    socket.accept(0, &mut buf, &mut meta);
     assert_eq!(meta.len, 0);
 
     // A zero stride (never produced by the kernel interface, but cheap to tolerate)
@@ -104,7 +108,7 @@ async fn filter_unmasks_and_compacts_coalesced_receives() {
         stride: 0,
         ..RecvMeta::default()
     };
-    socket.filter(&mut buf, &mut meta);
+    socket.accept(0, &mut buf, &mut meta);
     assert_eq!((meta.len, meta.stride), (90, 90));
     assert_eq!(buf, one);
     assert_eq!(count(&counters.received), 8);
@@ -543,8 +547,8 @@ async fn poller_arms_the_timer_with_the_task_budget_used_up() {
 struct AdmitAll;
 
 impl Admission for AdmitAll {
-    fn admit(&self, _shape: Shape, _datagram: &[u8], _remote: SocketAddr) -> bool {
-        true
+    fn admit(&self, _shape: Shape, _datagram: &[u8], _remote: SocketAddr) -> Admit {
+        Admit::Accept
     }
 }
 
@@ -689,8 +693,8 @@ fn expired_reply_entries_make_room_before_anything_is_evicted() {
     assert_eq!(replies.get(client(0)), 0);
 }
 
-/// A connection that asked for it is kicked when its client is heard on another socket
-/// than before, and only then.
+/// A connection is kicked when a packet of its own shows its client on another
+/// socket than before, and only then.
 #[test]
 fn a_change_of_socket_kicks_the_connection_of_that_client() {
     use crate::congestion::PathKick;
@@ -700,39 +704,49 @@ fn a_change_of_socket_kicks_the_connection_of_that_client() {
     // The connection of the step before ended by then.
     let watch = |remote| {
         let kick = Arc::new(PathKick::default());
-        replies.claim(remote, &kick);
+        replies.claim_began(remote, &kick);
         kick
+    };
+    let hear = |remote, index, kick: &Arc<PathKick>| {
+        replies.heard_authenticated(remote, index, kick, false);
     };
 
     // On the first socket from the start: nothing changes.
     let kick = watch(client);
-    replies.heard_at(client, 0, 1);
+    hear(client, 0, &kick);
     assert!(!kick.open());
     // To another socket.
-    replies.heard_at(client, 2, 2);
+    hear(client, 2, &kick);
     assert!(kick.open());
     // Staying there, and what another client does, changes nothing.
     drop(kick);
     let kick = watch(client);
-    replies.heard_at(client, 2, 3);
-    replies.heard_at(other, 1, 3);
-    replies.heard_at(other, 0, 4);
-    assert!(!kick.open());
+    let theirs = watch(other);
+    hear(client, 2, &kick);
+    hear(other, 1, &theirs);
+    assert!(theirs.open());
+    drop(theirs);
+    let theirs = watch(other);
+    hear(other, 0, &theirs);
+    assert!(theirs.open() && !kick.open());
     // On to a third socket, and back to the first.
-    replies.heard_at(client, 1, 5);
+    hear(client, 1, &kick);
     assert!(kick.open());
     drop(kick);
     let kick = watch(client);
-    replies.heard_at(client, 0, 6);
+    hear(client, 0, &kick);
     assert!(kick.open());
     assert_eq!(replies.len(), 0);
 
-    // A connection that ended is forgotten with its client's next move.
+    // A connection that ended is forgotten with the next move at its address.
     drop(kick);
+    drop(theirs);
     drop(watch(client));
-    replies.heard_at(client, 1, 7);
+    hear(client, 1, &Arc::new(PathKick::default()));
+    hear(other, 1, &Arc::new(PathKick::default()));
     assert!(replies.paths.lock().unwrap().is_empty());
     assert_eq!(replies.get(client), 1);
+    assert_eq!(replies.withheld(), 0);
 }
 
 /// Whoever writes source addresses on recorded datagrams fills the table with
@@ -885,29 +899,37 @@ fn the_address_of_a_connected_client_costs_no_other_client_its_entry() {
     drop(kicks);
 }
 
-/// A connection whose client has a new address is kicked for changes of socket at
-/// that address, and its entry there is kept like that of any connected client.
+/// The first packet of a connection from a new address moves the entry of that
+/// address before quinn has heard of the address at all, and the connection is
+/// kicked. Its entry there is then kept like that of any connected client.
 #[test]
 fn the_reply_table_follows_a_connection_to_a_new_address() {
     use crate::congestion::PathKick;
     let replies = ReplyPorts::new(Duration::from_secs(60), 16);
     let (before, after) = (addr("198.51.100.7:4000"), addr("198.51.100.7:4711"));
     let kick = Arc::new(PathKick::default());
-    replies.claim(before, &kick);
-    // Heard at the new address before anybody said so: no kick.
-    replies.heard_at(after, 1, 1);
-    assert!(!kick.open());
+    kick.confirm();
+    replies.claim_began(before, &kick);
+    replies.heard_authenticated(after, 1, &kick, false);
+    assert!(kick.open());
+    assert_eq!((replies.get(after), replies.get(before)), (1, 0));
     assert!(replies.claim(after, &kick));
     assert!(replies.knows(before) && replies.knows(after));
-    replies.heard_at(after, 2, 2);
-    assert!(kick.open());
+    assert_eq!(replies.claim_at(before, &kick), Some(Claim::Began));
+    assert_eq!(replies.claim_at(after, &kick), Some(Claim::Tried));
 
-    // The old address may belong to another connection by then: that one stays.
+    // The old address may belong to another connection by then: that one stays,
+    // and the address is no longer the first one's to move.
     let other = Arc::new(PathKick::default());
-    replies.claim(before, &other);
+    other.confirm();
+    replies.claim_began(before, &other);
     replies.release(before, &kick);
-    replies.heard_at(before, 1, 3);
+    replies.heard_authenticated(before, 1, &kick, false);
+    assert_eq!((replies.get(before), replies.withheld()), (0, 1));
+    assert!(!other.open());
+    replies.heard_authenticated(before, 1, &other, false);
     assert!(other.open());
+    assert_eq!(replies.get(before), 1);
     // An address of this connection that is gone is forgotten.
     replies.release(after, &kick);
     assert!(!replies.knows(after) && replies.knows(before));
@@ -935,7 +957,7 @@ fn a_connection_that_ends_costs_another_at_its_address_nothing() {
     assert!(replies.knows(address));
     replies.heard_at(other, 1, 2);
     assert_eq!((replies.get(address), replies.get(other)), (1, 0));
-    replies.heard_at(address, 2, 3);
+    replies.heard_authenticated(address, 2, &first, false);
     assert!(first.open());
     assert_eq!(replies.paths.lock().unwrap()[&address].len(), 1);
 
@@ -944,16 +966,16 @@ fn a_connection_that_ends_costs_another_at_its_address_nothing() {
     assert!(replies.claim(address, &later));
     drop(first);
     assert!(replies.knows(address));
-    replies.heard_at(address, 1, 4);
+    replies.heard_authenticated(address, 1, &later, false);
     assert!(later.open());
     replies.release(address, &later);
     assert!(!replies.knows(address));
     assert!(replies.paths.lock().unwrap().is_empty());
 }
 
-/// Every connection known at an address is kicked when the client there changes
-/// socket, and the table knows only so many at one address: one more is told so
-/// and can ask again.
+/// The table knows only so many connections at one address: one more is told so
+/// and can ask again. Of those it knows, the one whose packet shows the client on
+/// another socket is kicked, and no other.
 #[test]
 fn an_address_holds_a_few_connections_and_no_more() {
     use crate::congestion::PathKick;
@@ -969,8 +991,9 @@ fn an_address_holds_a_few_connections_and_no_more() {
     assert!(!replies.claim(address, &late));
     assert!(!replies.claim(address, &late));
     assert!(replies.claim(address, &kicks[0]), "known there already");
-    replies.heard_at(address, 1, 1);
-    assert!(kicks.iter().all(|kick| kick.open()) && !late.open());
+    replies.heard_authenticated(address, 1, &kicks[0], false);
+    assert!(kicks[0].open());
+    assert!(kicks[1..].iter().all(|kick| !kick.open()) && !late.open());
 
     // Releasing what the table does not know changes nothing.
     replies.release(address, &late);
@@ -982,7 +1005,7 @@ fn an_address_holds_a_few_connections_and_no_more() {
     // One of them ended: there is room, also before anything swept the table.
     kicks.pop();
     assert!(replies.claim(address, &late));
-    replies.heard_at(address, 2, 2);
+    replies.heard_authenticated(address, 2, &late, false);
     assert!(late.open());
     assert_eq!(
         replies.paths.lock().unwrap()[&address].len(),
@@ -997,7 +1020,7 @@ fn an_address_holds_a_few_connections_and_no_more() {
 /// Whoever holds a user's key can write a client's address on first flights and
 /// take every place at that address with connections whose handshakes never
 /// complete: his are not answered there. A connection whose handshake completed
-/// takes the place of one of those, at the address its client has shown to be at.
+/// takes the place of one of those, at the address its first flight came from.
 #[tokio::test]
 async fn a_completed_handshake_takes_the_place_of_one_that_did_not() {
     use crate::congestion::PathKick;
@@ -1012,30 +1035,26 @@ async fn a_completed_handshake_takes_the_place_of_one_that_did_not() {
         .map(|_| Arc::new(PathKick::default()))
         .collect();
     for kick in &begun {
-        assert!(replies.claim_shown(address, kick));
+        assert!(replies.claim_began(address, kick));
     }
     let known = |kicks: &[Arc<PathKick>]| {
         let paths = replies.paths.lock().unwrap();
         kicks
             .iter()
-            .filter(|kick| {
-                paths[&address]
-                    .iter()
-                    .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
-            })
+            .filter(|kick| paths[&address].iter().any(|known| known.is(kick)))
             .count()
     };
 
     // Not before its own handshake completed, and not at an address quinn only
     // tries for it.
     let client = Arc::new(PathKick::default());
-    assert!(!replies.claim_shown(address, &client));
+    assert!(!replies.claim_began(address, &client));
     client.confirm();
     assert!(told(&client).await, "worth asking again");
     assert!(!replies.claim(address, &client));
     assert_eq!(known(&begun), PATHS_PER_ADDRESS);
 
-    assert!(replies.claim_shown(address, &client));
+    assert!(replies.claim_began(address, &client));
     assert_eq!(known(&begun), PATHS_PER_ADDRESS - 1);
     assert_eq!(
         replies.paths.lock().unwrap()[&address].len(),
@@ -1049,25 +1068,30 @@ async fn a_completed_handshake_takes_the_place_of_one_that_did_not() {
         }
     }
     let gone = gone.expect("told");
-    assert!(!replies.claim_shown(address, &gone));
-    replies.heard_at(address, 1, 1);
+    assert!(!replies.claim_began(address, &gone));
+    // Nor does a packet of it move the entry of the address any more.
+    replies.heard_authenticated(address, 2, &gone, false);
+    assert_eq!((replies.get(address), replies.withheld()), (0, 1));
+    replies.heard_authenticated(address, 1, &client, false);
     assert!(client.open() && !gone.open());
+    assert_eq!(replies.get(address), 1);
 
     // Completed handshakes keep their places among each other.
     let mut clients = vec![client];
     for _ in 1..PATHS_PER_ADDRESS {
         let client = Arc::new(PathKick::default());
         client.confirm();
-        assert!(replies.claim_shown(address, &client));
+        assert!(replies.claim_began(address, &client));
         clients.push(client);
     }
     assert_eq!(known(&begun), 0);
     let late = Arc::new(PathKick::default());
     late.confirm();
-    assert!(!replies.claim_shown(address, &late));
+    assert!(!replies.claim_began(address, &late));
+    assert!(!replies.claim_stayed(address, &late));
     assert_eq!(known(&clients), PATHS_PER_ADDRESS);
     clients.pop();
-    assert!(replies.claim_shown(address, &late));
+    assert!(replies.claim_began(address, &late));
 }
 
 /// A verified first flight gets its entry from the socket, and the listener tells
@@ -1119,6 +1143,299 @@ fn the_entry_of_a_first_flight_waits_for_its_connection() {
     replies.heard_at(forged(5), 1, 22);
     assert_eq!(replies.get(never), 0);
     drop((kicks, kick));
+}
+
+/// Nearly every datagram comes from an address on the socket it is already
+/// answered from: its arrival is not noted.
+#[test]
+fn only_an_arrival_that_could_change_something_is_noted() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let client = addr("198.51.100.7:4000");
+    let kick = Arc::new(PathKick::default());
+    // Nobody is known: the first socket is where everybody is answered from.
+    assert_eq!(replies.needs_arrival(client, 0), None);
+    assert!(replies.needs_arrival(client, 1).is_some());
+    replies.heard_authenticated(client, 1, &kick, false);
+    // Known on the second socket and heard there in this second.
+    assert_eq!(replies.needs_arrival(client, 1), None);
+    assert!(replies.needs_arrival(client, 0).is_some());
+    assert!(replies.needs_arrival(client, 2).is_some());
+    // Heard there in another second: the entry is to be kept alive.
+    replies.heard_at(client, 1, 7);
+    assert!(replies.needs_arrival(client, 1).is_some());
+    // Nothing of this left a note, moved an entry or kicked anybody.
+    assert_eq!((replies.arrivals_pending(), replies.get(client)), (0, 1));
+}
+
+/// The entry of an address moves when a key of a connection opened a packet of
+/// a datagram from there and the packet was new.
+#[test]
+fn a_packet_that_was_opened_moves_the_entry_of_its_arrival() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (client, other) = (addr("198.51.100.7:4000"), addr("198.51.100.8:4000"));
+    let kick = Arc::new(PathKick::default());
+    let tag = |n: u8| [n; TAG_LEN];
+    let note = |n: u8, index: usize, remote: SocketAddr| {
+        let stamp = replies.needs_arrival(remote, index).expect("worth a note");
+        replies.arrived(&tag(n), index, remote, stamp);
+    };
+
+    // No note waits: nothing to look up.
+    replies.authenticated(&tag(1), true, &kick, None);
+    assert_eq!(replies.len(), 0);
+
+    note(1, 2, client);
+    assert_eq!((replies.get(client), replies.arrivals_pending()), (0, 1));
+    // The packet of another datagram changes nothing.
+    replies.authenticated(&tag(9), true, &kick, None);
+    assert_eq!((replies.get(client), replies.arrivals_pending()), (0, 1));
+    replies.authenticated(&tag(1), true, &kick, None);
+    assert_eq!((replies.get(client), replies.arrivals_pending()), (2, 0));
+    assert!(kick.open());
+
+    // A copy of the datagram that arrives on another socket before the packet was
+    // opened does not count: the first arrival does.
+    let kick = Arc::new(PathKick::default());
+    note(2, 2, other);
+    replies.arrived(&tag(2), 3, other, 0);
+    replies.authenticated(&tag(2), true, &kick, None);
+    assert_eq!((replies.get(other), replies.arrivals_pending()), (2, 0));
+    // One that arrives after it does not either: the packet is opened once more
+    // (quinn looks for duplicates after decryption) and its number is not new.
+    let kick = Arc::new(PathKick::default());
+    note(2, 3, other);
+    note(1, 0, client);
+    replies.authenticated(&tag(2), false, &kick, None);
+    replies.authenticated(&tag(1), false, &kick, None);
+    assert_eq!((replies.get(other), replies.get(client)), (2, 2));
+    assert_eq!(replies.arrivals_pending(), 0);
+    assert!(!kick.open());
+    assert_eq!(replies.withheld(), 0);
+}
+
+/// A datagram that passed the filter and that no key opens (it takes a connection
+/// id that somebody read on the path to make one) leaves a note nobody reads. It
+/// is given up, so that the packets of all connections stop looking for theirs.
+#[test]
+fn the_note_of_an_arrival_nobody_decrypted_is_given_up() {
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let client = addr("198.51.100.7:4000");
+    replies.arrived(&[1; TAG_LEN], 1, client, 0);
+    replies.expire_arrivals(ARRIVAL_SECONDS - 1);
+    assert_eq!(replies.arrivals_pending(), 1);
+    replies.expire_arrivals(ARRIVAL_SECONDS);
+    assert_eq!(replies.arrivals_pending(), 0);
+    // Looked through once in that time, whoever asks.
+    replies.arrived(&[2; TAG_LEN], 1, client, ARRIVAL_SECONDS as u16);
+    replies.arrived(&[3; TAG_LEN], 1, client, ARRIVAL_SECONDS as u16 + 1);
+    replies.expire_arrivals(ARRIVAL_SECONDS + 1);
+    assert_eq!(replies.arrivals_pending(), 2);
+    replies.expire_arrivals(2 * ARRIVAL_SECONDS);
+    assert_eq!(replies.arrivals_pending(), 1);
+    replies.expire_arrivals(3 * ARRIVAL_SECONDS + 1);
+    assert_eq!((replies.arrivals_pending(), replies.len()), (0, 0));
+}
+
+/// Whoever has a user's key can write any source address on the packets of his
+/// own connection. They open under his keys and are new, and do not move the
+/// entry of an address that is another connection's.
+#[test]
+fn a_connection_does_not_move_the_entry_of_an_address_that_is_anothers() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (hers, his) = (addr("198.51.100.7:4000"), addr("203.0.113.5:6000"));
+    let connection = |remote| {
+        let kick = Arc::new(PathKick::default());
+        kick.confirm();
+        assert!(replies.claim_began(remote, &kick));
+        kick
+    };
+    let (alice, eve) = (connection(hers), connection(his));
+    replies.heard_authenticated(hers, 1, &alice, false);
+    replies.heard_authenticated(his, 2, &eve, false);
+    assert_eq!((replies.get(hers), replies.get(his)), (1, 2));
+    let alice = {
+        // A kick is not given twice in a moment: a new one to see the next.
+        drop(alice);
+        connection(hers)
+    };
+
+    // His packets with her address on them, to his port.
+    let mut withheld = 0;
+    let mut tries = |claimed: Option<Claim>| {
+        replies.heard_authenticated(hers, 2, &eve, false);
+        withheld += 1;
+        assert_eq!((replies.get(hers), replies.withheld()), (1, withheld));
+        assert!(!alice.open());
+        assert_eq!(replies.claim_at(hers, &eve), claimed);
+    };
+    tries(None);
+    // quinn takes the first of them for a change of address and tries the
+    // address: his connection is known there, and that is all.
+    assert!(replies.claim(hers, &eve));
+    tries(Some(Claim::Tried));
+    // He keeps it up for half a minute, and his connection counts as one that
+    // stayed there. Hers began there.
+    assert!(replies.claim_stayed(hers, &eve));
+    tries(Some(Claim::Stayed));
+    // What quinn tries afterwards does not take that back, nor add to it.
+    assert!(replies.claim(hers, &eve));
+    tries(Some(Claim::Stayed));
+
+    // Her own packets move her entry as before, and only she is kicked.
+    replies.heard_authenticated(hers, 3, &alice, false);
+    assert_eq!((replies.get(hers), replies.withheld()), (3, withheld));
+    assert!(alice.open());
+
+    // An address at which a connection stayed is that connection's against one
+    // that only tries it, and two that stayed or two that only try are equals.
+    let (moved, tried) = (addr("198.51.100.7:4711"), addr("198.51.100.7:4712"));
+    assert!(replies.claim_stayed(moved, &alice));
+    assert!(replies.claim(moved, &eve));
+    replies.heard_authenticated(moved, 2, &eve, false);
+    assert_eq!((replies.get(moved), replies.withheld()), (0, withheld + 1));
+    replies.heard_authenticated(moved, 1, &alice, false);
+    assert_eq!(replies.get(moved), 1);
+    assert!(replies.claim(tried, &alice));
+    replies.heard_authenticated(tried, 2, &eve, false);
+    replies.heard_authenticated(tried, 2, &alice, false);
+    assert_eq!((replies.get(tried), replies.withheld()), (2, withheld + 1));
+
+    // A connection whose handshake did not complete holds no address against
+    // anybody: its first flight may have had any address written on it.
+    let begun = addr("198.51.100.9:4000");
+    let never = Arc::new(PathKick::default());
+    assert!(replies.claim_began(begun, &never));
+    replies.heard_authenticated(begun, 2, &eve, false);
+    assert_eq!((replies.get(begun), replies.withheld()), (2, withheld + 1));
+
+    // Once her connection ended, the address is nobody's.
+    drop(alice);
+    replies.heard_authenticated(hers, 2, &eve, false);
+    assert_eq!((replies.get(hers), replies.withheld()), (2, withheld + 1));
+}
+
+/// A first flight has a source address that nothing has verified. Where a
+/// connection lives whose handshake completed, the flight moves nothing and
+/// kicks nobody; its answers still leave from the socket it came to.
+#[test]
+fn a_first_flight_does_not_move_the_entry_of_a_connected_client() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (hers, fresh) = (addr("198.51.100.7:4000"), addr("198.51.100.8:4000"));
+    let key = ReplyPorts::key(hers);
+
+    // Nobody lives at the address: the flight is heard like before.
+    replies.heard_first_flight(fresh, 2);
+    assert_eq!((replies.get(fresh), replies.flight_port(fresh)), (2, None));
+    // Nor does a connection whose handshake did not complete hold it.
+    let begun = Arc::new(PathKick::default());
+    assert!(replies.claim_began(fresh, &begun));
+    replies.heard_first_flight(fresh, 3);
+    assert_eq!((replies.get(fresh), replies.flight_port(fresh)), (3, None));
+    assert!(!begun.open());
+
+    let alice = Arc::new(PathKick::default());
+    alice.confirm();
+    assert!(replies.claim_began(hers, &alice));
+    replies.heard_authenticated(hers, 1, &alice, false);
+    drop(alice);
+    let alice = Arc::new(PathKick::default());
+    alice.confirm();
+    assert!(replies.claim_began(hers, &alice));
+    assert_eq!(replies.needs_arrival(hers, 1), None);
+
+    // A first flight with her address on it, to another socket.
+    replies.heard_first_flight(hers, 2);
+    assert_eq!(replies.get(hers), 1, "her packets leave as before");
+    assert_eq!(
+        replies.flight_port(hers),
+        Some(2),
+        "the answer to the flight"
+    );
+    assert_eq!(replies.flight_port(fresh), None);
+    assert!(!alice.open());
+    // Its Handshake packet is waited for, also on the socket she is known on.
+    assert!(replies.needs_arrival(hers, 1).is_some());
+    assert!(replies.needs_arrival(hers, 2).is_some());
+    // The flight came of somebody else: no Handshake packet follows, and the
+    // socket of the flight is forgotten after a moment.
+    assert_eq!(replies.flight_at(&key, FLIGHT_SECONDS - 1), Some(2));
+    assert_eq!(replies.flight_at(&key, FLIGHT_SECONDS), None);
+    assert_eq!(replies.flights_len.load(Ordering::Relaxed), 0);
+    assert_eq!(replies.flight_port(hers), None);
+    assert_eq!(replies.needs_arrival(hers, 1), None);
+
+    // It was she who began again from the same address: the Handshake packet of
+    // the new connection opens, and moves the entry whatever lives there.
+    replies.heard_first_flight(hers, 2);
+    let again = Arc::new(PathKick::default());
+    assert!(replies.claim_began(hers, &again));
+    replies.heard_authenticated(hers, 2, &again, true);
+    assert_eq!((replies.get(hers), replies.flight_port(hers)), (2, None));
+    assert!(again.open() && !alice.open());
+    assert_eq!(replies.withheld(), 0);
+    // The address on a note is that of the first datagram with the packet's tag,
+    // which somebody on the path may have sent ahead as a copy with another
+    // address on it. A Handshake packet moves the entry of the address its
+    // connection began at without being asked, and of no other.
+    let third = Arc::new(PathKick::default());
+    assert!(replies.claim_began(fresh, &third));
+    replies.arrived(&[7; TAG_LEN], 3, hers, 0);
+    replies.authenticated(&[7; TAG_LEN], true, &third, Some(fresh));
+    assert_eq!((replies.get(hers), replies.withheld()), (2, 1));
+    assert!(!third.open());
+    replies.arrived(&[8; TAG_LEN], 1, fresh, 0);
+    replies.authenticated(&[8; TAG_LEN], true, &third, Some(fresh));
+    assert_eq!((replies.get(fresh), replies.withheld()), (1, 1));
+    assert!(third.open());
+}
+
+/// When all places at an address are taken, a connection that began there takes
+/// that of one that only came there later.
+#[test]
+fn the_connection_that_began_at_an_address_gets_a_place_there() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let address = addr("198.51.100.7:4000");
+    let confirmed = || {
+        let kick = Arc::new(PathKick::default());
+        kick.confirm();
+        kick
+    };
+    // Connections of one user, each made to stay at the address of another.
+    let stayed: Vec<_> = (0..PATHS_PER_ADDRESS).map(|_| confirmed()).collect();
+    for kick in &stayed {
+        assert!(replies.claim_stayed(address, kick));
+    }
+    let one_more = confirmed();
+    assert!(!replies.claim(address, &one_more));
+    assert!(!replies.claim_stayed(address, &one_more));
+    // The client whose address it is begins a connection.
+    let client = confirmed();
+    assert!(replies.claim_began(address, &client));
+    assert_eq!(replies.claim_at(address, &client), Some(Claim::Began));
+    assert_eq!(
+        stayed
+            .iter()
+            .filter(|kick| replies.claim_at(address, kick).is_some())
+            .count(),
+        PATHS_PER_ADDRESS - 1
+    );
+    // The address is the client's against all of them.
+    for kick in &stayed {
+        replies.heard_authenticated(address, 2, kick, false);
+    }
+    assert_eq!(replies.get(address), 0);
+    assert_eq!(replies.withheld(), PATHS_PER_ADDRESS as u64);
+    replies.heard_authenticated(address, 1, &client, false);
+    assert_eq!(replies.get(address), 1);
+    // What a connection is known as only grows.
+    assert!(replies.claim(address, &client));
+    assert!(replies.claim_stayed(address, &client));
+    assert_eq!(replies.claim_at(address, &client), Some(Claim::Began));
 }
 
 #[test]
@@ -1193,7 +1510,7 @@ async fn a_listener_on_several_ports_answers_from_the_port_last_heard() {
     let counters = Arc::new(SocketCounters::default());
     let server = BudSocket::listening(
         sockets,
-        ReplyPorts::new(Duration::from_secs(60), 16),
+        Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
         Mask::new(&KEY),
         Arc::new(RejectMarked),
         counters.clone(),
@@ -1212,6 +1529,12 @@ async fn a_listener_on_several_ports_answers_from_the_port_last_heard() {
     })
     .unwrap();
 
+    let replies = server.replies().unwrap();
+    let kick = Arc::new(crate::congestion::PathKick::default());
+    let tag = |datagram: &[u8]| *datagram.last_chunk::<TAG_LEN>().unwrap();
+    // What the key of the client's connection says when it opened a packet.
+    let opened = |datagram: &[u8], fresh| replies.authenticated(&tag(datagram), fresh, &kick, None);
+
     // One datagram to each port; all of them come out of the one socket.
     for (index, port) in ports.iter().enumerate() {
         plain_send(&client, *port, &plain(100 + index, 0x40, index as u8)).await;
@@ -1220,11 +1543,41 @@ async fn a_listener_on_several_ports_answers_from_the_port_last_heard() {
     got.sort();
     assert_eq!(got.len(), 3);
     assert!(got.iter().all(|(_, from)| *from == client_addr));
-    // Heard last on the third port: answered from there.
-    plain_send(&client, ports[2], &plain(90, 0x40, 9)).await;
+    // That a datagram passed the filter moves nothing: where it arrived is noted
+    // for the key that opens its packet. Not on the first port, where the client
+    // is answered from anyway.
+    assert_eq!((replies.get(client_addr), replies.len()), (0, 0));
+    assert_eq!(replies.arrivals_pending(), 2);
+    // The packets are opened: the client is answered from the port of the last.
+    for index in 0..3 {
+        opened(&plain(100 + index, 0x40, index as u8), true);
+    }
+    assert_eq!(replies.arrivals_pending(), 0);
+    assert_eq!(replies.get(client_addr), 2);
+    assert!(kick.open());
+    // A packet that opened and was not new (an old one, sent again by somebody)
+    // takes its note along and moves nothing.
+    plain_send(&client, ports[1], &plain(91, 0x40, 9)).await;
     assert_eq!(read_all(&server, 1).await.len(), 1);
-    assert_eq!(server.replies().unwrap().get(client_addr), 2);
-    let mut buf = [0u8; 2048];
+    assert_eq!(replies.arrivals_pending(), 1);
+    opened(&plain(91, 0x40, 9), false);
+    assert_eq!(
+        (replies.arrivals_pending(), replies.get(client_addr)),
+        (0, 2)
+    );
+    // On the port the client is known on, a datagram leaves a note once in a
+    // second at most.
+    for second in 0..20 {
+        plain_send(&client, ports[2], &plain(92, 0x40, second)).await;
+    }
+    assert_eq!(read_all(&server, 20).await.len(), 20);
+    assert!(replies.arrivals_pending() <= 2);
+    opened(&plain(92, 0x40, 0), true);
+    assert_eq!(
+        (replies.arrivals_pending(), replies.get(client_addr)),
+        (0, 2)
+    );
+
     let reply = async |server: &BudSocket, to: SocketAddr, peer: &tokio::net::UdpSocket| {
         plain_send(server, to, &plain(80, 0x40, 1)).await;
         let mut buf = [0u8; 2048];
@@ -1234,21 +1587,144 @@ async fn a_listener_on_several_ports_answers_from_the_port_last_heard() {
             .unwrap()
             .1
     };
-    // A client nobody heard of is answered from the first port.
+    // A client nobody heard of is answered from the first port,
     assert_eq!(
         reply(&server, peer.local_addr().unwrap(), &peer).await,
         ports[0]
     );
-    // The known one from its port; a datagram the filter dropped does not move it.
-    plain_send(&client, ports[1], &plain(90, 0x40, 0xee)).await;
+    // the known one from its port.
+    plain_send(&server, client_addr, &plain(80, 0x40, 1)).await;
+    let answer = read_all(&client, 1).await;
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].1, ports[2]);
+    // A datagram the filter dropped leaves no note.
+    plain_send(&client, ports[1], &plain(93, 0x40, 0xee)).await;
     assert!(read_all(&server, 1).await.is_empty());
-    assert_eq!(server.replies().unwrap().get(client_addr), 2);
+    assert_eq!(
+        (replies.arrivals_pending(), replies.get(client_addr)),
+        (0, 2)
+    );
     // Back on the first port, the entry goes.
-    plain_send(&client, ports[0], &plain(90, 0x40, 3)).await;
+    plain_send(&client, ports[0], &plain(94, 0x40, 3)).await;
     assert_eq!(read_all(&server, 1).await.len(), 1);
-    assert_eq!(server.replies().unwrap().len(), 0);
-    let _ = &mut buf;
+    assert_eq!((replies.arrivals_pending(), replies.len()), (1, 1));
+    opened(&plain(94, 0x40, 3), true);
+    assert_eq!((replies.arrivals_pending(), replies.len()), (0, 0));
     assert!(format!("{server:?}").contains("sockets: 3"));
+}
+
+/// Says of a datagram whose second byte is `0xf1` that it is a verified first
+/// flight, of `0xf0` that it is one that came before; admits the others.
+struct Flights;
+
+impl Admission for Flights {
+    fn admit(&self, _shape: Shape, datagram: &[u8], _remote: SocketAddr) -> Admit {
+        match datagram[1] {
+            0xf1 => Admit::FirstFlight { fresh: true },
+            0xf0 => Admit::FirstFlight { fresh: false },
+            _ => Admit::Accept,
+        }
+    }
+}
+
+/// A verified first flight is heard at once: there is no key yet that could open
+/// anything. Its answer leaves from the port it came to. A copy of it is not
+/// heard again, and where a connection lives the flight moves nothing: only the
+/// packets with a long header go to its port, which a connection whose handshake
+/// completed does not send.
+#[tokio::test]
+async fn a_first_flight_is_answered_from_the_port_it_came_to() {
+    use crate::congestion::PathKick;
+    let sockets: Vec<std::net::UdpSocket> = (0..3)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    let server = BudSocket::listening(
+        sockets,
+        Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+        Mask::new(&KEY),
+        Arc::new(Flights),
+        Arc::default(),
+    )
+    .unwrap();
+    let replies = server.replies().unwrap();
+    let (client, _) = socket();
+    let client_addr = client.local_addr().unwrap();
+    // Where the server's next datagram to the client comes from; `first` is its
+    // first byte, which says whether its header is a long one.
+    let answer = async |first: u8| {
+        plain_send(&server, client_addr, &plain(80, first, 1)).await;
+        let got = read_all(&client, 1).await;
+        assert_eq!(got.len(), 1);
+        got[0].1
+    };
+
+    plain_send(&client, ports[1], &plain(1200, 0xc0, 0xf1)).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(
+        (replies.get(client_addr), replies.arrivals_pending()),
+        (1, 0)
+    );
+    assert_eq!(
+        (answer(0xc0).await, answer(0x40).await),
+        (ports[1], ports[1])
+    );
+    // The same datagram once more, to another port: passed on to quinn, which
+    // knows it for a duplicate, and nothing else.
+    plain_send(&client, ports[2], &plain(1200, 0xc0, 0xf0)).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(
+        (replies.get(client_addr), replies.arrivals_pending()),
+        (1, 0)
+    );
+    // The flight again under a new packet number, to the port the client went on
+    // to because the first one did not answer.
+    plain_send(&client, ports[2], &plain(1200, 0xc0, 0xf1)).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(replies.get(client_addr), 2);
+    assert_eq!(
+        (answer(0xc0).await, answer(0x40).await),
+        (ports[2], ports[2])
+    );
+
+    // The handshake completed, and the client is known at its address.
+    let kick = Arc::new(PathKick::default());
+    kick.confirm();
+    assert!(replies.claim_began(client_addr, &kick));
+    // A first flight with that address on it comes to another port.
+    plain_send(&client, ports[1], &plain(1200, 0xc0, 0xf1)).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(replies.get(client_addr), 2);
+    assert!(!kick.open());
+    // The answer to the flight leaves from there, and the packets of the
+    // connection from where they did before.
+    assert_eq!(
+        (answer(0xe0).await, answer(0x40).await),
+        (ports[1], ports[2])
+    );
+    // The Handshake packet of the new connection is waited for on any port: it
+    // was the client that began again.
+    let handshake = plain(300, 0x41, 2);
+    plain_send(&client, ports[1], &handshake).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(replies.arrivals_pending(), 1);
+    let again = Arc::new(PathKick::default());
+    assert!(replies.claim_began(client_addr, &again));
+    replies.authenticated(
+        handshake.last_chunk::<TAG_LEN>().unwrap(),
+        true,
+        &again,
+        Some(client_addr),
+    );
+    assert_eq!(
+        (replies.get(client_addr), replies.flight_port(client_addr)),
+        (1, None)
+    );
+    assert_eq!(
+        (answer(0xe0).await, answer(0x40).await),
+        (ports[1], ports[1])
+    );
+    assert!(again.open() && !kick.open());
 }
 
 /// A socket set does not starve a quiet port behind a busy one, and a poller on it
@@ -1262,7 +1738,7 @@ async fn every_port_of_a_listener_gets_read() {
     let server = Arc::new(
         BudSocket::listening(
             sockets,
-            ReplyPorts::new(Duration::from_secs(60), 16),
+            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
             Mask::new(&KEY),
             Arc::new(AdmitAll),
             Arc::default(),
@@ -1373,12 +1849,20 @@ async fn a_hopping_client_sends_to_its_port_and_takes_every_port_of_the_set() {
     assert_eq!(read_all(&servers[1], 1).await.len(), 1);
     assert!(read_all(&servers[0], 1).await.is_empty());
 
-    // From the port in use: delivered under the canonical address, and an answer.
+    // From the port in use: delivered under the canonical address. That it passed
+    // the filter is no answer yet: where it came from is noted for the key that
+    // opens its packet.
+    let current = addrs[1].port();
+    let tag = |datagram: &[u8]| *datagram.last_chunk::<TAG_LEN>().unwrap();
     plain_send(&servers[1], client_addr, &plain(70, 0x40, 2)).await;
     let got = read_all(&client, 1).await;
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1, canonical);
-    // From another port of the set: delivered the same way.
+    assert_eq!(
+        (shared.arrivals_pending(), shared.answered(current)),
+        (1, false)
+    );
+    // From another port of the set: delivered the same way, and not noted.
     plain_send(&servers[2], client_addr, &plain(71, 0x40, 3)).await;
     let got = read_all(&client, 1).await;
     assert_eq!((got.len(), got[0].1), (1, canonical));
@@ -1386,10 +1870,44 @@ async fn a_hopping_client_sends_to_its_port_and_takes_every_port_of_the_set() {
     plain_send(&servers[3], client_addr, &plain(72, 0x40, 4)).await;
     let got = read_all(&client, 1).await;
     assert_eq!((got.len(), got[0].1), (1, addrs[3]));
+    assert_eq!(
+        (shared.arrivals_pending(), shared.answered(current)),
+        (1, false)
+    );
 
-    // Only the datagram from the port in use counted as an answer: three more
-    // datagrams and two seconds would be needed to leave the port, and the request of
-    // the tunnel does it at once.
+    // A packet that opened and was not new (a recorded datagram, sent again) is no
+    // answer and takes its note along; one that was new is.
+    shared.authenticated(&tag(&plain(71, 0x40, 3)), true);
+    assert_eq!(
+        (shared.arrivals_pending(), shared.answered(current)),
+        (1, false)
+    );
+    shared.authenticated(&tag(&plain(70, 0x40, 2)), false);
+    assert_eq!(
+        (shared.arrivals_pending(), shared.answered(current)),
+        (0, false)
+    );
+    plain_send(&servers[1], client_addr, &plain(73, 0x40, 2)).await;
+    assert_eq!(read_all(&client, 1).await.len(), 1);
+    shared.authenticated(&tag(&plain(73, 0x40, 2)), true);
+    assert_eq!(
+        (shared.arrivals_pending(), shared.answered(current)),
+        (0, true)
+    );
+    // While the port counts as answered, nothing more is noted.
+    plain_send(&servers[1], client_addr, &plain(74, 0x40, 2)).await;
+    assert_eq!(read_all(&client, 1).await.len(), 1);
+    assert_eq!(shared.arrivals_pending(), 0);
+    // The send path looks, and the next datagram is noted again.
+    plain_send(&client, canonical, &plain(100, 0x40, 6)).await;
+    assert_eq!(read_all(&servers[1], 1).await.len(), 1);
+    assert!(!shared.answered(current));
+    plain_send(&servers[1], client_addr, &plain(75, 0x40, 2)).await;
+    assert_eq!(read_all(&client, 1).await.len(), 1);
+    assert_eq!(shared.arrivals_pending(), 1);
+
+    // Three more datagrams and two seconds would be needed to leave the port, and
+    // the request of the tunnel does it at once.
     assert_eq!(shared.stats().current_port, addrs[1].port());
     shared.request_leave(shared.generation());
     plain_send(&client, canonical, &plain(100, 0x40, 5)).await;
