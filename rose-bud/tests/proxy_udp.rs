@@ -475,6 +475,68 @@ async fn users_are_accounted_separately() {
     assert_eq!(server.connection_count(), 2);
 }
 
+/// A dialer that limits the speed of a user answers the count of a UDP packet with a
+/// pause. The relay waits it out before the next packet of that direction: the packets
+/// of a limited user come late, in order, and none is dropped for it. A connection
+/// that closes in the middle of a pause does not wait for its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_the_dialer_asks_for_holds_the_next_packet_back() {
+    const PAUSE: Duration = Duration::from_millis(150);
+    const PACKETS: u8 = 5;
+    let none = Duration::ZERO;
+    for (what, up, down) in [("up", PAUSE, none), ("down", none, PAUSE)] {
+        let server = ProxyServer::start().await;
+        let echo = UdpEcho::start().await;
+        let client = BudClient::new(server.client_config()).expect("client");
+        let mut session = client.udp_session();
+        // The flow is bound before the limit begins.
+        let (answer, _) = exchange(&mut session, &echo.destination(), &[0xff; 100]).await;
+        assert_eq!(answer.len(), 100);
+
+        server.dialer.pause_udp(up, down);
+        let started = std::time::Instant::now();
+        for seed in 0..PACKETS {
+            session
+                .send_to(&[seed; 100], &echo.destination())
+                .await
+                .expect("send_to");
+        }
+        for seed in 0..PACKETS {
+            let (answer, _) = within("udp answer", session.recv_from())
+                .await
+                .expect("session closed");
+            assert_eq!(answer[..], [seed; 100], "{what}: packet {seed}");
+        }
+        // A pause lies between every two of them.
+        let took = started.elapsed();
+        assert!(
+            took >= PAUSE * (u32::from(PACKETS) - 1),
+            "{what}: {PACKETS} packets passed in {took:?}"
+        );
+    }
+
+    // A pause far longer than the test: the packet it follows has passed, and closing
+    // ends the relay all the same.
+    let server = ProxyServer::start().await;
+    let echo = UdpEcho::start().await;
+    let client = BudClient::new(server.client_config()).expect("client");
+    let mut session = client.udp_session();
+    server
+        .dialer
+        .pause_udp(Duration::from_secs(600), Duration::from_secs(600));
+    let (answer, _) = exchange(&mut session, &echo.destination(), b"ping").await;
+    assert_eq!(&answer[..], b"ping");
+    assert_eq!(server.server.live_udp_relays(), 1);
+    client.close();
+    within("relay gone", async {
+        while server.server.live_udp_relays() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(server.server.udp_sessions(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_sessions_lose_their_socket() {
     let server = ProxyServer::start_with(|config| {

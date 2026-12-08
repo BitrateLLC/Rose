@@ -76,6 +76,7 @@ pub struct RecordingDialer {
     udp_redirects: Mutex<HashMap<u16, SocketAddr>>,
     udp_hosts: Mutex<HashMap<String, Vec<IpAddr>>>,
     udp_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    udp_pauses: Mutex<(Duration, Duration)>,
     denied_users: Mutex<Vec<String>>,
 }
 
@@ -153,6 +154,13 @@ impl RecordingDialer {
         }
     }
 
+    /// Asks for a pause after every UDP packet counted from now on, as a dialer with
+    /// a speed limit does: `up` after one towards its destination, `down` after one
+    /// towards the client.
+    pub fn pause_udp(&self, up: Duration, down: Duration) {
+        *self.udp_pauses.lock().unwrap() = (up, down);
+    }
+
     /// Refuses every session of `user` from now on.
     pub fn deny_user(&self, user: &str) {
         self.denied_users.lock().unwrap().push(user.to_string());
@@ -189,10 +197,17 @@ impl Dialer for RecordingDialer {
         Ok(Some(counters))
     }
 
-    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) {
+    fn record_udp(&self, context: &SessionContext, up_bytes: u64, down_bytes: u64) -> Duration {
         let counters = self.counters(context);
         counters.udp_up.fetch_add(up_bytes, Ordering::Relaxed);
         counters.udp_down.fetch_add(down_bytes, Ordering::Relaxed);
+        let (up, down) = *self.udp_pauses.lock().unwrap();
+        match (up_bytes > 0, down_bytes > 0) {
+            (true, true) => up.max(down),
+            (true, false) => up,
+            (false, true) => down,
+            (false, false) => Duration::ZERO,
+        }
     }
 
     fn resolve_udp<'a>(

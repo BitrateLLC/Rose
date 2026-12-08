@@ -875,7 +875,22 @@ impl<D: Dialer + 'static> UdpRelay<D> {
             result => result,
         };
         if let Ok(sent) = sent {
-            self.dialer.record_udp(&self.context, sent as u64, 0);
+            let pause = self.dialer.record_udp(&self.context, sent as u64, 0);
+            self.pause(pause).await;
+        }
+    }
+
+    /// Waits as long as the dialer asked for when a packet was counted: that is how
+    /// the speed limit of a user reaches UDP. Whoever relays the next packet waits
+    /// here, so packets come late and are lost only once the buffers before this point
+    /// are full. Nothing is waited for once the connection is gone.
+    async fn pause(&self, pause: Duration) {
+        if pause.is_zero() {
+            return;
+        }
+        tokio::select! {
+            () = rose_core::wait_udp_rate_limit(pause) => {}
+            _ = self.connection.closed() => {}
         }
     }
 
@@ -892,7 +907,10 @@ impl<D: Dialer + 'static> UdpRelay<D> {
         let mut datagrams = Vec::new();
         // Whether the session still owns this socket when the loop is left.
         let mut orphaned = false;
+        // What the dialer asked to wait when the last packet was counted.
+        let mut pause = Duration::ZERO;
         'receive: loop {
+            self.pause(std::mem::take(&mut pause)).await;
             let received = tokio::select! {
                 received = socket.recv_from(&mut buffer) => received,
                 _ = closed.changed() => break,
@@ -910,7 +928,7 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                 break;
             };
             last_active.store(self.now_ms(), Ordering::Relaxed);
-            self.dialer.record_udp(&self.context, 0, len as u64);
+            pause = self.dialer.record_udp(&self.context, 0, len as u64);
             let key = FlowKey {
                 session: session_id,
                 dest: Destination::from(canonical_address(source)),
