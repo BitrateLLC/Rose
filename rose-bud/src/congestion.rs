@@ -1102,9 +1102,12 @@ impl ClosePass {
     /// pass by quinn itself, which does that when a packet it received breaks the
     /// protocol, and by whoever calls quinn's own `close`.
     ///
-    /// The driver found the window full when the connection was closed, and nothing
-    /// is certain to wake it again: a packet from the peer does, or a stream that is
-    /// dropped, when there is one. Closing once more would, and would put
+    /// The driver found the window full when the connection was closed. With the
+    /// pass open and nothing else, it looks again when a packet of the peer comes,
+    /// or at the latest when the timer that ends the connection runs out, three
+    /// probe timeouts after the close: quinn that closes a connection by itself
+    /// tells whoever waits for the end only after its driver has given up. So the
+    /// driver is woken here. Closing once more would do it, and would put
     /// `LocallyClosed` in the place of the reason the connection has. Setting a limit
     /// of the connection wakes it as well (quinn `connection.rs`,
     /// `Connection::set_send_window`), and the limit on what a closed connection

@@ -1045,8 +1045,8 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   (1024 gaps in the data of one stream, for one).
 
   Not covered is one connection of a server, and one that is held without a
-  `BudClient` (`BudConnection`), when it is closed by the library's own `close`, by
-  the library itself, or by dropping its last handle. The window of a server's
+  `BudClient` (`BudConnecting`, `BudConnection`), when it is closed by the library's
+  own `close`, by the library itself, or by dropping its last handle. The window of a server's
   connections is opened for all connections of a listener at once, so it cannot be
   opened for one. A server closes one connection in two places: one whose handshake
   was not confirmed in time, and one that it cannot hand out because the accept
@@ -1061,10 +1061,13 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   message. The library looks at the window again when it is woken: by closing a
   second time where this implementation closed the connection, by setting a limit of
   the connection where something else did (a second close would put its own reason in
-  the place of the one the connection has). `a_close_leaves_past_a_full_window`,
+  the place of the one the connection has). Without that the close would still
+  leave, late: with the next packet of the peer, or when the timer that ends the
+  connection runs out. `a_close_leaves_past_a_full_window`,
   `a_client_s_connection_closed_by_the_library_tells_the_server` and
   `closing_a_listener_reaches_clients_past_full_windows` in
-  `tests/proxy_congestion.rs` MUST be re-run for every library upgrade.
+  `tests/proxy_congestion.rs`, and `a_released_close_leaves_at_once` in
+  `tests/unit/connector.rs`, MUST be re-run for every library upgrade.
 
 ## 13. Proxy layer: hello and settings
 

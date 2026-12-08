@@ -1513,7 +1513,10 @@ async fn a_close_leaves_past_a_full_window() {
 /// closes one by itself when a packet it received breaks the protocol, and a client
 /// treats that the same way: it lets the last packet of a connection out whatever
 /// closed it. No peer in these tests can be made to break the protocol, so that
-/// beginning is not shown here; what follows it is.
+/// beginning is not shown here; what follows it is. Here the client learns of the
+/// end before the connection's driver has looked at the window; the other order,
+/// which is the one of a close that the library begins, is that of
+/// `a_released_close_leaves_at_once` in `tests/unit/connector.rs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_s_connection_closed_by_the_library_tells_the_server() {
     let _quiet = quiet().await;
