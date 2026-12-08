@@ -8,8 +8,9 @@ use aes::{Aes128, Aes256};
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce};
 use bytes::BytesMut;
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use chacha20::ChaCha20;
+use chacha20::ChaChaCore;
+use chacha20::cipher::consts::U10;
+use chacha20::cipher::{Block as CipherBlock, KeyIvInit, StreamCipherCore, StreamCipherSeekCore};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::Signer as EdSigner;
 use hkdf::Hkdf;
@@ -2096,10 +2097,22 @@ impl PureHeaderKey {
                 mask.copy_from_slice(&block[..5]);
             }
             Self::ChaCha20(key) => {
+                // RFC 9001 section 5.4.4: the mask is the start of the ChaCha20 block
+                // (RFC 8439 section 2.3) whose counter is the first four bytes of the
+                // sample, little endian, and whose nonce is the other twelve.
+                //
+                // The block is taken from the cipher core. The stream interface of the
+                // crate counts the key stream that is left and takes the last block of
+                // the 32-bit counter for its end, so `apply_keystream` panics for a
+                // sample that begins with `ff ff ff ff`. The sample is ciphertext, and
+                // the mask is computed before the packet is authenticated: anybody who
+                // can send a packet to a connection chooses it.
                 let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                let mut cipher = ChaCha20::new(key.into(), sample[4..16].into());
-                cipher.seek(u64::from(counter) * 64);
-                cipher.apply_keystream(&mut mask);
+                let mut core = ChaChaCore::<U10>::new(key.into(), sample[4..16].into());
+                core.set_block_pos(counter);
+                let mut block = CipherBlock::<ChaChaCore<U10>>::default();
+                core.write_keystream_block(&mut block);
+                mask.copy_from_slice(&block[..5]);
             }
         }
         Ok(mask)
@@ -2239,6 +2252,150 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertForTest {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert_eq!(digits.len() % 2, 0);
+        digits
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// The ChaCha20 block function, written out from RFC 8439 section 2.3 and
+    /// independent of the `chacha20` crate.
+    fn rfc8439_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+        fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+            state[a] = state[a].wrapping_add(state[b]);
+            state[d] = (state[d] ^ state[a]).rotate_left(16);
+            state[c] = state[c].wrapping_add(state[d]);
+            state[b] = (state[b] ^ state[c]).rotate_left(12);
+            state[a] = state[a].wrapping_add(state[b]);
+            state[d] = (state[d] ^ state[a]).rotate_left(8);
+            state[c] = state[c].wrapping_add(state[d]);
+            state[b] = (state[b] ^ state[c]).rotate_left(7);
+        }
+        let word = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+        let mut initial = [0u32; 16];
+        initial[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+        for (i, chunk) in key.chunks(4).enumerate() {
+            initial[4 + i] = word(chunk);
+        }
+        initial[12] = counter;
+        for (i, chunk) in nonce.chunks(4).enumerate() {
+            initial[13 + i] = word(chunk);
+        }
+        let mut state = initial;
+        for _ in 0..10 {
+            quarter_round(&mut state, 0, 4, 8, 12);
+            quarter_round(&mut state, 1, 5, 9, 13);
+            quarter_round(&mut state, 2, 6, 10, 14);
+            quarter_round(&mut state, 3, 7, 11, 15);
+            quarter_round(&mut state, 0, 5, 10, 15);
+            quarter_round(&mut state, 1, 6, 11, 12);
+            quarter_round(&mut state, 2, 7, 8, 13);
+            quarter_round(&mut state, 3, 4, 9, 14);
+        }
+        let mut block = [0u8; 64];
+        for (i, out) in block.chunks_mut(4).enumerate() {
+            out.copy_from_slice(&state[i].wrapping_add(initial[i]).to_le_bytes());
+        }
+        block
+    }
+
+    /// RFC 8439 section 2.3.2: the reference above is the RFC's block function.
+    #[test]
+    fn rfc8439_reference_block_matches_the_rfc_test_vector() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let nonce: [u8; 12] = unhex("000000090000004a00000000").try_into().unwrap();
+        let expected = unhex(
+            "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
+             d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
+        );
+        assert_eq!(
+            rfc8439_block(&key, 1, &nonce).as_slice(),
+            expected.as_slice()
+        );
+    }
+
+    /// The header mask is the start of the RFC 8439 block at the counter the sample
+    /// names, for every counter: the last one of the 32-bit range used to panic.
+    #[test]
+    fn chacha20_header_mask_is_the_rfc8439_block_at_the_sample_counter() {
+        let key: [u8; 32] = std::array::from_fn(|i| 0xa0 ^ (i as u8).wrapping_mul(7));
+        let nonce: [u8; 12] = std::array::from_fn(|i| 0x31 + i as u8);
+        let header_key = PureHeaderKey::ChaCha20(key);
+        for counter in [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff] {
+            let mut sample = [0u8; 16];
+            sample[..4].copy_from_slice(&counter.to_le_bytes());
+            sample[4..].copy_from_slice(&nonce);
+            let mask = header_key.compute_mask(&sample).unwrap();
+            assert_eq!(
+                mask.as_slice(),
+                &rfc8439_block(&key, counter, &nonce)[..5],
+                "counter {counter:#010x}"
+            );
+        }
+    }
+
+    /// A sample that begins with `ff ff ff ff` through the interface rustls and quinn
+    /// use: protecting and unprotecting a header neither panics nor fails, and the
+    /// two undo each other.
+    #[test]
+    fn chacha20_header_protection_with_a_sample_of_all_ones_does_not_panic() {
+        let key = [0x5au8; 32];
+        let header_key =
+            PureQuicAlg(QuicSuiteKind::ChaCha20Poly1305).header_protection_key(AeadKey::from(key));
+        for sample in [[0xffu8; 16], {
+            let mut sample = [0x11u8; 16];
+            sample[..4].copy_from_slice(&[0xff; 4]);
+            sample
+        }] {
+            let expected = rfc8439_block(&key, u32::MAX, sample[4..].try_into().unwrap());
+            for first_plain in [0x43u8, 0xc3] {
+                let pn_plain = [0x01u8, 0x02, 0x03, 0x04];
+                let (mut first, mut pn) = (first_plain, pn_plain);
+                header_key
+                    .encrypt_in_place(&sample, &mut first, &mut pn)
+                    .unwrap();
+                let first_mask = if first_plain & 0x80 != 0 { 0x0f } else { 0x1f };
+                assert_eq!(first, first_plain ^ (expected[0] & first_mask));
+                for i in 0..4 {
+                    assert_eq!(pn[i], pn_plain[i] ^ expected[1 + i]);
+                }
+                header_key
+                    .decrypt_in_place(&sample, &mut first, &mut pn)
+                    .unwrap();
+                assert_eq!((first, pn), (first_plain, pn_plain));
+            }
+        }
+    }
+
+    /// RFC 9001 appendix A.5: the ChaCha20-Poly1305 short header packet.
+    #[test]
+    fn chacha20_header_protection_matches_rfc9001_appendix_a5() {
+        let hp: [u8; 32] =
+            unhex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+                .try_into()
+                .unwrap();
+        let sample = unhex("5e5cd55c41f69080575d7999c25a5bfb");
+        let header_key = PureHeaderKey::ChaCha20(hp);
+        assert_eq!(
+            header_key.compute_mask(&sample).unwrap().as_slice(),
+            unhex("aefefe7d03").as_slice()
+        );
+
+        // Unprotected header `4200bff4`: one byte of flags, a three-byte packet number.
+        let (mut first, mut pn) = (0x42u8, [0x00u8, 0xbf, 0xf4]);
+        header_key
+            .encrypt_in_place(&sample, &mut first, &mut pn)
+            .unwrap();
+        assert_eq!((first, pn), (0x4c, [0xfe, 0x41, 0x89]));
+        header_key
+            .decrypt_in_place(&sample, &mut first, &mut pn)
+            .unwrap();
+        assert_eq!((first, pn), (0x42, [0x00, 0xbf, 0xf4]));
+    }
 
     #[tokio::test]
     async fn pure_rust_quic_handshake_stream_datagram_and_exporter() {
