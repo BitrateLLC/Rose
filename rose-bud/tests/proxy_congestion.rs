@@ -1469,6 +1469,7 @@ async fn close_past_a_full_window(control: CongestionControl, by: ClosedBy) {
     let window = window_full(&what, &upward).await;
     let closing = Instant::now();
     let sent = upward.stats().udp_tx.datagrams;
+    let heard = downward.stats().udp_rx.datagrams;
     let code = match by {
         ClosedBy::Client => {
             client.close();
@@ -1485,7 +1486,13 @@ async fn close_past_a_full_window(control: CongestionControl, by: ClosedBy) {
             // The packet that closes is sent once: whether it never left or was lost
             // on the way is what a failure here has to tell.
             let after = upward.stats().udp_tx.datagrams - sent;
-            panic!("{what}: the close did not arrive ({after} datagrams left the client after it)")
+            let server = downward.stats();
+            let arrived = server.udp_rx.datagrams - heard;
+            let closes = server.frame_rx.connection_close;
+            panic!(
+                "{what}: the close did not arrive ({after} datagrams left the client after \
+                 it, {arrived} reached the server, which read {closes} CONNECTION_CLOSE)"
+            )
         });
     let took = closing.elapsed();
     println!("{what}: close of a client with a full window of {window} bytes seen after {took:?}");
