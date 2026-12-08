@@ -621,7 +621,10 @@ Server:
   client at now; none. Equal claims do not exclude each other. The one exception: a
   Handshake packet that arrived from the address of its connection's first flight
   is heard whatever lives there, since only somebody who received message 2 at that
-  address can have made it.
+  address can have made it. A Handshake packet is heard at no other address: a
+  QUIC server takes the packets of a handshake from the address of the first
+  flight only, so a datagram from elsewhere with such a packet is a copy that
+  somebody sent ahead of it.
 * A first flight under (b) has an address that nothing verified. Where a connection
   whose handshake completed is known at that address, a server MUST NOT change the
   port of the address for the flight. It SHOULD then send the packets with a long
@@ -835,9 +838,11 @@ than the amplification limit of section 8 allows.
     address before one that stayed there, and that one before one that is only
     tried. He does not get to "began there": the handshake of a first flight
     completes only for somebody who receives message 2 at its address. He gets to
-    "stayed there" only by keeping the library at the address for 30 seconds, which
-    it leaves three probe timeouts after each of his packets unless something
-    answers from there;
+    "stayed there" only by keeping the library at the address for 30 seconds. It
+    leaves an address three probe timeouts after it moved there unless something
+    answers from there, a time he has to stretch past those 30 seconds (with the
+    `max_ack_delay` he declares, or by acknowledging late, so that the round trip
+    the library measures is long), and what he gets for it is in the list below;
   - a first flight of such a user with another client's address on it: it moves
     nothing where a connection whose handshake completed is known, and only the
     packets that answer the flight leave from its port.
@@ -868,12 +873,29 @@ than the amplification limit of section 8 allows.
     flight of his with that address on it has the server answer the client's flight
     from another port, until the client's Handshake packet or its next
     retransmission arrives.
+  - *A user of the server, for an address he was at first.* A user who stretches
+    the probe timeouts of a connection of his as described above, and keeps
+    writing an address on its packets, has a connection that stayed at that
+    address. A client that *moves* to that very address and port afterwards is
+    only tried there: its packets do not move the port of the address, and his do.
+    One such connection is enough. Behind an address mapping that only admits
+    ports the client sent to, the client then hears nothing at that address until
+    it has sent to the port the server answers from (the datagram rule takes it
+    through the set) or the user stops. It takes knowing an address before the
+    client has it, which is possible where a mapping gives out ports in order, and
+    a connection kept at each such address. A connection that *begins* at the
+    address is not held up: its claim is the better one. Closing this takes
+    knowing whether the library verified an address, which the library in use
+    does not tell (section 12).
   - *Floods.* Where a datagram arrived is kept until its packet was opened, in a
     table of fixed size (this implementation: 16 384 notes on a server, 1024 on a
     client, placed by a keyed hash, four to a bucket). Datagrams that pass section 8
     and that no key opens can push a note out before its packet was opened: the
-    change of port is then heard one datagram later. Such a note lapses after 2
-    seconds, and costs a short lock on one sixty-fourth of the table.
+    change of port is then heard one datagram later. Such a note lapses within 2
+    seconds. While one waits, every packet that a connection of the listener opens
+    costs a keyed hash and a short lock on one sixty-fourth of the table, and the
+    table is looked through every 2 seconds; whoever keeps such datagrams coming
+    (with a connection id read from the path, or his own) keeps that cost up.
   The acknowledgement rule rests on authenticated packets as before.
 * **Port sets: the table of reply ports can be filled.** A user of the server can
   write any source address on the packets of a connection of his own and on first
@@ -925,10 +947,12 @@ than the amplification limit of section 8 allows.
   a connection that begins there. Four of them do keep a connection that *moves* to
   that address from being known there, for as long as their owner goes on. What
   that costs is bounded: it takes a connection that moves to the very address and
-  port of the places taken; its packets still move the port of that address, since
-  the claims of the four are no better than its own, while the table does not keep
-  the entry of the address for it and does not follow it further; and a connection
-  the table knew before is not touched.
+  port of the places taken; while the four are only tried there, its packets still
+  move the port of that address, since their claims are no better than its own
+  (once one of them stayed there they do not, and one is enough for that: see
+  "What is left" above); the table does not keep the entry of the address for it
+  and does not follow it further; and a connection the table knew before is not
+  touched.
   When the connected clients fill the table by
   themselves, entries of addresses without a connection still go by sixteenths,
   although the address that asked gets none. The first datagram from a new
@@ -980,7 +1004,7 @@ than the amplification limit of section 8 allows.
 | port set: scheduled change | every 24 to 36 s (default) |
 | port set: a dead port is passed over for | 600 s |
 | port set: ports a server listens on | at most 1024 (this implementation) |
-| port set: an arrival waits for its packet to be decrypted | 2 s on a server; 16 384 at a time on a server, 1024 on a client (this implementation) |
+| port set: an arrival waits for its packet to be decrypted | at most 2 s on a server; 16 384 at a time on a server, 1024 on a client (this implementation) |
 | port set: a first flight at the address of a connected client is answered from its own port for | 2 s (this implementation) |
 
 Labels, all ASCII: `Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s`, `bud prologue`, `bud 0rtt`,
@@ -1230,7 +1254,9 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   after each change as well, and takes an address that is the same at all of those
   looks for the client's own; where three probe timeouts are longer than that (a
   round trip of seconds), it does so too early, and follows the library back when
-  that returns. A listener reads its ports in turn, at
+  that returns. (The library does not say whether it verified an address; with
+  that, "stayed there" would mean "was verified there", and section 10 would have
+  one case less.) A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
   segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
   for every library upgrade.

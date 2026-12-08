@@ -689,8 +689,9 @@ impl ReplyPorts {
     /// authentication tag `tag`. `fresh`: its number was above every number
     /// authenticated before in its packet number space (`crate::packet`);
     /// `began`: it was a Handshake packet, and the first flight of the connection
-    /// came from that address. With no note waiting, which is nearly always, this
-    /// is one load.
+    /// came from that address; such a packet counts only when its datagram is
+    /// noted as from there. With no note waiting, which is nearly always, this is
+    /// one load.
     pub(crate) fn authenticated(
         &self,
         tag: &[u8; TAG_LEN],
@@ -705,11 +706,15 @@ impl ReplyPorts {
         if let Some((index, remote)) = self.arrivals.take(tag)
             && fresh
         {
-            // The note is that of the first datagram with this tag, and quinn
-            // took the packet from the first flight's address: when the two
-            // differ, somebody on the path sent a copy ahead with another
-            // address on it, and the packet counts as any other at that one.
-            let handshake = began.is_some_and(|began| Self::key(began) == remote);
+            let handshake = began.is_some();
+            // quinn took a Handshake packet from the first flight's address and
+            // from no other, and the note is that of the first datagram with its
+            // tag: when the two differ, somebody on the path sent a copy ahead
+            // with another address on it, which quinn never looked at. Where the
+            // packet itself arrived is then not known, and it says nothing.
+            if began.is_some_and(|began| Self::key(began) != remote) {
+                return;
+            }
             self.heard_authenticated(remote, usize::from(index), kick, handshake);
         }
     }
@@ -1129,10 +1134,11 @@ impl BudSocket {
 
     /// The sockets of a server that listens on several ports of one address. Each
     /// client is answered from the socket it was last heard on; `replies` remembers
-    /// which, and is only kept for more than one socket.
+    /// which, and is only kept for more than one socket. Without it every answer
+    /// leaves from the first socket.
     pub(crate) fn listening(
         sockets: Vec<std::net::UdpSocket>,
-        replies: Arc<ReplyPorts>,
+        replies: Option<Arc<ReplyPorts>>,
         mask: Mask,
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
@@ -1143,7 +1149,7 @@ impl BudSocket {
                 "a listener needs between 1 and 65535 sockets",
             ));
         }
-        let replies = (sockets.len() > 1).then_some(replies);
+        let replies = replies.filter(|_| sockets.len() > 1);
         Self::build(sockets, replies, None, mask, admission, counters)
     }
 

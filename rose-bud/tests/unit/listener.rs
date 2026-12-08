@@ -305,7 +305,7 @@ async fn a_connection_is_known_at_the_address_that_lasted_and_the_current_one() 
     let socket = Arc::new(
         BudSocket::listening(
             sockets,
-            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+            Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
             Mask::new(f.shared.deployment.mask_key()),
             f.shared.clone(),
             Arc::new(SocketCounters::default()),
@@ -404,7 +404,7 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
     let socket = Arc::new(
         BudSocket::listening(
             sockets,
-            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+            Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
             Mask::new(f.shared.deployment.mask_key()),
             f.shared.clone(),
             Arc::new(SocketCounters::default()),
@@ -493,7 +493,7 @@ async fn a_connection_that_lost_its_place_asks_again() {
     let socket = Arc::new(
         BudSocket::listening(
             sockets,
-            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+            Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
             Mask::new(f.shared.deployment.mask_key()),
             f.shared.clone(),
             Arc::new(SocketCounters::default()),
@@ -575,7 +575,7 @@ async fn a_completed_handshake_asks_for_its_place_by_itself() {
         .collect();
     let socket = BudSocket::listening(
         sockets,
-        Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+        Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
         Mask::new(f.shared.deployment.mask_key()),
         f.shared.clone(),
         Arc::new(SocketCounters::default()),
@@ -2096,6 +2096,32 @@ async fn every_listener_has_a_stand_in_key_of_its_own() {
     assert!(!admit(&f, &first_flight(&f, &dcid, &message)));
     assert_eq!(count(&f.shared.counters.unauthenticated), 1);
     assert_eq!(f.shared.cache.len(), 0);
+}
+
+/// The table of reply ports, and the table of arrivals in it, are those of a
+/// listener on several ports: one port has neither, for its socket or its sessions.
+#[tokio::test]
+async fn a_listener_on_one_port_has_no_table_of_reply_ports() {
+    let config = || {
+        BudListenerConfig::new(
+            ServerKeys::generate(),
+            vec![BudUser::new("a", UserKey::generate())],
+        )
+    };
+    let one = BudListener::bind("127.0.0.1:0".parse().unwrap(), config()).unwrap();
+    assert!(one.shared.replies.is_none() && one.socket.replies().is_none());
+
+    // Two ports that are free now.
+    let probes = [0; 2].map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let ports = probes.each_ref().map(|s| s.local_addr().unwrap().port());
+    drop(probes);
+    let set = PortSet::parse(&format!("{},{}", ports[0], ports[1])).unwrap();
+    let several = BudListener::bind_ports("127.0.0.1".parse().unwrap(), &set, config()).unwrap();
+    let shared = several.shared.replies.as_ref().unwrap();
+    assert!(std::ptr::eq(
+        Arc::as_ptr(shared),
+        several.socket.replies().unwrap()
+    ));
 }
 
 /// A listener lets twice its backlog of verified flights wait.

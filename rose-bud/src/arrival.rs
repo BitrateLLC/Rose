@@ -171,12 +171,15 @@ impl<V: Copy> ArrivalTable<V> {
 /// sent again (section 9 of `PROTOCOL.md`: a server that lost its table of first
 /// flights takes one twice).
 pub(crate) fn each_tag(datagram: &[u8], mut note: impl FnMut(&[u8; TAG_LEN])) {
-    use crate::wire::{LongHeader, LongType};
+    use crate::wire::{FIXED_BIT, LongHeader, LongType};
     let mut rest = datagram;
     while let Some(first) = rest.first() {
         if first & 0x80 == 0 {
-            // A 1-RTT packet has no length: it is the rest of the datagram.
-            if let Some(tag) = rest.last_chunk::<TAG_LEN>() {
+            // A 1-RTT packet has no length: it is the rest of the datagram. What
+            // has no fixed bit is no packet (padding behind the last one).
+            if first & FIXED_BIT != 0
+                && let Some(tag) = rest.last_chunk::<TAG_LEN>()
+            {
                 note(tag);
             }
             return;

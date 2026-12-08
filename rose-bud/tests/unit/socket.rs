@@ -1379,17 +1379,22 @@ fn a_first_flight_does_not_move_the_entry_of_a_connected_client() {
     assert_eq!(replies.withheld(), 0);
     // The address on a note is that of the first datagram with the packet's tag,
     // which somebody on the path may have sent ahead as a copy with another
-    // address on it. A Handshake packet moves the entry of the address its
-    // connection began at without being asked, and of no other.
+    // address on it. quinn took the packet from the address its connection began
+    // at: a Handshake packet moves the entry of that address without being
+    // asked, and says nothing about any other, be it a client's or nobody's.
     let third = Arc::new(PathKick::default());
     assert!(replies.claim_began(fresh, &third));
+    let entries = replies.len();
     replies.arrived(&[7; TAG_LEN], 3, hers, 0);
     replies.authenticated(&[7; TAG_LEN], true, &third, Some(fresh));
-    assert_eq!((replies.get(hers), replies.withheld()), (2, 1));
+    assert_eq!((replies.get(hers), replies.withheld()), (2, 0));
+    replies.arrived(&[9; TAG_LEN], 3, addr("203.0.113.99:9"), 0);
+    replies.authenticated(&[9; TAG_LEN], true, &third, Some(fresh));
+    assert_eq!((replies.len(), replies.arrivals_pending()), (entries, 0));
     assert!(!third.open());
     replies.arrived(&[8; TAG_LEN], 1, fresh, 0);
     replies.authenticated(&[8; TAG_LEN], true, &third, Some(fresh));
-    assert_eq!((replies.get(fresh), replies.withheld()), (1, 1));
+    assert_eq!((replies.get(fresh), replies.withheld()), (1, 0));
     assert!(third.open());
 }
 
@@ -1510,7 +1515,7 @@ async fn a_listener_on_several_ports_answers_from_the_port_last_heard() {
     let counters = Arc::new(SocketCounters::default());
     let server = BudSocket::listening(
         sockets,
-        Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+        Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
         Mask::new(&KEY),
         Arc::new(RejectMarked),
         counters.clone(),
@@ -1641,7 +1646,7 @@ async fn a_first_flight_is_answered_from_the_port_it_came_to() {
     let ports: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     let server = BudSocket::listening(
         sockets,
-        Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+        Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
         Mask::new(&KEY),
         Arc::new(Flights),
         Arc::default(),
@@ -1738,7 +1743,7 @@ async fn every_port_of_a_listener_gets_read() {
     let server = Arc::new(
         BudSocket::listening(
             sockets,
-            Arc::new(ReplyPorts::new(Duration::from_secs(60), 16)),
+            Some(Arc::new(ReplyPorts::new(Duration::from_secs(60), 16))),
             Mask::new(&KEY),
             Arc::new(AdmitAll),
             Arc::default(),

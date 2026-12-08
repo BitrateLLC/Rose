@@ -52,6 +52,52 @@ enum Noise {
     HeldBack,
 }
 
+/// What `relay` saw since `since`, for the message of a failed test: for each
+/// direction, port and outcome, how many datagrams and when the first and the
+/// last, in milliseconds after `since`.
+fn seen_since(relay: &HopRelay, since: Duration) -> String {
+    struct Group {
+        up: bool,
+        port: usize,
+        forwarded: bool,
+        count: usize,
+        first: u128,
+        last: u128,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for seen in relay.log().iter().filter(|seen| seen.at >= since) {
+        let (up, at) = (seen.way == Way::Up, (seen.at - since).as_millis());
+        let group = groups.iter_mut().find(|group| {
+            (group.up, group.port, group.forwarded) == (up, seen.port, seen.forwarded)
+        });
+        match group {
+            Some(group) => (group.count, group.last) = (group.count + 1, at),
+            None => groups.push(Group {
+                up,
+                port: seen.port,
+                forwarded: seen.forwarded,
+                count: 1,
+                first: at,
+                last: at,
+            }),
+        }
+    }
+    groups
+        .iter()
+        .map(|group| {
+            format!(
+                "[{} port {} {}: {}, {}..{} ms]",
+                if group.up { "up" } else { "down" },
+                group.port,
+                if group.forwarded { "passed" } else { "dropped" },
+                group.count,
+                group.first,
+                group.last,
+            )
+        })
+        .collect()
+}
+
 /// The port in use stops carrying anything, and somebody sends the client `noise`
 /// with the address of that port on it. The client leaves the port all the same,
 /// by the datagram rule and in its time.
@@ -122,7 +168,22 @@ async fn a_dead_port_is_left_despite(noise: Noise) {
     });
 
     let started = Instant::now();
-    assert_eq!(echo(&client.connection, &data).await, data);
+    let since = relay.elapsed();
+    // Longer than this and the test has failed; what the two ends and the relay
+    // saw is what tells why.
+    let echoed = tokio::time::timeout(15 * silence, echo(&client.connection, &data)).await;
+    let Ok(echoed) = echoed else {
+        panic!(
+            "{noise:?}: no echo; port {dead} is dead; client {:?}, {:?}, closed {:?}; \
+             server {:?}; relay {}",
+            client.hop_stats(),
+            client.connection.stats(),
+            client.connection.close_reason(),
+            server.listener.stats(),
+            seen_since(&relay, since),
+        );
+    };
+    assert_eq!(echoed, data);
     let resumed = started.elapsed();
     assert!(resumed >= silence, "{noise:?}: resumed after {resumed:?}");
     assert!(
@@ -251,6 +312,12 @@ async fn recorded_datagrams_of_a_client_move_no_reply_port() {
         tunnel.round().await;
     }
     relay.keep(false);
+    // A recording, and not a datagram that is still under way: every datagram that
+    // was kept has arrived before it is sent again, and the server has opened
+    // later ones. (A copy that comes before its datagram does is what somebody on
+    // the path can do, and not this test.)
+    tokio::time::sleep(4 * DELAY).await;
+    tunnel.round().await;
     let recorded: Vec<Vec<u8>> = relay
         .kept()
         .into_iter()

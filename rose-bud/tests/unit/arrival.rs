@@ -191,11 +191,19 @@ fn the_tags_of_handshake_and_one_rtt_packets_are_noted_and_no_others() {
     assert_eq!(tags(&one_rtt), [end(&one_rtt)]);
     // Too short to end in a tag.
     assert!(tags(&short(15, 0x21)).is_empty());
+    // Without the fixed bit it is no packet, alone or behind another.
+    let mut unfixed = one_rtt.clone();
+    unfixed[0] = 0x00;
+    assert!(tags(&unfixed).is_empty());
+    let handshake = long(0xe0, 70, 0x51);
+    assert_eq!(
+        tags(&[&handshake[..], &[0u8; 40]].concat()),
+        [end(&handshake)]
+    );
     assert!(tags(&[]).is_empty());
 
     let initial = long(0xc0, 120, 0x31);
     let zero_rtt = long(0xd0, 90, 0x41);
-    let handshake = long(0xe0, 70, 0x51);
     // An Initial packet (anybody with the server's public key makes one) and a
     // 0-RTT packet (the same again when its flight is sent again): nothing.
     assert!(tags(&initial).is_empty());

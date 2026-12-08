@@ -736,14 +736,16 @@ impl BudListener {
         // The connection id key is private to this process and unrelated to the
         // deployment key.
         let cid = CidAuthenticator::random();
-        // The reply table of several ports; the socket set drops it for one port, and
-        // nothing else keeps it then. An entry outlives the connection it served by
-        // a little, so that the datagrams that close the connection still leave from
-        // the right port.
-        let replies = Arc::new(ReplyPorts::new(
-            config.transport.max_idle_timeout + Duration::from_secs(30),
-            config.reply_ports_capacity,
-        ));
+        // The reply table of several ports; a listener on one port has none, and
+        // nothing of what goes with it. An entry outlives the connection it served
+        // by a little, so that the datagrams that close the connection still leave
+        // from the right port.
+        let replies = (sockets.len() > 1).then(|| {
+            Arc::new(ReplyPorts::new(
+                config.transport.max_idle_timeout + Duration::from_secs(30),
+                config.reply_ports_capacity,
+            ))
+        });
 
         let shared = Arc::new(ServerShared {
             keys: config.keys,
@@ -757,7 +759,7 @@ impl BudListener {
             settings: config.settings,
             cid: cid.clone(),
             stand_in: Zeroizing::new(crypto::random_array()),
-            replies: (sockets.len() > 1).then(|| replies.clone()),
+            replies: replies.clone(),
             counters: FilterCounters::default(),
             closed: AtomicBool::new(false),
         });
