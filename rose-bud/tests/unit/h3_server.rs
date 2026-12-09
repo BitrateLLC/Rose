@@ -6,8 +6,8 @@ use crate::h3::codec::{
     QPACK_DECOMPRESSION_FAILED, STREAM_CONTROL, STREAM_QPACK_DECODER, STREAM_QPACK_ENCODER,
 };
 use crate::h3::support::{
-    AUTH_PATH, Failure, Reply, TestServer, big, closed_with, ekm, frames, get, head, message1,
-    post, raw, raw_with, request_bytes, send, send_raw, until, within,
+    AUTH_PATH, Failure, Reply, TestServer, begin_raw, big, closed_with, ekm, frames, get, head,
+    message1, post, raw, raw_with, request_bytes, response_on, send, send_raw, until, within,
 };
 use crate::h3::{MAX_QPACK_STREAM_BYTES, MAX_UNI_STREAMS_TOTAL};
 use std::net::Ipv4Addr;
@@ -671,11 +671,21 @@ async fn a_stream_opened_on_the_answer_belongs_to_the_tunnel() {
         let raw = raw(server.addr).await;
         let connection = &raw.connection;
         // In half of the rounds a response is still under way when the connection
-        // authenticates.
-        let download = (round % 2 == 1).then(|| {
+        // authenticates. Its request is on its stream before the request that
+        // authenticates is on its own: a stream opened after that one would be a
+        // stream of the tunnel, by its number, whatever it carries.
+        let download = if round % 2 == 1 {
+            let request = request_bytes(&head("GET", "/big.bin"), None);
+            let response = begin_raw(connection, &request).await.expect("a stream");
             let connection = connection.clone();
-            tokio::spawn(async move { get(&connection, "/big.bin").await })
-        });
+            Some(tokio::spawn(async move {
+                response_on(&connection, response)
+                    .await
+                    .expect("a response")
+            }))
+        } else {
+            None
+        };
         authenticate(&server, connection).await;
         // At once: nothing waits for anything between the answer and the stream.
         let (mut send, mut recv) = connection.open_bi().await.unwrap();

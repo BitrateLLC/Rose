@@ -262,6 +262,29 @@ pub(crate) fn frames(mut bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
 
 /// Sends `request`, the bytes of a request stream, and reads the response.
 pub(crate) async fn send_raw(connection: &Connection, request: &[u8]) -> Result<Reply, Failure> {
+    let response = begin_raw(connection, request).await?;
+    response_on(connection, response).await
+}
+
+/// Sends `request` on a new stream and returns the stream its response comes on.
+/// When this returns the stream is open and the request written: whatever the caller
+/// opens next has a higher number.
+pub(crate) async fn begin_raw(
+    connection: &Connection,
+    request: &[u8],
+) -> Result<quinn::RecvStream, Failure> {
+    let (mut send, recv) = connection.open_bi().await.map_err(Failure::Lost)?;
+    // The server may answer, or reset, before it has taken everything.
+    let _ = send.write_all(request).await;
+    let _ = send.finish();
+    Ok(recv)
+}
+
+/// Reads the response to a request that [`begin_raw`] sent.
+pub(crate) async fn response_on(
+    connection: &Connection,
+    mut recv: quinn::RecvStream,
+) -> Result<Reply, Failure> {
     let lost = |connection: &Connection| {
         Failure::Lost(
             connection
@@ -269,10 +292,6 @@ pub(crate) async fn send_raw(connection: &Connection, request: &[u8]) -> Result<
                 .unwrap_or(quinn::ConnectionError::LocallyClosed),
         )
     };
-    let (mut send, mut recv) = connection.open_bi().await.map_err(Failure::Lost)?;
-    // The server may answer, or reset, before it has taken everything.
-    let _ = send.write_all(request).await;
-    let _ = send.finish();
     let bytes = match within("the response", recv.read_to_end(64 << 20)).await {
         Ok(bytes) => bytes,
         Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => {
