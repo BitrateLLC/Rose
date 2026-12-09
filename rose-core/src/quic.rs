@@ -8,8 +8,9 @@ use aes::{Aes128, Aes256};
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce};
 use bytes::BytesMut;
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use chacha20::ChaCha20;
+use chacha20::ChaChaCore;
+use chacha20::cipher::consts::U10;
+use chacha20::cipher::{Block as CipherBlock, KeyIvInit, StreamCipherCore, StreamCipherSeekCore};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::Signer as EdSigner;
 use hkdf::Hkdf;
@@ -50,6 +51,7 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::any::Any;
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
@@ -119,7 +121,7 @@ pub fn pure_rust_crypto_provider() -> Arc<CryptoProvider> {
             SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384),
             SupportedCipherSuite::Tls13(&TLS13_CHACHA20_POLY1305_SHA256),
         ],
-        kx_groups: vec![&X25519Group],
+        kx_groups: vec![&X25519Group, &Secp256r1Group],
         signature_verification_algorithms: WebPkiSupportedAlgorithms {
             all: ALL_VERIFY_ALGS,
             mapping: VERIFY_ALG_MAPPING,
@@ -387,11 +389,53 @@ impl quinn::congestion::Controller for BrutalController {
 }
 
 /// Builds a pure-Rust [`quinn::ServerConfig`] directly from a [`TlsConfig`].
+///
+/// 0-RTT data is accepted; [`build_server_config_with_options`] has the switch.
 pub fn build_server_config(
     tls: &TlsConfig,
     alpn_override: Option<&[&str]>,
     transport: quinn::TransportConfig,
 ) -> Result<quinn::ServerConfig> {
+    build_server_config_with_options(tls, alpn_override, transport, u32::MAX)
+}
+
+/// [`build_server_config`] with the amount of 0-RTT data the server takes.
+///
+/// QUIC knows two values (RFC 9001 section 4.6.1): `u32::MAX` accepts 0-RTT data and
+/// `0` refuses it. With `0` the server sends no session tickets either, so a client
+/// has nothing to resume or to send early data under.
+pub fn build_server_config_with_options(
+    tls: &TlsConfig,
+    alpn_override: Option<&[&str]>,
+    transport: quinn::TransportConfig,
+    max_early_data_size: u32,
+) -> Result<quinn::ServerConfig> {
+    if max_early_data_size != 0 && max_early_data_size != u32::MAX {
+        return Err(Error::InvalidTlsConfig(
+            "QUIC max_early_data_size must be 0 or u32::MAX".to_owned(),
+        ));
+    }
+    let rustls_cfg = build_rustls_server_config(tls, alpn_override, max_early_data_size)?;
+    let quic_crypto = PureQuicServerConfig::new(rustls_cfg)?;
+    let mut token_secret = [0u8; 32];
+    let _ = getrandom::fill(&mut token_secret);
+    let mut server_cfg =
+        quinn::ServerConfig::new(Arc::new(quic_crypto), Arc::new(PureTokenKey(token_secret)));
+    server_cfg.transport_config(Arc::new(transport));
+    Ok(server_cfg)
+}
+
+/// Builds the pure-Rust TLS 1.3 [`rustls::ServerConfig`] of a [`TlsConfig`]: the one
+/// [`build_server_config`] wraps for QUIC, and one a `rustls::ServerConnection` can
+/// serve TLS over TCP with, so that both ports of a server answer a handshake alike.
+///
+/// `alpn_override` replaces the ALPN list of `tls`. With `max_early_data_size == 0`
+/// no early data is accepted and no session tickets are sent.
+pub fn build_rustls_server_config(
+    tls: &TlsConfig,
+    alpn_override: Option<&[&str]>,
+    max_early_data_size: u32,
+) -> Result<Arc<rustls::ServerConfig>> {
     tls.validate()?;
     let cert_chain: Vec<CertificateDer<'static>> = tls
         .certificate_chain
@@ -412,19 +456,15 @@ pub fn build_server_config(
         .with_no_client_auth()
         .with_cert_resolver(resolver);
 
-    rustls_cfg.max_early_data_size = u32::MAX;
+    rustls_cfg.max_early_data_size = max_early_data_size;
+    if max_early_data_size == 0 {
+        rustls_cfg.send_tls13_tickets = 0;
+    }
     rustls_cfg.alpn_protocols = match alpn_override {
         Some(list) => list.iter().map(|s| s.as_bytes().to_vec()).collect(),
         None => tls.alpn.iter().map(|s| s.as_bytes().to_vec()).collect(),
     };
-
-    let quic_crypto = PureQuicServerConfig::new(Arc::new(rustls_cfg))?;
-    let mut token_secret = [0u8; 32];
-    let _ = getrandom::fill(&mut token_secret);
-    let mut server_cfg =
-        quinn::ServerConfig::new(Arc::new(quic_crypto), Arc::new(PureTokenKey(token_secret)));
-    server_cfg.transport_config(Arc::new(transport));
-    Ok(server_cfg)
+    Ok(Arc::new(rustls_cfg))
 }
 
 /// Builds an insecure-cert-skipping pure-Rust [`quinn::ClientConfig`] for local loopback tests.
@@ -447,11 +487,163 @@ pub fn build_insecure_client_config_for_test(
     Ok(client_cfg)
 }
 
+/// How a client decides that the certificate a server shows is the server's.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServerCertVerification {
+    /// The certificate chains to a root of the system: the file `SSL_CERT_FILE` names,
+    /// or else the first of [`SYSTEM_ROOT_FILES`] that holds a certificate. The name
+    /// and the validity period are checked.
+    SystemRoots,
+    /// The certificate chains to one of the certificates of this PEM file. The name
+    /// and the validity period are checked.
+    CaFile(PathBuf),
+    /// The leaf certificate is this one: the SHA-256 of its whole DER encoding
+    /// ([`certificate_pin`]). Nothing of the certificate is read before the digest is
+    /// right, and the handshake signature is then checked against the key in exactly
+    /// those bytes. Name and validity period are not checked: the certificate was
+    /// chosen by whoever configured the pin.
+    Pin([u8; 32]),
+    /// Any certificate, and any handshake signature. Nothing tells the server from
+    /// somebody in the path; for tests and for protocols that authenticate the server
+    /// by other means and accept being seen by an active attacker.
+    InsecureSkipVerify,
+}
+
+/// Where the roots of a Unix system are looked for when `SSL_CERT_FILE` is not set.
+pub const SYSTEM_ROOT_FILES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
+];
+
+/// The pin of a certificate for [`ServerCertVerification::Pin`]: the SHA-256 of its
+/// DER encoding, all of it.
+pub fn certificate_pin(certificate_der: &[u8]) -> [u8; 32] {
+    Sha256::digest(certificate_der).into()
+}
+
+fn roots_from_pem_file(path: &Path) -> Result<Option<rustls::RootCertStore>> {
+    let pem = std::fs::read_to_string(path)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in crate::tls::parse_pem_certificates(&pem)? {
+        // A bundle may hold certificates this verifier cannot use; the rest still count.
+        let _ = roots.add(CertificateDer::from(der));
+    }
+    Ok((!roots.is_empty()).then_some(roots))
+}
+
+fn system_roots() -> Result<rustls::RootCertStore> {
+    system_roots_from(std::env::var_os("SSL_CERT_FILE"), SYSTEM_ROOT_FILES)
+}
+
+/// The roots of the file `named` (the value of `SSL_CERT_FILE`, when it is set and
+/// not empty), or else of the first of `files` that holds a certificate.
+fn system_roots_from(
+    named: Option<std::ffi::OsString>,
+    files: &[&str],
+) -> Result<rustls::RootCertStore> {
+    if let Some(path) = named.filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        return match roots_from_pem_file(&path) {
+            Ok(Some(roots)) => Ok(roots),
+            Ok(None) => Err(Error::InvalidTlsConfig(format!(
+                "SSL_CERT_FILE '{}' holds no usable certificate",
+                path.display()
+            ))),
+            Err(e) => Err(Error::InvalidTlsConfig(format!(
+                "SSL_CERT_FILE '{}' cannot be read: {e}",
+                path.display()
+            ))),
+        };
+    }
+    for path in files {
+        if let Ok(Some(roots)) = roots_from_pem_file(Path::new(path)) {
+            return Ok(roots);
+        }
+    }
+    Err(Error::InvalidTlsConfig(
+        "no system root certificates found (SSL_CERT_FILE is not set and none of the usual \
+         Unix bundle files exists; Windows and macOS keep their roots where this build does \
+         not read): name a CA file or pin the server certificate"
+            .to_owned(),
+    ))
+}
+
+/// Builds the pure-Rust TLS 1.3 [`rustls::ClientConfig`] behind [`build_client_config`].
+///
+/// No early data is sent and no session is resumed: every connection makes a full
+/// handshake, and with it the verification `verify` asks for.
+pub fn build_rustls_client_config(
+    verify: &ServerCertVerification,
+    alpn: &[&str],
+) -> Result<Arc<rustls::ClientConfig>> {
+    let provider = pure_rust_crypto_provider();
+    let algorithms = provider.signature_verification_algorithms;
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| Error::TlsHandshake(e.to_string()))?;
+    let mut rustls_cfg = match verify {
+        ServerCertVerification::SystemRoots => builder
+            .with_root_certificates(system_roots()?)
+            .with_no_client_auth(),
+        ServerCertVerification::CaFile(path) => {
+            let roots = roots_from_pem_file(path)
+                .map_err(|e| {
+                    Error::InvalidTlsConfig(format!(
+                        "CA file '{}' cannot be read: {e}",
+                        path.display()
+                    ))
+                })?
+                .ok_or_else(|| {
+                    Error::InvalidTlsConfig(format!(
+                        "CA file '{}' holds no usable certificate",
+                        path.display()
+                    ))
+                })?;
+            builder.with_root_certificates(roots).with_no_client_auth()
+        }
+        ServerCertVerification::Pin(pin) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
+                pin: *pin,
+                algorithms,
+            }))
+            .with_no_client_auth(),
+        ServerCertVerification::InsecureSkipVerify => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(UncheckedCertVerifier { algorithms }))
+            .with_no_client_auth(),
+    };
+    rustls_cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    rustls_cfg.enable_early_data = false;
+    rustls_cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(rustls_cfg))
+}
+
+/// Builds a pure-Rust [`quinn::ClientConfig`] that verifies the server as `verify`
+/// says, sends no 0-RTT data and resumes no session.
+pub fn build_client_config(
+    verify: &ServerCertVerification,
+    alpn: &[&str],
+    transport: quinn::TransportConfig,
+) -> Result<quinn::ClientConfig> {
+    let quic_crypto = PureQuicClientConfig::new(build_rustls_client_config(verify, alpn)?)?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    client_cfg.transport_config(Arc::new(transport));
+    Ok(client_cfg)
+}
+
 // ---------- Quinn Crypto Bridge (wrapping rustls::quic::Connection) ----------
 
+/// What [`quinn::Connection::handshake_data`] holds for a connection of this module.
 pub struct HandshakeData {
     pub protocol: Option<Vec<u8>>,
     pub server_name: Option<String>,
+    /// The TLS 1.3 cipher suite of the connection.
+    pub cipher_suite: Option<CipherSuite>,
 }
 
 struct PureQuicServerConfig {
@@ -585,6 +777,10 @@ impl QuinnSession for PureTlsSession {
                 rquic::Connection::Client(_) => None,
                 rquic::Connection::Server(ref s) => s.server_name().map(str::to_owned),
             },
+            cipher_suite: self
+                .inner
+                .negotiated_cipher_suite()
+                .map(|suite| suite.suite()),
         }))
     }
 
@@ -1624,6 +1820,65 @@ impl ActiveKeyExchange for ActiveX25519 {
     }
 }
 
+// ---------- secp256r1 Key Exchange ----------
+
+#[derive(Debug)]
+struct Secp256r1Group;
+
+impl SupportedKxGroup for Secp256r1Group {
+    fn start(&self) -> std::result::Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+        let secret = p256::ecdh::EphemeralSecret::random(&mut OsRng);
+        // RFC 8446 section 4.2.8.2: the uncompressed point, 65 bytes.
+        let pub_key = p256::EncodedPoint::from(secret.public_key())
+            .as_bytes()
+            .to_vec();
+        Ok(Box::new(ActiveSecp256r1 { secret, pub_key }))
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::secp256r1
+    }
+}
+
+struct ActiveSecp256r1 {
+    secret: p256::ecdh::EphemeralSecret,
+    pub_key: Vec<u8>,
+}
+
+impl ActiveKeyExchange for ActiveSecp256r1 {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> std::result::Result<SharedSecret, RustlsError> {
+        let invalid = || RustlsError::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare);
+        // Only the uncompressed form is a key share; `from_sec1_bytes` would take the
+        // compressed one as well. It checks that the point is on the curve, and the
+        // point at infinity has no such encoding.
+        if peer_pub_key.len() != 65 || peer_pub_key[0] != 0x04 {
+            return Err(invalid());
+        }
+        let peer = p256::PublicKey::from_sec1_bytes(peer_pub_key).map_err(|_| invalid())?;
+        let shared = self.secret.diffie_hellman(&peer);
+        Ok(SharedSecret::from(shared.raw_secret_bytes().as_slice()))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.pub_key
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::secp256r1
+    }
+}
+
 // ---------- SHA-256 / SHA-384 Hash & HMAC ----------
 
 struct HashSha256;
@@ -2096,10 +2351,22 @@ impl PureHeaderKey {
                 mask.copy_from_slice(&block[..5]);
             }
             Self::ChaCha20(key) => {
+                // RFC 9001 section 5.4.4: the mask is the start of the ChaCha20 block
+                // (RFC 8439 section 2.3) whose counter is the first four bytes of the
+                // sample, little endian, and whose nonce is the other twelve.
+                //
+                // The block is taken from the cipher core. The stream interface of the
+                // crate counts the key stream that is left and takes the last block of
+                // the 32-bit counter for its end, so `apply_keystream` panics for a
+                // sample that begins with `ff ff ff ff`. The sample is ciphertext, and
+                // the mask is computed before the packet is authenticated: anybody who
+                // can send a packet to a connection chooses it.
                 let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                let mut cipher = ChaCha20::new(key.into(), sample[4..16].into());
-                cipher.seek(u64::from(counter) * 64);
-                cipher.apply_keystream(&mut mask);
+                let mut core = ChaChaCore::<U10>::new(key.into(), sample[4..16].into());
+                core.set_block_pos(counter);
+                let mut block = CipherBlock::<ChaChaCore<U10>>::default();
+                core.write_keystream_block(&mut block);
+                mask.copy_from_slice(&block[..5]);
             }
         }
         Ok(mask)
@@ -2189,6 +2456,111 @@ static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     quic: Some(&PureQuicAlg(QuicSuiteKind::ChaCha20Poly1305)),
 };
 
+// ---------- Pinned certificate verifier ----------
+
+/// Accepts one leaf certificate, known by the SHA-256 of its DER encoding.
+///
+/// The digest covers every byte of the certificate, so the certificate the handshake
+/// signature is then verified against is the pinned one, parsed by the one parser
+/// `rustls` verifies signatures with. No second reading of the certificate exists
+/// whose view of the key could differ.
+struct PinnedCertVerifier {
+    pin: [u8; 32],
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for PinnedCertVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PinnedCertVerifier")
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, RustlsError> {
+        if certificate_pin(end_entity.as_ref()) != self.pin {
+            return Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+        Err(RustlsError::General("TLS 1.2 is not offered".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+// ---------- The verifier that does not verify ----------
+
+/// What [`ServerCertVerification::InsecureSkipVerify`] installs. It takes every
+/// certificate and every signature, and offers the server the signature schemes a
+/// client that checks offers: a server whose key is of a kind left out could not
+/// sign for it, and its Client Hello would differ from that of the other modes.
+#[derive(Debug)]
+struct UncheckedCertVerifier {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for UncheckedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, RustlsError> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 // ---------- Test-only certificate verifier ----------
 
 #[derive(Debug)]
@@ -2239,6 +2611,150 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertForTest {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert_eq!(digits.len() % 2, 0);
+        digits
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// The ChaCha20 block function, written out from RFC 8439 section 2.3 and
+    /// independent of the `chacha20` crate.
+    fn rfc8439_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+        fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+            state[a] = state[a].wrapping_add(state[b]);
+            state[d] = (state[d] ^ state[a]).rotate_left(16);
+            state[c] = state[c].wrapping_add(state[d]);
+            state[b] = (state[b] ^ state[c]).rotate_left(12);
+            state[a] = state[a].wrapping_add(state[b]);
+            state[d] = (state[d] ^ state[a]).rotate_left(8);
+            state[c] = state[c].wrapping_add(state[d]);
+            state[b] = (state[b] ^ state[c]).rotate_left(7);
+        }
+        let word = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+        let mut initial = [0u32; 16];
+        initial[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+        for (i, chunk) in key.chunks(4).enumerate() {
+            initial[4 + i] = word(chunk);
+        }
+        initial[12] = counter;
+        for (i, chunk) in nonce.chunks(4).enumerate() {
+            initial[13 + i] = word(chunk);
+        }
+        let mut state = initial;
+        for _ in 0..10 {
+            quarter_round(&mut state, 0, 4, 8, 12);
+            quarter_round(&mut state, 1, 5, 9, 13);
+            quarter_round(&mut state, 2, 6, 10, 14);
+            quarter_round(&mut state, 3, 7, 11, 15);
+            quarter_round(&mut state, 0, 5, 10, 15);
+            quarter_round(&mut state, 1, 6, 11, 12);
+            quarter_round(&mut state, 2, 7, 8, 13);
+            quarter_round(&mut state, 3, 4, 9, 14);
+        }
+        let mut block = [0u8; 64];
+        for (i, out) in block.chunks_mut(4).enumerate() {
+            out.copy_from_slice(&state[i].wrapping_add(initial[i]).to_le_bytes());
+        }
+        block
+    }
+
+    /// RFC 8439 section 2.3.2: the reference above is the RFC's block function.
+    #[test]
+    fn rfc8439_reference_block_matches_the_rfc_test_vector() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let nonce: [u8; 12] = unhex("000000090000004a00000000").try_into().unwrap();
+        let expected = unhex(
+            "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
+             d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
+        );
+        assert_eq!(
+            rfc8439_block(&key, 1, &nonce).as_slice(),
+            expected.as_slice()
+        );
+    }
+
+    /// The header mask is the start of the RFC 8439 block at the counter the sample
+    /// names, for every counter: the last one of the 32-bit range used to panic.
+    #[test]
+    fn chacha20_header_mask_is_the_rfc8439_block_at_the_sample_counter() {
+        let key: [u8; 32] = std::array::from_fn(|i| 0xa0 ^ (i as u8).wrapping_mul(7));
+        let nonce: [u8; 12] = std::array::from_fn(|i| 0x31 + i as u8);
+        let header_key = PureHeaderKey::ChaCha20(key);
+        for counter in [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff] {
+            let mut sample = [0u8; 16];
+            sample[..4].copy_from_slice(&counter.to_le_bytes());
+            sample[4..].copy_from_slice(&nonce);
+            let mask = header_key.compute_mask(&sample).unwrap();
+            assert_eq!(
+                mask.as_slice(),
+                &rfc8439_block(&key, counter, &nonce)[..5],
+                "counter {counter:#010x}"
+            );
+        }
+    }
+
+    /// A sample that begins with `ff ff ff ff` through the interface rustls and quinn
+    /// use: protecting and unprotecting a header neither panics nor fails, and the
+    /// two undo each other.
+    #[test]
+    fn chacha20_header_protection_with_a_sample_of_all_ones_does_not_panic() {
+        let key = [0x5au8; 32];
+        let header_key =
+            PureQuicAlg(QuicSuiteKind::ChaCha20Poly1305).header_protection_key(AeadKey::from(key));
+        for sample in [[0xffu8; 16], {
+            let mut sample = [0x11u8; 16];
+            sample[..4].copy_from_slice(&[0xff; 4]);
+            sample
+        }] {
+            let expected = rfc8439_block(&key, u32::MAX, sample[4..].try_into().unwrap());
+            for first_plain in [0x43u8, 0xc3] {
+                let pn_plain = [0x01u8, 0x02, 0x03, 0x04];
+                let (mut first, mut pn) = (first_plain, pn_plain);
+                header_key
+                    .encrypt_in_place(&sample, &mut first, &mut pn)
+                    .unwrap();
+                let first_mask = if first_plain & 0x80 != 0 { 0x0f } else { 0x1f };
+                assert_eq!(first, first_plain ^ (expected[0] & first_mask));
+                for i in 0..4 {
+                    assert_eq!(pn[i], pn_plain[i] ^ expected[1 + i]);
+                }
+                header_key
+                    .decrypt_in_place(&sample, &mut first, &mut pn)
+                    .unwrap();
+                assert_eq!((first, pn), (first_plain, pn_plain));
+            }
+        }
+    }
+
+    /// RFC 9001 appendix A.5: the ChaCha20-Poly1305 short header packet.
+    #[test]
+    fn chacha20_header_protection_matches_rfc9001_appendix_a5() {
+        let hp: [u8; 32] =
+            unhex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+                .try_into()
+                .unwrap();
+        let sample = unhex("5e5cd55c41f69080575d7999c25a5bfb");
+        let header_key = PureHeaderKey::ChaCha20(hp);
+        assert_eq!(
+            header_key.compute_mask(&sample).unwrap().as_slice(),
+            unhex("aefefe7d03").as_slice()
+        );
+
+        // Unprotected header `4200bff4`: one byte of flags, a three-byte packet number.
+        let (mut first, mut pn) = (0x42u8, [0x00u8, 0xbf, 0xf4]);
+        header_key
+            .encrypt_in_place(&sample, &mut first, &mut pn)
+            .unwrap();
+        assert_eq!((first, pn), (0x4c, [0xfe, 0x41, 0x89]));
+        header_key
+            .decrypt_in_place(&sample, &mut first, &mut pn)
+            .unwrap();
+        assert_eq!((first, pn), (0x42, [0x00, 0xbf, 0xf4]));
+    }
 
     #[tokio::test]
     async fn pure_rust_quic_handshake_stream_datagram_and_exporter() {
@@ -2422,6 +2938,691 @@ mod tests {
         cert_inner.extend_from_slice(&ed25519_alg);
         cert_inner.extend_from_slice(&der_tlv(0x03, &sig_bitstr));
         der_tlv(0x30, &cert_inner)
+    }
+
+    // ---------- server and client configurations ----------
+
+    const TEST_NAME: &str = "panel.rose.test";
+
+    /// A root, a leaf it signed for [`TEST_NAME`], and the server side of the leaf.
+    fn test_identity() -> (Vec<u8>, Vec<u8>, TlsConfig) {
+        let ca_key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let ca_der = build_test_ed25519_cert(
+            "Rose Test Root CA",
+            "Rose Test Root CA",
+            &ca_key.verifying_key(),
+            &ca_key,
+            true,
+            None,
+        );
+        let leaf_der = build_test_ed25519_cert(
+            "Rose Test Root CA",
+            TEST_NAME,
+            &leaf_key.verifying_key(),
+            &ca_key,
+            false,
+            Some(TEST_NAME),
+        );
+        let tls = TlsConfig {
+            certificate_chain: vec![leaf_der.clone()],
+            signing_key: ServerSigningKey::Ed25519(leaf_key),
+            alpn: vec!["h3".into()],
+            server_names: Vec::new(),
+        };
+        (ca_der, leaf_der, tls)
+    }
+
+    fn pem_certificate(der: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut body = String::new();
+        for chunk in der.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    body.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    body.push('=');
+                }
+            }
+        }
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for line in body.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        pem
+    }
+
+    /// A file of this test run with `content`; gone when the value is dropped.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str, content: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("rose-core-quic-{}-{tag}.pem", std::process::id()));
+            std::fs::write(&path, content).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Runs a TLS handshake between the two in memory, to its end or to the first
+    /// error of either side.
+    fn tls_handshake(
+        client_cfg: Arc<rustls::ClientConfig>,
+        server_cfg: Arc<rustls::ServerConfig>,
+        name: &str,
+    ) -> std::result::Result<(rustls::ClientConnection, rustls::ServerConnection), RustlsError>
+    {
+        let name = ServerName::try_from(name.to_owned()).unwrap();
+        let mut client = rustls::ClientConnection::new(client_cfg, name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        for _ in 0..16 {
+            let mut flight = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut flight).unwrap();
+            }
+            let mut rest = &flight[..];
+            while !rest.is_empty() {
+                server.read_tls(&mut rest).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut flight = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut flight).unwrap();
+            }
+            let mut rest = &flight[..];
+            while !rest.is_empty() {
+                client.read_tls(&mut rest).unwrap();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking()
+                && !server.is_handshaking()
+                && !client.wants_write()
+                && !server.wants_write()
+            {
+                return Ok((client, server));
+            }
+        }
+        Err(RustlsError::General("the handshake did not finish".into()))
+    }
+
+    fn provider_with(
+        suites: &[&'static Tls13CipherSuite],
+        groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> Arc<CryptoProvider> {
+        let mut provider = (*pure_rust_crypto_provider()).clone();
+        provider.cipher_suites = suites
+            .iter()
+            .map(|suite| SupportedCipherSuite::Tls13(suite))
+            .collect();
+        provider.kx_groups = groups;
+        Arc::new(provider)
+    }
+
+    /// A client configuration that accepts any certificate, with this provider.
+    fn trusting_client(provider: Arc<CryptoProvider>) -> rustls::ClientConfig {
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertForTest))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h3".to_vec()];
+        cfg
+    }
+
+    #[test]
+    fn a_server_without_early_data_sends_no_tickets() {
+        let (_, _, tls) = test_identity();
+
+        let with = build_rustls_server_config(&tls, None, u32::MAX).unwrap();
+        assert_eq!(with.max_early_data_size, u32::MAX);
+        assert!(with.send_tls13_tickets > 0);
+        assert_eq!(with.alpn_protocols, vec![b"h3".to_vec()]);
+        let without = build_rustls_server_config(&tls, Some(&["http/1.1"]), 0).unwrap();
+        assert_eq!(without.max_early_data_size, 0);
+        assert_eq!(without.send_tls13_tickets, 0);
+        assert_eq!(without.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        // What a client that would resume gets from each. Over TCP a server takes early
+        // data only in amounts QUIC does not know, so the one with tickets is given none.
+        let mut ticketed = (*with).clone();
+        ticketed.max_early_data_size = 0;
+        let ticketed = Arc::new(ticketed);
+        for (server, resumed) in [(ticketed, true), (without, false)] {
+            let mut client = trusting_client(pure_rust_crypto_provider());
+            client.alpn_protocols = server.alpn_protocols.clone();
+            let client = Arc::new(client);
+            let (first, _) = tls_handshake(client.clone(), server.clone(), TEST_NAME).unwrap();
+            assert_eq!(first.handshake_kind(), Some(rustls::HandshakeKind::Full));
+            let (second, _) = tls_handshake(client, server, TEST_NAME).unwrap();
+            let expected = if resumed {
+                rustls::HandshakeKind::Resumed
+            } else {
+                rustls::HandshakeKind::Full
+            };
+            assert_eq!(second.handshake_kind(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_quic_server_takes_all_early_data_or_none() {
+        let (_, _, tls) = test_identity();
+        for size in [0, u32::MAX] {
+            let transport = quinn::TransportConfig::default();
+            assert!(build_server_config_with_options(&tls, None, transport, size).is_ok());
+        }
+        for size in [1, 16384, u32::MAX - 1] {
+            let transport = quinn::TransportConfig::default();
+            assert!(matches!(
+                build_server_config_with_options(&tls, None, transport, size),
+                Err(Error::InvalidTlsConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn secp256r1_key_exchange_agrees_and_refuses_what_is_no_key_share() {
+        let ours = Secp256r1Group.start().unwrap();
+        let theirs = Secp256r1Group.start().unwrap();
+        assert_eq!(ours.group(), NamedGroup::secp256r1);
+        assert_eq!(ours.pub_key().len(), 65);
+        assert_eq!(ours.pub_key()[0], 0x04);
+        let (our_public, their_public) = (ours.pub_key().to_vec(), theirs.pub_key().to_vec());
+        let a = ours.complete(&their_public).unwrap();
+        let b = theirs.complete(&our_public).unwrap();
+        assert_eq!(a.secret_bytes(), b.secret_bytes());
+        assert_eq!(a.secret_bytes().len(), 32);
+
+        let refused = |share: &[u8]| {
+            let exchange = Secp256r1Group.start().unwrap();
+            assert!(matches!(
+                exchange.complete(share),
+                Err(RustlsError::PeerMisbehaved(
+                    rustls::PeerMisbehaved::InvalidKeyShare
+                ))
+            ));
+        };
+        // The compressed form of a point on the curve.
+        let mut compressed = our_public[..33].to_vec();
+        compressed[0] = 0x02 | (our_public[64] & 1);
+        refused(&compressed);
+        // Short, long, empty, and the encoding of the point at infinity.
+        refused(&our_public[..64]);
+        refused(&[&our_public[..], &[0]].concat());
+        refused(&[]);
+        refused(&[0]);
+        // Not on the curve.
+        let mut off = our_public.clone();
+        off[64] ^= 1;
+        refused(&off);
+        // Another point format.
+        let mut hybrid = our_public.clone();
+        hybrid[0] = 0x06 | (our_public[64] & 1);
+        refused(&hybrid);
+    }
+
+    #[test]
+    fn the_provider_exchanges_keys_over_x25519_and_secp256r1() {
+        let (_, _, tls) = test_identity();
+        let server = build_rustls_server_config(&tls, None, 0).unwrap();
+        let suites = [&TLS13_AES_128_GCM_SHA256];
+
+        let both = pure_rust_crypto_provider();
+        assert_eq!(
+            both.kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>(),
+            [NamedGroup::X25519, NamedGroup::secp256r1]
+        );
+        let client = Arc::new(trusting_client(both));
+        let (client, _) = tls_handshake(client, server.clone(), TEST_NAME).unwrap();
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::X25519
+        );
+
+        // A client that knows secp256r1 alone.
+        let client = Arc::new(trusting_client(provider_with(
+            &suites,
+            vec![&Secp256r1Group],
+        )));
+        let (client, server_side) = tls_handshake(client, server.clone(), TEST_NAME).unwrap();
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::secp256r1
+        );
+        assert_eq!(
+            server_side.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::secp256r1
+        );
+
+        // A server that knows secp256r1 alone asks a client for it that sent the share
+        // of its first group (HelloRetryRequest).
+        let certified = Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(tls.certificate_chain[0].clone())],
+            Arc::new(RoseSigningKey(tls.signing_key.clone())),
+        ));
+        let mut narrow = rustls::ServerConfig::builder_with_provider(provider_with(
+            &suites,
+            vec![&Secp256r1Group],
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(RoseCertResolver {
+            certified,
+            server_names: Vec::new(),
+        }));
+        narrow.alpn_protocols = vec![b"h3".to_vec()];
+        let client = Arc::new(trusting_client(pure_rust_crypto_provider()));
+        let (client, _) = tls_handshake(client, Arc::new(narrow), TEST_NAME).unwrap();
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::secp256r1
+        );
+    }
+
+    /// One QUIC connection between a server of `server_tls` and a client of
+    /// `client_crypto`; what each end's `handshake_data` says its cipher suite is.
+    async fn quic_cipher_suites(
+        server_cfg: quinn::ServerConfig,
+        client_crypto: Arc<rustls::ClientConfig>,
+    ) -> (Option<CipherSuite>, Option<CipherSuite>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let server_addr = socket.local_addr().unwrap();
+        let server_ep = quinn::Endpoint::new(
+            build_endpoint_config(),
+            Some(server_cfg),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let suite_of = |conn: &quinn::Connection| {
+            conn.handshake_data()
+                .unwrap()
+                .downcast::<HandshakeData>()
+                .unwrap()
+                .cipher_suite
+        };
+        let server_task = tokio::spawn(async move {
+            let conn = server_ep.accept().await.unwrap().await.unwrap();
+            let suite = suite_of(&conn);
+            let _ = conn.closed().await;
+            suite
+        });
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut client_ep = quinn::Endpoint::new(
+            build_endpoint_config(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            PureQuicClientConfig::new(client_crypto).unwrap(),
+        )));
+        let conn = client_ep
+            .connect(server_addr, TEST_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        let client_suite = suite_of(&conn);
+        conn.close(0u32.into(), b"done");
+        (client_suite, server_task.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn handshake_data_names_the_cipher_suite_of_a_quic_connection() {
+        let (_, leaf_der, tls) = test_identity();
+        let server = || {
+            build_server_config_with_options(&tls, None, quinn::TransportConfig::default(), 0)
+                .unwrap()
+        };
+        let pinned = ServerCertVerification::Pin(certificate_pin(&leaf_der));
+
+        // The provider's own order, through `build_client_config`'s configuration.
+        let client = build_rustls_client_config(&pinned, &["h3"]).unwrap();
+        assert_eq!(
+            quic_cipher_suites(server(), client).await,
+            (
+                Some(CipherSuite::TLS13_AES_128_GCM_SHA256),
+                Some(CipherSuite::TLS13_AES_128_GCM_SHA256)
+            )
+        );
+
+        // The server follows the order of the client, whatever it is.
+        let groups: Vec<&'static dyn SupportedKxGroup> = vec![&X25519Group, &Secp256r1Group];
+        for (suites, expected) in [
+            (
+                [&TLS13_CHACHA20_POLY1305_SHA256, &TLS13_AES_128_GCM_SHA256],
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ),
+            (
+                [&TLS13_AES_256_GCM_SHA384, &TLS13_AES_128_GCM_SHA256],
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+            ),
+        ] {
+            let client = Arc::new(trusting_client(provider_with(&suites, groups.clone())));
+            assert_eq!(
+                quic_cipher_suites(server(), client).await,
+                (Some(expected), Some(expected))
+            );
+        }
+
+        // A QUIC handshake that needs a second ClientHello: the client's first group is
+        // one the server does not have.
+        let client = Arc::new(trusting_client(provider_with(
+            &[&TLS13_AES_128_GCM_SHA256],
+            vec![&UnknownGroupForTest, &Secp256r1Group],
+        )));
+        assert_eq!(
+            quic_cipher_suites(server(), client).await,
+            (
+                Some(CipherSuite::TLS13_AES_128_GCM_SHA256),
+                Some(CipherSuite::TLS13_AES_128_GCM_SHA256)
+            )
+        );
+    }
+
+    /// A group no server of this module knows, with a share of the right length.
+    #[derive(Debug)]
+    struct UnknownGroupForTest;
+
+    struct ActiveUnknownGroup(Vec<u8>);
+
+    impl SupportedKxGroup for UnknownGroupForTest {
+        fn start(&self) -> std::result::Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+            let mut share = vec![0x04; 97];
+            share[1..].fill(0x5a);
+            Ok(Box::new(ActiveUnknownGroup(share)))
+        }
+
+        fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+            None
+        }
+
+        fn name(&self) -> NamedGroup {
+            NamedGroup::secp384r1
+        }
+    }
+
+    impl ActiveKeyExchange for ActiveUnknownGroup {
+        fn complete(self: Box<Self>, _: &[u8]) -> std::result::Result<SharedSecret, RustlsError> {
+            Err(RustlsError::General("no server chooses this group".into()))
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+            None
+        }
+
+        fn group(&self) -> NamedGroup {
+            NamedGroup::secp384r1
+        }
+    }
+
+    #[test]
+    fn a_client_sends_no_early_data_and_resumes_nothing() {
+        let (_, leaf_der, tls) = test_identity();
+        let pinned = ServerCertVerification::Pin(certificate_pin(&leaf_der));
+        let client = build_rustls_client_config(&pinned, &["h3", "other"]).unwrap();
+        assert!(!client.enable_early_data);
+        assert_eq!(
+            client.alpn_protocols,
+            vec![b"h3".to_vec(), b"other".to_vec()]
+        );
+
+        // Against a server that does send tickets, the second handshake is a full one.
+        let mut ticketed = (*build_rustls_server_config(&tls, None, u32::MAX).unwrap()).clone();
+        ticketed.max_early_data_size = 0;
+        let ticketed = Arc::new(ticketed);
+        for _ in 0..2 {
+            let (client, _) = tls_handshake(client.clone(), ticketed.clone(), TEST_NAME).unwrap();
+            assert_eq!(client.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        }
+        assert!(build_client_config(&pinned, &["h3"], quinn::TransportConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn a_pinned_certificate_is_the_only_one_accepted() {
+        let (_, leaf_der, tls) = test_identity();
+        let server = build_rustls_server_config(&tls, None, 0).unwrap();
+        let pin = certificate_pin(&leaf_der);
+        assert_eq!(pin, <[u8; 32]>::from(Sha256::digest(&leaf_der)));
+
+        // The pinned certificate, under a name that is not in it: the pin is the
+        // identity, the name is not looked at.
+        let client =
+            build_rustls_client_config(&ServerCertVerification::Pin(pin), &["h3"]).unwrap();
+        assert!(tls_handshake(client.clone(), server.clone(), TEST_NAME).is_ok());
+        assert!(tls_handshake(client, server.clone(), "another.name.test").is_ok());
+
+        // Another pin: one bit off, and the pin of the root that signed the leaf.
+        let (ca_der, _, _) = test_identity();
+        let mut near = pin;
+        near[31] ^= 1;
+        for other in [near, certificate_pin(&ca_der), [0u8; 32]] {
+            let client =
+                build_rustls_client_config(&ServerCertVerification::Pin(other), &["h3"]).unwrap();
+            assert!(matches!(
+                tls_handshake(client, server.clone(), TEST_NAME),
+                Err(RustlsError::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure
+                ))
+            ));
+        }
+
+        // A certificate with the same key and the same names that is not the pinned one
+        // byte for byte (issued again: another serial would do, here another subject).
+        let ca_key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let reissued = build_test_ed25519_cert(
+            "Rose Test Root CA",
+            "reissued.rose.test",
+            &leaf_key.verifying_key(),
+            &ca_key,
+            false,
+            Some(TEST_NAME),
+        );
+        let mut other_tls = tls.clone();
+        other_tls.certificate_chain = vec![reissued];
+        let other_server = build_rustls_server_config(&other_tls, None, 0).unwrap();
+        let client =
+            build_rustls_client_config(&ServerCertVerification::Pin(pin), &["h3"]).unwrap();
+        assert!(tls_handshake(client, other_server, TEST_NAME).is_err());
+    }
+
+    #[test]
+    fn a_pinned_certificate_shown_by_somebody_without_its_key_is_refused() {
+        let (_, leaf_der, _) = test_identity();
+        // The certificate is public: anybody who connected once has it. Whoever shows it
+        // has to sign the handshake with its key as well.
+        let forger_key = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+        let certified = Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(leaf_der.clone())],
+            Arc::new(RoseSigningKey(ServerSigningKey::Ed25519(forger_key))),
+        ));
+        let mut forger = rustls::ServerConfig::builder_with_provider(pure_rust_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(RoseCertResolver {
+                certified,
+                server_names: Vec::new(),
+            }));
+        forger.alpn_protocols = vec![b"h3".to_vec()];
+        let forger = Arc::new(forger);
+
+        let pinned = ServerCertVerification::Pin(certificate_pin(&leaf_der));
+        let client = build_rustls_client_config(&pinned, &["h3"]).unwrap();
+        assert!(matches!(
+            tls_handshake(client, forger.clone(), TEST_NAME),
+            Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
+        ));
+        // The check is the pin's: a client told to skip verification is taken in.
+        let careless =
+            build_rustls_client_config(&ServerCertVerification::InsecureSkipVerify, &["h3"])
+                .unwrap();
+        assert!(tls_handshake(careless, forger, TEST_NAME).is_ok());
+    }
+
+    /// Notes the signature schemes a client offers, and resolves as `inner` does.
+    #[derive(Debug)]
+    struct NotingSchemes {
+        inner: Arc<dyn rustls::server::ResolvesServerCert>,
+        offered: std::sync::Mutex<Vec<SignatureScheme>>,
+    }
+
+    impl rustls::server::ResolvesServerCert for NotingSchemes {
+        fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            *self.offered.lock().unwrap() = hello.signature_schemes().to_vec();
+            self.inner.resolve(hello)
+        }
+    }
+
+    #[test]
+    fn a_client_that_checks_nothing_offers_what_one_that_checks_offers() {
+        let (_, leaf_der, tls) = test_identity();
+        let offered_by = |verify: ServerCertVerification| {
+            let mut server = (*build_rustls_server_config(&tls, None, 0).unwrap()).clone();
+            let noting = Arc::new(NotingSchemes {
+                inner: server.cert_resolver.clone(),
+                offered: std::sync::Mutex::new(Vec::new()),
+            });
+            server.cert_resolver = noting.clone();
+            let client = build_rustls_client_config(&verify, &["h3"]).unwrap();
+            assert!(tls_handshake(client, Arc::new(server), TEST_NAME).is_ok());
+            noting.offered.lock().unwrap().clone()
+        };
+        // The schemes of the provider, the one for a P-384 key among them, which a
+        // server with such a key has to be offered to be able to sign at all; and
+        // nothing in them that tells this client from one that checks.
+        let unchecked = offered_by(ServerCertVerification::InsecureSkipVerify);
+        assert!(unchecked.contains(&SignatureScheme::ECDSA_NISTP384_SHA384));
+        assert_eq!(
+            unchecked,
+            offered_by(ServerCertVerification::Pin(certificate_pin(&leaf_der)))
+        );
+        assert_eq!(
+            unchecked,
+            pure_rust_crypto_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        );
+    }
+
+    #[test]
+    fn a_ca_file_verifies_chain_and_name() {
+        let (ca_der, _, tls) = test_identity();
+        let server = build_rustls_server_config(&tls, None, 0).unwrap();
+        let file = TempFile::new("ca", &pem_certificate(&ca_der));
+        let verify = ServerCertVerification::CaFile(file.0.clone());
+        let client = build_rustls_client_config(&verify, &["h3"]).unwrap();
+
+        assert!(tls_handshake(client.clone(), server.clone(), TEST_NAME).is_ok());
+        assert!(matches!(
+            tls_handshake(client.clone(), server, "another.name.test"),
+            Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+
+        // A leaf for the same name from a root the file does not hold.
+        let other_ca = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
+        let other_leaf = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]);
+        let other_tls = TlsConfig {
+            certificate_chain: vec![build_test_ed25519_cert(
+                "Rose Test Root CA",
+                TEST_NAME,
+                &other_leaf.verifying_key(),
+                &other_ca,
+                false,
+                Some(TEST_NAME),
+            )],
+            signing_key: ServerSigningKey::Ed25519(other_leaf),
+            alpn: vec!["h3".into()],
+            server_names: Vec::new(),
+        };
+        let other_server = build_rustls_server_config(&other_tls, None, 0).unwrap();
+        assert!(matches!(
+            tls_handshake(client, other_server, TEST_NAME),
+            Err(RustlsError::InvalidCertificate(_))
+        ));
+
+        // Files that are no CA file.
+        let empty = TempFile::new("empty", "no certificate here\n");
+        for path in [
+            empty.0.clone(),
+            std::env::temp_dir().join("rose-core-no-such-file.pem"),
+        ] {
+            assert!(matches!(
+                build_rustls_client_config(&ServerCertVerification::CaFile(path), &["h3"]),
+                Err(Error::InvalidTlsConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn system_roots_come_from_the_named_file_or_the_first_bundle_found() {
+        let (ca_der, _, tls) = test_identity();
+        let bundle = TempFile::new("roots", &pem_certificate(&ca_der));
+        let bundle_path = bundle.0.to_str().unwrap();
+        let missing = std::env::temp_dir().join("rose-core-no-such-bundle.pem");
+        let missing_path = missing.to_str().unwrap();
+        let empty = TempFile::new("no-roots", "\n");
+
+        // `SSL_CERT_FILE` wins, and is not passed over when it is unusable.
+        let roots = system_roots_from(Some(bundle.0.clone().into()), &[missing_path]).unwrap();
+        assert_eq!(roots.len(), 1);
+        for unusable in [missing.clone(), empty.0.clone()] {
+            let error = system_roots_from(Some(unusable.into()), &[bundle_path]).unwrap_err();
+            assert!(error.to_string().contains("SSL_CERT_FILE"), "{error}");
+        }
+        // Without it, and with it empty: the first file that holds a certificate.
+        for unset in [None, Some(std::ffi::OsString::new())] {
+            let files = [missing_path, empty.0.to_str().unwrap(), bundle_path];
+            assert_eq!(system_roots_from(unset, &files).unwrap().len(), 1);
+        }
+        // Nothing anywhere: the error says what to do instead.
+        let error = system_roots_from(None, &[missing_path])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("CA file") && error.contains("pin"),
+            "{error}"
+        );
+
+        // The roots found verify a server like a CA file does.
+        let roots = system_roots_from(None, &[bundle_path]).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(pure_rust_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = build_rustls_server_config(&tls, Some(&[]), 0).unwrap();
+        assert!(tls_handshake(Arc::new(client), server, TEST_NAME).is_ok());
     }
 
     #[test]

@@ -37,7 +37,7 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
          ├── 代理协议：rose-vless, rose-vmess, rose-trojan, rose-shadowsocks,
          │             rose-snell, rose-socks, rose-http, rose-mixed, rose-dokodemo,
          │             rose-anytls, rose-naive, rose-hysteria, rose-hysteria2,
-         │             rose-tuic, rose-masque, rose-wireguard
+         │             rose-tuic, rose-masque, rose-wireguard, rose-bud（实验性）
          └── 传输/混淆：rose-ws, rose-grpc, rose-xhttp, rose-httpupgrade, rose-h2,
                         rose-quic, rose-mkcp, rose-obfs, rose-shadowtls
                  │
@@ -48,7 +48,7 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 
 ---
 
-## 模块一览（共 29 个 Crate）
+## 模块一览（共 30 个 Crate）
 
 ### 核心、运行时、Agent 与服务端
 
@@ -59,7 +59,7 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 | [`rose-agent`](./rose-agent) | 可插拔面板控制面：`ControlPlane` trait、取消安全的 `wss://`/`ws://` 面板客户端、`Reconciler`、单节点/单用户流量统计、在线 IP 与设备数限制、TCP 限速、宿主机监控与本地快照缓存 |
 | [`rose-server`](./rose-server) | 可部署的 `rose` CLI 二进制（`rose run/check -m standalone\|agent`），内置零依赖 JSON 解析器与 `systemd` 服务模板 |
 
-### 代理协议（16 个 Crate）
+### 代理协议（17 个 Crate）
 
 | Crate | 协议与能力 |
 | :--- | :--- |
@@ -79,6 +79,7 @@ Rose 从底层采用严格的分层可插拔架构：每个协议与传输层都
 | [`rose-tuic`](./rose-tuic) | TUIC v5（QUIC、native/QUIC UDP 转发、0-RTT）、支持 `update_users` |
 | [`rose-masque`](./rose-masque) | MASQUE（基于 HTTP/3 Datagram 与 Capsule 的 `connect-udp`；不含 L3 `connect-ip`）、支持 `update_users` |
 | [`rose-wireguard`](./rose-wireguard) | 纯 Rust WireGuard L3 基础库（Noise_IKpsk2、ChaCha20-Poly1305、TAI64N；仅作为库提供，未接入 `rose-server`/`rose-agent`） |
+| [`rose-bud`](./rose-bud) | **实验性。** Bud：以 QUIC 为传输、用 Noise 风格的 0-RTT 握手取代 TLS，数据报带掩码，对探测不作任何回应，TCP & UDP，Cubic / BBR / Brutal，支持 `update_users`；自带 SOCKS5 客户端（`rose bud client`） |
 
 ### 传输层与混淆层（9 个 Crate）
 
@@ -213,8 +214,8 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 
 推送到 `main` 分支不会自动触发 CI；`release.yml` 在推送 `v*` 标签（或手动 `workflow_dispatch`）时自动执行全量测试并发布，`ci.yml` 可随时通过 `workflow_dispatch` 手动触发。
 
-- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：校验纯 Rust 零 C 依赖约束，在 `RUSTFLAGS="-D warnings"` 下运行全部 29 个 crate（核心、运行时、Agent、服务端独立版/完整版及全部协议与传输 crate）的测试，并验证 Linux `amd64` / `arm64` 双版本编译。
-- [`.github/workflows/release.yml`](./.github/workflows/release.yml)：每次打 `v*` 标签先运行全部 29 个 crate 测试，再构建并发布以下 4 个 Linux 成品压缩包（含 ELF 架构校验、OpenSSL 零依赖检查与 `SHA256SUMS.txt`）：
+- [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：校验纯 Rust 零 C 依赖约束，在 `RUSTFLAGS="-D warnings"` 下运行全部 30 个 crate（核心、运行时、Agent、服务端独立版/完整版及全部协议与传输 crate）的测试，并验证 Linux `amd64` / `arm64` 双版本编译。
+- [`.github/workflows/release.yml`](./.github/workflows/release.yml)：每次打 `v*` 标签先运行全部 30 个 crate 测试，再构建并发布以下 4 个 Linux 成品压缩包（含 ELF 架构校验、OpenSSL 零依赖检查与 `SHA256SUMS.txt`）：
   - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz`（完整版：同时支持独立模式与面板 Agent 模式）
   - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz`（纯独立版：`--no-default-features`，编译期完全裁剪 `rose-agent`）
 

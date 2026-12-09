@@ -747,3 +747,71 @@ fn nat64_and_mapped_ipv6_match_ipv4_cidr() {
     assert!(rule.contains("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
     assert!(!rule.contains("64:ff9b::808:808".parse::<IpAddr>().unwrap()));
 }
+
+#[cfg(feature = "bud")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bud_inbound_uses_shared_dialer_and_tells_clients_about_shutdown() {
+    use rose_bud::{
+        BudClient, BudClientConfig, BudServer, BudServerConfig, BudUser, ServerKeys, UserKey,
+    };
+    use rose_runtime::inbounds::BudInbound;
+    use rose_runtime::{Address, Destination};
+    use std::time::Duration;
+
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let (mut s, _) = echo.accept().await.unwrap();
+        let mut data = [0u8; 9];
+        s.read_exact(&mut data).await.unwrap();
+        s.write_all(&data).await.unwrap();
+    });
+
+    // The adapter binds its own UDP socket, so a free port is looked up first.
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen = Endpoint::new("127.0.0.1", port);
+    let keys = ServerKeys::generate();
+    let (alice, mallory) = (UserKey::generate(), UserKey::generate());
+    let users = vec![
+        BudUser::new("alice", alice.clone()),
+        BudUser::new("mallory", mallory.clone()),
+    ];
+    let dialer: Arc<dyn Dialer> = Arc::new(
+        RouterDialer::new(Arc::new(DefaultDialer::new(None))).reject(UserRule::new("mallory")),
+    );
+    let server =
+        BudServer::with_dialer(BudServerConfig::new(listen.clone(), keys.clone(), users), dialer)
+            .unwrap();
+    let inbound = BudInbound::new("bud-in", server);
+    assert_eq!(rose_runtime::Inbound::kind(&inbound), "bud");
+    let handle = Runtime::new().with_inbound(inbound).unwrap().start();
+
+    let destination = Destination::new(Address::from_ip(echo_addr.ip()), echo_addr.port());
+    let client =
+        BudClient::new(BudClientConfig::new(listen.clone(), keys.public_key(), alice)).unwrap();
+    let mut stream = client.connect_tcp(&destination).await.unwrap();
+    stream.established().await.unwrap();
+    let (mut send, mut recv) = stream.into_split();
+    send.write_all(b"plug-play").await.unwrap();
+    let mut echoed = [0u8; 9];
+    AsyncReadExt::read_exact(&mut recv, &mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"plug-play");
+    echo_task.await.unwrap();
+
+    // The user name reaches the shared dialer: the router's user rule applies.
+    let denied =
+        BudClient::new(BudClientConfig::new(listen, keys.public_key(), mallory)).unwrap();
+    let mut refused = denied.connect_tcp(&destination).await.unwrap();
+    assert!(refused.established().await.is_err());
+
+    // Shutdown closes the connection on the wire instead of leaving it to time out.
+    let connection = client.connection().expect("an open outer connection");
+    handle.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("the client must be told about the shutdown");
+}
