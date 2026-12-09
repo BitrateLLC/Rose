@@ -257,11 +257,15 @@ async fn a_released_close_leaves_at_once() {
     let keys = ServerKeys::generate();
     let public_key = keys.public_key();
     let user_key = UserKey::generate();
-    let listener = BudListener::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        BudListenerConfig::new(keys, vec![BudUser::new("alice", user_key.clone())]),
-    )
-    .expect("listener");
+    // The server hears the client and is not heard for the rest of the test. One
+    // that takes 0-RTT lets go of the keys the client still uses three probe
+    // timeouts into such a silence, if its one change of keys fell into it
+    // (PROTOCOL.md, section 12), and then cannot read the close. That is far off
+    // here, but a machine that stops for a second brings it near, so the server
+    // takes no 0-RTT.
+    let mut config = BudListenerConfig::new(keys, vec![BudUser::new("alice", user_key.clone())]);
+    config.accept_zero_rtt = false;
+    let listener = BudListener::bind("127.0.0.1:0".parse().unwrap(), config).expect("listener");
     let cut = Arc::new(AtomicBool::new(false));
     let relay = late_relay(listener.local_addr(), ONE_WAY, cut.clone()).await;
     let client = tokio::time::timeout(STEP, async {
