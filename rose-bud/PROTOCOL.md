@@ -2206,8 +2206,11 @@ for at most 2 s and 64 KiB, so that a reset does not take the last response with
 it. A connection whose handshake never finished has no such response: it is closed
 when its time is over, or when the listener closes, without waiting for the client.
 So is a connection whose time is over, or whose listener closes, while the server
-stands in the middle of a TLS record that the client does not read: no
-`close_notify` can follow half a record, and none is sent.
+stands in the middle of a TLS record that the connection does not take (the client
+does not read, or reads more slowly than the server writes): no `close_notify` can
+follow half a record, and none is sent. If the client had sent something that the
+server did not read, such a close is a TCP reset, and what the server wrote before
+and the client has not read yet can be lost with it.
 
 ### 19.9 The certificate, and how a client checks it
 

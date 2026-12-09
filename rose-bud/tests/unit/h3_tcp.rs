@@ -732,9 +732,14 @@ async fn a_connection_that_ends_in_the_middle_of_a_record_is_dropped() {
     // More is asked for than the sockets between server and client hold, and
     // nothing of it is read: the server comes to stand in the middle of a TLS
     // record. When the listener closes then, there is no close of TLS that could
-    // be said and no response that could still arrive whole, so the connection is
-    // not given the moment a served one gets to close: its place is free at once.
-    const ASKED: u64 = 20;
+    // be said, and the response it stands in cannot arrive whole any more, so the
+    // connection is not given the moment a served one gets to close: its place is
+    // free at once.
+    //
+    // The server counts a request before it answers it, so it must come to stand
+    // before the last of these: they are far more than it gets through (ten of
+    // them where this was written, about 3 MB) before the sockets are full.
+    const ASKED: u64 = 40;
     let (server, tcp) = with_fallback(|_| {});
     // A small window, so that the server stands after little.
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
