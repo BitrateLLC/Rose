@@ -165,6 +165,28 @@ fn links_are_followed_to_files_inside_the_site_only() {
     symlink(&secret, dir.0.join(".leak")).unwrap();
     assert!(load(&dir).is_ok());
 
+    // To what the site leaves out: a hidden file, or a file in a hidden directory,
+    // would be served under the name of the link.
+    dir.write(".env", b"key");
+    dir.write(".git/config", b"remote");
+    dir.write("real/.draft", b"draft");
+    assert_eq!(load(&dir).unwrap().size().0, 3);
+    for hidden in [".env", ".git/config", "real/.draft"] {
+        symlink(dir.0.join(hidden), dir.0.join("latest.txt")).unwrap();
+        assert!(
+            site_message(load(&dir)).contains("leads to a hidden file"),
+            "{hidden}"
+        );
+        fs::remove_file(dir.0.join("latest.txt")).unwrap();
+    }
+    // A link in a directory, to a file of another: both are of the site.
+    symlink(dir.0.join("index.html"), dir.0.join("real/home.html")).unwrap();
+    assert_eq!(
+        &load(&dir).unwrap().get("/real/home.html").body[..],
+        b"home"
+    );
+    fs::remove_file(dir.0.join("real/home.html")).unwrap();
+
     // The root itself may be reached through a link.
     let through = outside.0.join("site");
     symlink(&dir.0, &through).unwrap();

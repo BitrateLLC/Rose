@@ -11,6 +11,8 @@ use crate::h3::support::{
 };
 use crate::h3::{MAX_QPACK_STREAM_BYTES, MAX_UNI_STREAMS_TOTAL};
 use std::net::Ipv4Addr;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -1140,6 +1142,48 @@ async fn a_connection_has_so_many_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_told_to_go_away_does_not_become_a_tunnel() {
+    let server = TestServer::start_with(false, |_, h3| {
+        h3.limits.max_requests = 2;
+    });
+    // The last request a connection may make is one that would authenticate it:
+    // GOAWAY has said that no stream behind it is served, and a tunnel's streams
+    // would be such streams.
+    let late = raw(server.addr).await;
+    let connection = &late.connection;
+    let mut streams = server_streams(connection).await;
+    assert_eq!(streams.frame().await.unwrap().0, FRAME_SETTINGS);
+    assert_eq!(get(connection, "/").await.status, 200);
+    let (_, message) = message1(&server, &server.user_key, &ekm(connection), AUTH_PATH, 0);
+    let reply = post(connection, AUTH_PATH, &message).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    let (frame_type, payload) = within("GOAWAY", streams.frame()).await.expect("a frame");
+    assert_eq!((frame_type, payload), (FRAME_GOAWAY, vec![8]));
+    assert_eq!(closed_with(connection).await, u64::from(H3_NO_ERROR));
+    assert_eq!(authenticated(&server), 0);
+    // The message was a user's: nothing failed to authenticate.
+    assert_eq!(server.listener.stats().h3_auth_failures, 0);
+    until("the place is free", || server.shared().slots.taken() == 0).await;
+
+    // The same request as the first of a connection makes a tunnel.
+    let early = raw(server.addr).await;
+    authenticate(&server, &early.connection).await;
+    accepted(&server).await;
+    assert_eq!(authenticated(&server), 1);
+}
+
+#[test]
+fn the_request_that_authenticates_must_not_be_the_last() {
+    for (requests, valid) in [(0, false), (1, false), (2, true), (64, true)] {
+        let limits = H3Limits {
+            max_requests: requests,
+            ..H3Limits::default()
+        };
+        assert_eq!(limits.validate().is_ok(), valid, "{requests}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_does_not_come_is_given_up() {
     let server = TestServer::start_with(false, |_, h3| {
         h3.limits.request_timeout = 300 * MS;
@@ -1381,6 +1425,62 @@ async fn the_selected_controller_is_in_place_when_the_tunnel_begins() {
     assert_eq!(
         controller_kind(&tunnel.connection),
         Some(CongestionControl::Bbr)
+    );
+}
+
+/// A listener's `accept`, polled in the very call that wakes it: what whoever
+/// accepts can find at the earliest.
+struct AtTheHandoff {
+    accept: Mutex<Pin<Box<dyn Future<Output = Option<BudIncoming>> + Send>>>,
+    /// The connection, and the congestion control it had when it was handed out.
+    seen: Mutex<Option<(Option<CongestionControl>, BudIncoming)>>,
+}
+
+impl AtTheHandoff {
+    fn poll(&self, waker: &Waker) {
+        let mut context = Context::from_waker(waker);
+        let polled = self.accept.lock().unwrap().as_mut().poll(&mut context);
+        if let Poll::Ready(incoming) = polled {
+            let incoming = incoming.expect("the listener is open");
+            let kind = controller_kind(&incoming.connection);
+            *self.seen.lock().unwrap() = Some((kind, incoming));
+        }
+    }
+}
+
+impl std::task::Wake for AtTheHandoff {
+    fn wake(self: Arc<Self>) {
+        self.poll(Waker::noop());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_is_handed_out_as_the_tunnel_it_is_to_be() {
+    let server = TestServer::start_with(false, |config, _| {
+        config.transport.congestion = Some(bbr_factory());
+        config.congestion_selector = Some(Arc::new(|_, _| {
+            Some(BrutalFactory::new(1_000_000) as SharedControllerFactory)
+        }));
+    });
+    let listener = server.listener.clone();
+    let handoff = Arc::new(AtTheHandoff {
+        accept: Mutex::new(Box::pin(async move { listener.accept().await })),
+        seen: Mutex::new(None),
+    });
+    // Waits now, and is woken by the listener's queue when a connection goes in.
+    handoff.poll(&Waker::from(handoff.clone()));
+    assert!(handoff.seen.lock().unwrap().is_none());
+
+    let _client = within("the client", BudConnector::connect_h3(server.connector()))
+        .await
+        .expect("connected");
+    // Whoever accepted the connection had it before the client had its answer, and
+    // found the congestion control of the tunnel chosen.
+    let (kind, tunnel) = handoff.seen.lock().unwrap().take().expect("handed out");
+    assert_eq!(kind, Some(CongestionControl::Brutal));
+    assert_eq!(
+        controller_kind(&tunnel.connection),
+        Some(CongestionControl::Brutal)
     );
 }
 

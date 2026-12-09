@@ -82,7 +82,10 @@ pub struct H3Limits {
     pub idle_timeout: Duration,
     /// How long a connection may live without authenticating, whatever it does.
     pub max_age: Duration,
-    /// Requests a connection that has not authenticated may make.
+    /// Requests a connection that has not authenticated may make, at least two: a
+    /// connection that has made the last of them is told to go away, and does not
+    /// become a tunnel after that, so the request that authenticates must not be
+    /// the last.
     pub max_requests: u32,
     /// How long a client may take to send one request.
     pub request_timeout: Duration,
@@ -115,6 +118,9 @@ impl H3Limits {
             || self.max_tcp_connections == 0
         {
             return Err(Error::Config("h3 limits: a count must be non-zero"));
+        }
+        if self.max_requests < 2 {
+            return Err(Error::Config("h3 limits: max_requests must be at least 2"));
         }
         if self.handshake_timeout.is_zero()
             || self.idle_timeout.is_zero()

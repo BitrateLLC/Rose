@@ -458,9 +458,12 @@ impl Drop for Serving {
 /// A request authenticated: the connection is to become a tunnel.
 struct Handoff {
     incoming: BudIncoming,
+    /// The congestion control the tunnel is to have, where it is not the
+    /// listener's.
+    chosen: Option<SharedControllerFactory>,
     /// Answered with `true` once the request loop has stopped taking streams and the
     /// connection waits to be accepted from the listener, and with `false` when the
-    /// listener has no room for it.
+    /// listener has no room for it or the connection has been told to go away.
     done: oneshot::Sender<bool>,
 }
 
@@ -546,24 +549,35 @@ async fn serve_connection(
             // its response, so every stream the client opens on hearing of its
             // success is one this loop never saw.
             Some(handoff) = handoffs.recv() => {
-                match shared.incoming.try_send(handoff.incoming) {
-                    Ok(()) => {
-                        // What a web server's client gets is not what a tunnel needs.
-                        let transport = &shared.transport;
-                        connection.set_receive_window(VarInt::from_u32(transport.receive_window));
-                        connection.set_max_concurrent_bi_streams(VarInt::from_u32(
-                            transport.max_concurrent_bidi_streams,
-                        ));
-                        connection.set_send_window(transport.send_window);
-                        drop(slot);
-                        shared.counters.authenticated.fetch_add(1, Ordering::Relaxed);
-                        let _ = handoff.done.send(true);
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = handoff.done.send(false);
-                    }
+                // A connection that was told GOAWAY has been promised that no
+                // stream from there on is served: it does not become a tunnel, whose
+                // streams those would be.
+                let room = match draining {
+                    None => shared.incoming.try_reserve().ok(),
+                    Some(_) => None,
+                };
+                let Some(room) = room else {
+                    let _ = handoff.done.send(false);
+                    continue;
+                };
+                // All of it before the listener hands the connection out: whoever
+                // accepts it finds the tunnel's limits and the tunnel's congestion
+                // control, which the first packet sent from here on is under. What a
+                // web server's client gets is not what a tunnel needs.
+                let transport = &shared.transport;
+                connection.set_receive_window(VarInt::from_u32(transport.receive_window));
+                connection.set_max_concurrent_bi_streams(VarInt::from_u32(
+                    transport.max_concurrent_bidi_streams,
+                ));
+                connection.set_send_window(transport.send_window);
+                if let (Some(deferred), Some(chosen)) = (&session.deferred, handoff.chosen) {
+                    deferred.select(chosen);
                 }
+                drop(slot);
+                shared.counters.authenticated.fetch_add(1, Ordering::Relaxed);
+                room.send(handoff.incoming);
+                let _ = handoff.done.send(true);
+                return;
             }
             _ = connection.closed() => return,
             () = shared.closed() => break,
@@ -590,7 +604,7 @@ async fn serve_connection(
                 let Ok((send, recv)) = stream else { return };
                 requests += 1;
                 shared.counters.requests.fetch_add(1, Ordering::Relaxed);
-                next_stream = VarInt::from(recv.id()).into_inner() + 4;
+                next_stream = next_stream.max(VarInt::from(recv.id()).into_inner() + 4);
                 idle = Instant::now() + limits.idle_timeout;
                 tokio::spawn(session.clone().serve_request(send, recv, in_flight.enter()));
                 if requests >= limits.max_requests {
@@ -879,17 +893,19 @@ impl Session {
             self.connection.remote_address(),
         );
         let (done, answered) = oneshot::channel();
-        if self.handoff.send(Handoff { incoming, done }).await.is_err()
-            || !answered.await.unwrap_or(false)
-        {
-            // The listener has no room for the connection, or is gone.
+        let handoff = Handoff {
+            incoming,
+            chosen,
+            done,
+        };
+        if self.handoff.send(handoff).await.is_err() || !answered.await.unwrap_or(false) {
+            // The listener has no room for the connection or is gone, or the
+            // connection was told to go away before this request was read.
             return Verdict::Busy;
         }
-        // Before the response: the first packet that carries the tunnel's data is
-        // sent by the controller the tunnel is to have.
-        if let (Some(deferred), Some(chosen)) = (&self.deferred, chosen) {
-            deferred.select(chosen);
-        }
+        // The response is written after this: the tunnel's congestion control was
+        // chosen before the answer came, and the first packet that carries the
+        // tunnel's data is sent under it.
         Verdict::Accepted(message2)
     }
 }

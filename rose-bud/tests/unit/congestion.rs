@@ -1317,6 +1317,9 @@ mod deferred {
         let brutal = BrutalFactory::new(1_000_000);
         let handle = brutal.handle();
         deferred.select(brutal);
+        // From the choice on, also before anything was sent under it: who looks at
+        // a connection that was just handed out sees what it is going to run.
+        assert!(controller.clone_box().into_any().is::<Brutal>());
         controller.on_sent(now, 1200, 0);
         assert!(controller.clone_box().into_any().is::<Brutal>());
         assert_eq!(handle.rate(), 1_000_000);

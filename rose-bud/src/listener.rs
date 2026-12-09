@@ -75,6 +75,9 @@ pub type SettingsProvider = Arc<dyn Fn(&BudUser, &[u8]) -> Vec<u8> + Send + Sync
 /// the client hello. Returning `None` keeps the controller of [`BudTransport::congestion`].
 ///
 /// The function runs on the accept path, once per connection, and must return quickly.
+/// In the HTTP/3 appearance the factory it returns may also be asked for a controller
+/// that is only looked at (`controller_kind`) and never
+/// runs: between the choice and the first packet sent under it.
 pub type CongestionSelector = Arc<
     dyn Fn(&BudUser, &[u8]) -> Option<Arc<dyn ControllerFactory + Send + Sync + 'static>>
         + Send

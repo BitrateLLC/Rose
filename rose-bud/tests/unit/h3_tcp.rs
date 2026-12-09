@@ -132,13 +132,21 @@ struct Https {
 }
 
 impl Https {
-    /// Connects and completes the TLS handshake, or says why not.
-    fn try_connect(addr: SocketAddr) -> io::Result<Self> {
+    fn session() -> rustls::ClientConnection {
         let config =
             build_rustls_client_config(&ServerCertVerification::Pin(pin()), &[ALPN]).unwrap();
         let name = rustls::pki_types::ServerName::try_from(SERVER_NAME).unwrap();
-        let mut session = rustls::ClientConnection::new(config, name).unwrap();
-        let mut tcp = std::net::TcpStream::connect(addr)?;
+        rustls::ClientConnection::new(config, name).unwrap()
+    }
+
+    /// Connects and completes the TLS handshake, or says why not.
+    fn try_connect(addr: SocketAddr) -> io::Result<Self> {
+        Self::over(std::net::TcpStream::connect(addr)?)
+    }
+
+    /// Completes the TLS handshake on a connection.
+    fn over(mut tcp: std::net::TcpStream) -> io::Result<Self> {
+        let mut session = Self::session();
         tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
         while session.is_handshaking() {
             session.complete_io(&mut tcp)?;
@@ -147,6 +155,37 @@ impl Https {
             stream: rustls::StreamOwned::new(session, tcp),
             buffered: Vec::new(),
         })
+    }
+
+    /// Connects, and sends `words` in one piece with the end of the handshake: the
+    /// server has them when it learns that the handshake is over. With `closing`,
+    /// the alert that closes the client's direction is in that piece as well.
+    fn connect_saying(addr: SocketAddr, words: &str, closing: bool) -> Self {
+        let mut session = Self::session();
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        while session.is_handshaking() {
+            while session.wants_write() {
+                session.write_tls(&mut tcp).unwrap();
+            }
+            assert_ne!(session.read_tls(&mut tcp).unwrap(), 0, "closed");
+            session.process_new_packets().unwrap();
+        }
+        // The client's last flight is not sent yet.
+        assert!(session.wants_write());
+        session.writer().write_all(words.as_bytes()).unwrap();
+        if closing {
+            session.send_close_notify();
+        }
+        let mut piece = Vec::new();
+        while session.wants_write() {
+            session.write_tls(&mut piece).unwrap();
+        }
+        tcp.write_all(&piece).unwrap();
+        Self {
+            stream: rustls::StreamOwned::new(session, tcp),
+            buffered: Vec::new(),
+        }
     }
 
     fn connect(addr: SocketAddr) -> Self {
@@ -389,6 +428,73 @@ async fn what_is_no_http_gets_400() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_head_has_so_many_bytes_however_it_arrives() {
+    let (_server, tcp) = with_fallback(|_| {});
+    const LINE: &str = "GET / HTTP/1.1\r\nx: ";
+    // As long as a head may be, its empty line included.
+    blocking(move || {
+        let mut client = Https::connect(tcp);
+        let value = "y".repeat(MAX_FIELD_SECTION - LINE.len() - 4);
+        client.write(&format!("{LINE}{value}\r\n\r\n"));
+        assert_eq!(client.answer(true).status, 200);
+    })
+    .await;
+    // Longer. The server has as many bytes as a head may have, which is not too
+    // many yet, and then the rest comes with the empty line: `together` in the
+    // same piece, or else in the next, 200 ms later.
+    for (rest, together) in [
+        ("y\r\n\r\n", true),
+        ("y\r\n\r\n", false),
+        (&*format!("{}\r\n\r\n", "y".repeat(3_600)), false),
+    ] {
+        let rest = rest.to_owned();
+        blocking(move || {
+            let mut client = Https::connect(tcp);
+            let value = "y".repeat(MAX_FIELD_SECTION - LINE.len());
+            let first = format!("{LINE}{value}");
+            assert_eq!(first.len(), MAX_FIELD_SECTION);
+            if together {
+                client.write(&format!("{first}{rest}"));
+            } else {
+                client.write(&first);
+                std::thread::sleep(200 * MS);
+                client.write(&rest);
+            }
+            let answer = client.answer(true);
+            assert_eq!(
+                (answer.status, answer.field("connection")),
+                (400, Some("close")),
+                "{} more bytes, together: {together}",
+                rest.len()
+            );
+            client.end().expect("a TLS close");
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_comes_with_the_end_of_the_handshake_is_answered() {
+    let (server, tcp) = with_fallback(|_| {});
+    blocking(move || {
+        let request = "GET /docs/ HTTP/1.1\r\nHost: bud.test\r\n\r\n";
+        // The connection stays open for more.
+        let mut client = Https::connect_saying(tcp, request, false);
+        assert_eq!(client.answer(true).body, b"<h1>docs</h1>");
+        assert_eq!(client.get("/").status, 200);
+        // A client that has said all it has to say is answered all the same.
+        let mut client = Https::connect_saying(tcp, request, true);
+        assert_eq!(client.answer(true).body, b"<h1>docs</h1>");
+        client.end().expect("a TLS close");
+        // Half a request and the end: there is nothing to answer.
+        let mut client = Https::connect_saying(tcp, "GET /docs/ HTTP/1.1\r\n", true);
+        client.end().expect("a TLS close");
+    })
+    .await;
+    assert_eq!(server.listener.stats().h3_requests, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_that_just_ends_gives_its_place_back() {
     let (server, tcp) = with_fallback(|_| {});
     let taken = || server.shared().tcp_slots.taken();
@@ -397,8 +503,7 @@ async fn a_connection_that_just_ends_gives_its_place_back() {
     until("the place is free", || taken() == 0).await;
     // In the middle of the handshake.
     let mut half = std::net::TcpStream::connect(tcp).unwrap();
-    half.write_all(&[0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00])
-        .unwrap();
+    half.write_all(&HALF_A_RECORD).unwrap();
     until("the place is taken", || taken() == 1).await;
     drop(half);
     until("the place is free", || taken() == 0).await;
@@ -487,19 +592,114 @@ async fn silence_ends_a_connection() {
         assert!(waited >= 290 * MS && waited < 3_000 * MS, "{waited:?}");
     })
     .await;
-    // Silence before TLS: the connection is closed, and there is nothing to say.
-    let answer = blocking(move || {
-        let mut plain = std::net::TcpStream::connect(tcp).unwrap();
-        let mut answer = Vec::new();
-        let _ = plain.read_to_end(&mut answer);
-        answer
-    })
-    .await;
-    assert!(answer.is_empty(), "{answer:02x?}");
     until("the place is free", || {
         server.shared().tcp_slots.taken() == 0
     })
     .await;
+}
+
+/// The beginning of a TLS record that does not go on.
+const HALF_A_RECORD: [u8; 7] = [0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls_handshake_has_its_own_time() {
+    // Little time for the handshake and much between requests: a connection that
+    // does not get through the handshake is closed when the first is over, and
+    // there is nothing to say on it.
+    let (server, tcp) = with_fallback(|limits| {
+        limits.handshake_timeout = 300 * MS;
+        limits.idle_timeout = Duration::from_secs(30);
+    });
+    for begun in [&[][..], &HALF_A_RECORD[..]] {
+        let (answer, waited) = blocking(move || {
+            let started = std::time::Instant::now();
+            let mut plain = std::net::TcpStream::connect(tcp).unwrap();
+            plain.write_all(begun).unwrap();
+            let mut answer = Vec::new();
+            let _ = plain.read_to_end(&mut answer);
+            (answer, started.elapsed())
+        })
+        .await;
+        assert!(answer.is_empty(), "{answer:02x?}");
+        assert!(waited >= 290 * MS && waited < 3_000 * MS, "{waited:?}");
+    }
+    // A connection that did get through has the other time from then on.
+    blocking(move || {
+        let mut client = Https::connect(tcp);
+        std::thread::sleep(900 * MS);
+        assert_eq!(client.get("/").status, 200);
+    })
+    .await;
+    until("the places are free", || {
+        server.shared().tcp_slots.taken() == 0
+    })
+    .await;
+
+    // Much time for the handshake and little between requests: a handshake may take
+    // several times as long as a connection may be silent, and the silence that is
+    // counted begins when the handshake is over.
+    let (_server, tcp) = with_fallback(|limits| {
+        limits.handshake_timeout = Duration::from_secs(30);
+        limits.idle_timeout = 300 * MS;
+    });
+    blocking(move || {
+        let mut slow = std::net::TcpStream::connect(tcp).unwrap();
+        slow.set_read_timeout(Some(1_000 * MS)).unwrap();
+        let waited = slow.read(&mut [0u8; 1]).expect_err("still open");
+        assert!(
+            matches!(
+                waited.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{waited}"
+        );
+        let mut client = Https::over(slow).expect("connected");
+        std::thread::sleep(100 * MS);
+        assert_eq!(client.get("/").status, 200);
+        let answered = std::time::Instant::now();
+        client.end().expect("a TLS close");
+        let waited = answered.elapsed();
+        assert!(waited >= 290 * MS && waited < 3_000 * MS, "{waited:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_tls_does_not_take_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = tokio::task::spawn_blocking(move || Https::connect(addr));
+    let (tcp, _) = within("a connection", listener.accept()).await.unwrap();
+    let config =
+        rose_core::quic::build_rustls_server_config(&crate::h3::support::tls(), Some(&[ALPN]), 0)
+            .unwrap();
+    let mut tls = TlsStream {
+        tcp,
+        session: rustls::ServerConnection::new(config).unwrap(),
+        wire: Vec::new(),
+        torn: false,
+    };
+    let mut early = Vec::new();
+    assert!(
+        within("the handshake", tls.handshake(&mut early))
+            .await
+            .unwrap()
+    );
+    let mut client = within("the client", client).await.unwrap();
+    within("a write", tls.write_all(b"taken")).await.unwrap();
+    // No room for plaintext and nothing to send that would make room: a session
+    // that takes none of what it is given.
+    tls.session.set_buffer_limit(Some(0));
+    let refused = within("a write", tls.write_all(b"not taken")).await;
+    assert_eq!(
+        refused.expect_err("written").kind(),
+        io::ErrorKind::WriteZero
+    );
+    let read = tokio::task::spawn_blocking(move || {
+        client.fill().unwrap();
+        client.buffered
+    });
+    assert_eq!(within("the client", read).await.unwrap(), b"taken");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

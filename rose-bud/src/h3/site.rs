@@ -10,7 +10,7 @@ use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The largest file a site may hold.
@@ -122,9 +122,10 @@ impl StaticSite {
     /// Reads the files of `dir`.
     ///
     /// The directory has an `index.html`. Names that begin with a dot are left out.
-    /// A symbolic link is followed when it leads to a file inside the directory, and
-    /// is an error otherwise: to a directory, or to anything outside. So are a file
-    /// over [`MAX_SITE_FILE`], more than [`MAX_SITE_FILES`] files, more than
+    /// A symbolic link is followed when it leads to a file inside the directory that
+    /// is not left out itself, and is an error otherwise: to a directory, to
+    /// anything outside, to a name that begins with a dot or a file below one. So
+    /// are a file over [`MAX_SITE_FILE`], more than [`MAX_SITE_FILES`] files, more than
     /// [`MAX_SITE_BYTES`] in all, and a name that is not text.
     pub(crate) fn load(dir: &Path) -> Result<Self> {
         let root = fs::canonicalize(dir).map_err(|e| site_error(dir, e))?;
@@ -174,8 +175,17 @@ impl StaticSite {
             // Where the entry really is. For a plain file that is the entry itself; a
             // link may lead anywhere, and only a file below the root is taken.
             let real = fs::canonicalize(&path).map_err(|e| site_error(&path, e))?;
-            if !real.starts_with(root) {
+            let Ok(below) = real.strip_prefix(root) else {
                 return Err(site_error(&path, "a link that leads out of the site"));
+            };
+            // Nor to what the site leaves out: a name that begins with a dot, or a
+            // file below a directory of such a name.
+            let hidden = below.components().any(|part| match part {
+                Component::Normal(name) => name.to_str().is_none_or(|name| name.starts_with('.')),
+                _ => true,
+            });
+            if hidden {
+                return Err(site_error(&path, "a link that leads to a hidden file"));
             }
             let metadata = fs::metadata(&real).map_err(|e| site_error(&path, e))?;
             if !metadata.is_file() {

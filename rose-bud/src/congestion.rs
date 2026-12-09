@@ -1232,7 +1232,9 @@ impl Controller for Passing {
 /// rate it declared, from a request on the established connection. So every
 /// connection there starts with one of these: its controllers run the listener's own
 /// algorithm until [`Deferred::select`] names another factory, and build their
-/// controller from that one at the next thing quinn tells them.
+/// controller from that one at the next thing quinn tells them. Whoever looks at a
+/// connection in between ([`controller_kind`]) is shown one of the chosen kind,
+/// built for the look.
 #[cfg(feature = "h3")]
 pub(crate) struct Deferred {
     first: SharedControllerFactory,
@@ -1373,8 +1375,15 @@ impl Controller for DeferredController {
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
-        // What observers look for is the controller that runs, not this shell.
-        self.inner.into_any()
+        // What observers look for is the controller that runs, not this shell: from
+        // the choice on the chosen one, which the next thing quinn tells this
+        // controller would build just so.
+        match self.shared.chosen.get() {
+            Some(chosen) if !self.swapped => {
+                chosen.clone().build(Instant::now(), self.mtu).into_any()
+            }
+            _ => self.inner.into_any(),
+        }
     }
 }
 

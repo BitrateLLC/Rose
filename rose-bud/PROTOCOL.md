@@ -2101,8 +2101,9 @@ what the server does or how long it takes:
 
 So a connection has one attempt, and an attempt costs the server the same whether
 or not it could succeed. A server that cannot take the tunnel now (the application
-has not accepted earlier ones) answers `503` to a request that authenticated; this
-is the one answer only a user can get besides `200`.
+has not accepted earlier ones, or the connection has been told GOAWAY, section
+19.6) answers `503` to a request that authenticated; this is the one answer only a
+user can get besides `200`.
 
 ### 19.5 From a request to a tunnel
 
@@ -2110,14 +2111,16 @@ When a request authenticates, the server, in this order:
 
 1. stops taking request streams on the connection, and waits until the task that
    took them has stopped;
-2. hands the connection to the application as a tunnel, raises the connection's
-   limits (section 19.1), and gives it the congestion controller the proxy layer
-   chose for the user and the declared rate (section 17). A connection is created
-   before anybody knows whose it is, so its controller is a shell that runs the
-   listener's default until then and the chosen one from the next packet on. A
-   listener that may choose Brutal sends without segmentation offload on every
-   connection, because QUIC fixes that when a connection is created;
-3. only then writes the `200` response.
+2. raises the connection's limits (section 19.1), and gives it the congestion
+   controller the proxy layer chose for the user and the declared rate (section
+   17). A connection is created before anybody knows whose it is, so its controller
+   is a shell that runs the listener's default until then and the chosen one from
+   the next packet on. A listener that may choose Brutal sends without segmentation
+   offload on every connection, because QUIC fixes that when a connection is
+   created;
+3. hands the connection to the application as a tunnel: whoever accepts it finds
+   the limits and the controller of step 2 in place;
+4. only then writes the `200` response.
 
 **Every bidirectional stream a client opens after it read the `200` is a stream of
 the tunnel** (section 14), and DATAGRAM frames are the tunnel's (section 15) from
@@ -2143,14 +2146,19 @@ settings of a listener):
 | TLS handshake | 10 s |
 | silence | 15 s without a request (a response that is still being read counts as activity; packets that only keep QUIC alive do not) |
 | age | 60 s, whatever the connection does |
-| requests | 64 (streams count from when the server hears of them) |
+| requests | 64 (streams count from when the server hears of them); a listener takes no setting below 2 |
 | one request | 10 s until it is read, else its stream is reset with `H3_REQUEST_REJECTED` |
 
 When the silence, the age or the request count is reached, the server sends GOAWAY
 with the first stream it will not serve, lets the requests under way finish (for at
 most the time of one request), and closes with `H3_NO_ERROR`. It does not wait for
 the GOAWAY frame to be taken: a client that gives the control stream no flow control
-credit is closed at the same time, without the frame. A connection gives its
+credit is closed at the same time, without the frame. A connection that has been
+sent GOAWAY does not become a tunnel any more: the frame says that no stream from
+that one on is served, and a tunnel's streams would be such streams. A request that
+authenticates after it, the last a connection may make among them, is answered
+`503` (which is why the number of requests is at least 2: a client authenticates
+with the first). A connection gives its
 place back when it authenticates or ends. The QUIC idle timeout is not shortened for
 any of this: it is a transport parameter, visible to the client and the same for
 visitors and tunnels.
@@ -2162,7 +2170,8 @@ The directory is read into memory once, when the listener starts, and no path a
 client sends reaches the file system. It MUST contain `index.html`; it holds at most
 1024 files of at most 16 MiB, 32 MiB in all, at most 16 directories deep. Names that
 begin with a dot are left out. A symbolic link is followed only to a file inside the
-directory; one that leads out of it fails the start.
+directory that is not left out itself; one that leads out of it, to a directory, or
+to a name that begins with a dot or a file below such a directory, fails the start.
 
 A GET or HEAD is answered `200` with the file (for a path that ends in `/`, the
 `index.html` of that directory), `301` to the path with a slash for a directory, and
@@ -2185,10 +2194,12 @@ HTTP/3, and turn `tcp_fallback` off.
 
 Nothing of the tunnel is here. A request that is neither GET nor HEAD is answered
 with the `405` of section 19.4, without reading a body, and the connection is
-closed. The bounds of section 19.6 hold: 15 s of silence between requests (and for
-the TLS handshake), 10 s for one request head however it arrives, 64 requests and
-60 s per connection, 16384 bytes for a request head; 256 connections, 16 of one
-address. A connection ends with a TLS `close_notify`, except when the client has
+closed. The bounds of section 19.6 hold: 10 s for the TLS handshake, 15 s of
+silence before the first request and between requests, 10 s for one request head
+however it arrives, 64 requests and 60 s per connection, 16384 bytes for a request
+head with its empty line, in however many pieces it arrives; 256 connections, 16 of
+one address. A client may send its first request together with the end of its
+handshake. A connection ends with a TLS `close_notify`, except when the client has
 broken TLS (then with the alert that says how) or the handshake never finished.
 
 ### 19.9 The certificate, and how a client checks it
@@ -2276,7 +2287,8 @@ the middle of TLS, and fails at section 19.3 like any other party in the middle.
 | field section | 64 field lines, 16384 bytes |
 | unidirectional streams | 16 at a time, 32 in the life of a connection |
 | QPACK stream, control stream | 4096 bytes, 16384 bytes |
-| before authentication | connection window 1 MiB, 100 request streams at a time |
+| before authentication | connection window 1 MiB, 1 MiB kept to send, 100 request streams at a time |
+| frames of a request | 16384 bytes for frames of unknown types and frame headers: two for every such frame and every DATA frame, and what an unknown one holds |
 | GOAWAY to close | twice the round-trip time, between 20 and 250 ms |
-| site | 1024 files, 16 MiB a file, 32 MiB in all |
+| site | 1024 files, 16 MiB a file, 32 MiB in all, 16 directories deep |
 | error codes | RFC 9114 section 8.1, RFC 9204 section 6 |
