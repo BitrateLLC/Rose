@@ -2201,6 +2201,10 @@ head with its empty line, in however many pieces it arrives; 256 connections, 16
 one address. A client may send its first request together with the end of its
 handshake. A connection ends with a TLS `close_notify`, except when the client has
 broken TLS (then with the alert that says how) or the handshake never finished.
+After the `close_notify` the server reads and drops what the client still sends,
+for at most 2 s and 64 KiB, so that a reset does not take the last response with
+it. A connection whose handshake never finished has no such response: it is closed
+when its time is over, or when the listener closes, without waiting for the client.
 
 ### 19.9 The certificate, and how a client checks it
 

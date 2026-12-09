@@ -665,6 +665,54 @@ async fn a_tls_handshake_has_its_own_time() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_does_not_get_through_the_handshake_is_dropped() {
+    // The clients here do not close when the server does, as a client may that
+    // wants to hold a place. Nothing was written to them that a close has to wait
+    // for, so the place is free when the time of the handshake is over, and not
+    // after the moment a served connection is given to close.
+    let (server, tcp) = with_fallback(|limits| {
+        limits.handshake_timeout = 300 * MS;
+        limits.idle_timeout = Duration::from_secs(30);
+    });
+    for begun in [&[][..], &HALF_A_RECORD[..]] {
+        let started = std::time::Instant::now();
+        let mut silent = within("a connection", tokio::net::TcpStream::connect(tcp))
+            .await
+            .unwrap();
+        silent.write_all(begun).await.unwrap();
+        until("it has a place", || server.shared().tcp_slots.taken() == 1).await;
+        until("the place is free", || {
+            server.shared().tcp_slots.taken() == 0
+        })
+        .await;
+        let waited = started.elapsed();
+        assert!(waited >= 290 * MS && waited < 1_800 * MS, "{waited:?}");
+        // Closed, not reset, and without a byte.
+        let end = within("the end", silent.read(&mut [0u8; 1])).await;
+        assert!(matches!(end, Ok(0)), "{end:?}");
+    }
+
+    // The same when the listener closes over a handshake that has not come to its
+    // end: it does not wait for the client.
+    let (server, tcp) = with_fallback(|limits| limits.handshake_timeout = Duration::from_secs(30));
+    let mut silent = within("a connection", tokio::net::TcpStream::connect(tcp))
+        .await
+        .unwrap();
+    silent.write_all(&HALF_A_RECORD).await.unwrap();
+    until("it has a place", || server.shared().tcp_slots.taken() == 1).await;
+    let closed = std::time::Instant::now();
+    server.shared().close();
+    until("the place is free", || {
+        server.shared().tcp_slots.taken() == 0
+    })
+    .await;
+    let waited = closed.elapsed();
+    assert!(waited < 1_500 * MS, "{waited:?}");
+    let end = within("the end", silent.read(&mut [0u8; 1])).await;
+    assert!(matches!(end, Ok(0)), "{end:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_that_tls_does_not_take_is_an_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
