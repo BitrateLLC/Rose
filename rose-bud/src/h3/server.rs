@@ -347,17 +347,20 @@ pub(crate) fn start(
             .then_some((pre_auth, server_config, first)),
         pass,
     };
-    let mut tasks = vec![tokio::spawn(accept_loop(
-        endpoint.clone(),
-        shared.clone(),
-        accepting,
-    ))];
+    // The TCP side first: it is the one that can still fail, and nothing may be
+    // running then that would keep the UDP socket.
+    let mut tasks = Vec::new();
     let mut tcp_local_addr = None;
     if let Some(tcp) = tcp {
         let (address, task) = super::tcp::start(tcp, &h3.tls, shared.clone(), local_addr.port())?;
         tcp_local_addr = Some(address);
         tasks.push(task);
     }
+    tasks.push(tokio::spawn(accept_loop(
+        endpoint.clone(),
+        shared.clone(),
+        accepting,
+    )));
 
     Ok(Started {
         shared,

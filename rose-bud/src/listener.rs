@@ -819,10 +819,19 @@ impl BudListener {
     /// is the work of [`crate::BudServer`], which follows each connection it
     /// serves; without it such a client is served like one of a listener on one
     /// port, by what QUIC does about a path that stopped answering.
+    ///
+    /// The HTTP/3 appearance listens on one port: a set of one is bound as
+    /// [`BudListener::bind`] binds it, the TCP port of the fallback included, and a
+    /// larger set is refused.
     pub fn bind_ports(ip: IpAddr, ports: &PortSet, config: BudListenerConfig) -> Result<Self> {
         #[cfg(feature = "h3")]
-        if matches!(config.appearance, ServerAppearance::H3(_)) && ports.len() > 1 {
-            return Err(Error::Config("the HTTP/3 appearance listens on one port"));
+        if matches!(config.appearance, ServerAppearance::H3(_)) {
+            if ports.len() > 1 {
+                return Err(Error::Config("the HTTP/3 appearance listens on one port"));
+            }
+            // One port is what `bind` is for, which binds the TCP port of the
+            // fallback with it.
+            return Self::bind(SocketAddr::new(ip, ports.first()), config);
         }
         if ports.len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(

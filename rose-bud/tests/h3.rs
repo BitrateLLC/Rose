@@ -13,9 +13,10 @@ use rose_bud::rose_core::quic::certificate_pin;
 use rose_bud::rose_core::tls::TlsConfig;
 use rose_bud::rose_core::{Destination, Endpoint};
 use rose_bud::{
-    Brutal, BudCipher, BudClient, BudClientConfig, BudConnector, BudConnectorConfig, BudServer,
-    BudServerConfig, BudUser, ClientAppearance, CongestionControl, Error, H3ClientConfig,
-    H3ServerConfig, H3Verify, HopConfig, PortSet, ServerAppearance, ServerKeys, UserKey,
+    Brutal, BudCipher, BudClient, BudClientConfig, BudConnector, BudConnectorConfig, BudListener,
+    BudListenerConfig, BudServer, BudServerConfig, BudUser, ClientAppearance, CongestionControl,
+    Error, H3ClientConfig, H3ServerConfig, H3Verify, HopConfig, PortSet, ServerAppearance,
+    ServerKeys, UserKey,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -447,6 +448,74 @@ async fn the_fallback_is_bound_with_the_listener() {
     within("bind", server(false, port).bind())
         .await
         .expect("bound");
+    drop(taken);
+
+    // A listener that is given its one port as a set of ports is the same listener:
+    // the fallback is bound with it, and its absence is not passed over in silence.
+    let listener_config = |tcp_fallback: bool| {
+        let mut h3 = H3ServerConfig::new(tls(), &site.0, AUTH_PATH);
+        h3.tcp_fallback = tcp_fallback;
+        let mut config = BudListenerConfig::new(
+            ServerKeys::generate(),
+            vec![BudUser::new("alice", UserKey::generate())],
+        );
+        config.appearance = ServerAppearance::H3(h3);
+        config
+    };
+    let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+    // A port that is free for UDP and TCP: the one a listener just had.
+    let port = {
+        let probe = BudListener::bind((ip, 0).into(), listener_config(true)).expect("bound");
+        probe.local_addr().port()
+    };
+    let bound = within("a free port", async {
+        loop {
+            match BudListener::bind_ports(ip, &PortSet::single(port), listener_config(true)) {
+                Ok(listener) => break listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await;
+    assert_eq!(bound.tcp_local_addr(), Some((ip, port).into()));
+    assert!(std::net::TcpStream::connect((ip, port)).is_ok());
+    drop(bound);
+    assert!(matches!(
+        BudListener::bind_ports(
+            ip,
+            &PortSet::parse("4000-4001").unwrap(),
+            listener_config(true)
+        ),
+        Err(Error::Config(_))
+    ));
+}
+
+/// A client that begins with a datagram, as its first request to a new tunnel, has
+/// to know by then what the server said when the tunnel was made: here that it
+/// relays no UDP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_request_knows_what_the_server_said() {
+    let (server, _site) = start(|config| config.udp_enabled = false).await;
+    let echo = UdpEcho::start().await;
+    // The configuration as it comes: a first flight is asked for, and there is none
+    // in this appearance.
+    let config = server.client_config().with_appearance(pinned());
+    assert!(config.zero_rtt);
+    let client = BudClient::new(config).expect("client");
+    let session = client.udp_session();
+    let sent = within("send_to", session.send_to(b"first", &echo.destination())).await;
+    assert!(matches!(sent, Err(Error::UdpDisabled)), "{sent:?}");
+    let settings = client.server_settings().expect("the server's settings");
+    assert!(!settings.udp);
+
+    // The same for a client that begins with a stream.
+    let target = TcpTarget::start(TargetMode::Echo).await;
+    let client = BudClient::new(server.client_config().with_appearance(pinned())).expect("client");
+    let stream = within("connect_tcp", client.connect_tcp(&target.destination()))
+        .await
+        .expect("connect_tcp");
+    assert!(client.server_settings().is_some());
+    drop(stream);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

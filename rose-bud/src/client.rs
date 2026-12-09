@@ -1041,7 +1041,13 @@ impl Inner {
                 }
             }
         };
-        if !self.config.zero_rtt {
+        // Without a first flight to ride in, a request waits for the handshake and
+        // for what the server said in it. In the HTTP/3 appearance there is never
+        // such a flight: the connection comes authenticated, and waiting is a matter
+        // of taking the server's settings in, which the first request needs like any
+        // later one (whether the server relays UDP, what it does with QUIC, its
+        // rate and the size of its flow table).
+        if !self.config.zero_rtt || self.config.appearance != ClientAppearance::Stealth {
             if fresh {
                 tunnel.start(&self.shared, &self.config);
             }
