@@ -614,7 +614,7 @@ pub fn build_rustls_client_config(
             .with_no_client_auth(),
         ServerCertVerification::InsecureSkipVerify => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertForTest))
+            .with_custom_certificate_verifier(Arc::new(UncheckedCertVerifier { algorithms }))
             .with_no_client_auth(),
     };
     rustls_cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
@@ -2515,6 +2515,52 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
+// ---------- The verifier that does not verify ----------
+
+/// What [`ServerCertVerification::InsecureSkipVerify`] installs. It takes every
+/// certificate and every signature, and offers the server the signature schemes a
+/// client that checks offers: a server whose key is of a kind left out could not
+/// sign for it, and its Client Hello would differ from that of the other modes.
+#[derive(Debug)]
+struct UncheckedCertVerifier {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for UncheckedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, RustlsError> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 // ---------- Test-only certificate verifier ----------
 
 #[derive(Debug)]
@@ -3440,6 +3486,51 @@ mod tests {
             build_rustls_client_config(&ServerCertVerification::InsecureSkipVerify, &["h3"])
                 .unwrap();
         assert!(tls_handshake(careless, forger, TEST_NAME).is_ok());
+    }
+
+    /// Notes the signature schemes a client offers, and resolves as `inner` does.
+    #[derive(Debug)]
+    struct NotingSchemes {
+        inner: Arc<dyn rustls::server::ResolvesServerCert>,
+        offered: std::sync::Mutex<Vec<SignatureScheme>>,
+    }
+
+    impl rustls::server::ResolvesServerCert for NotingSchemes {
+        fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            *self.offered.lock().unwrap() = hello.signature_schemes().to_vec();
+            self.inner.resolve(hello)
+        }
+    }
+
+    #[test]
+    fn a_client_that_checks_nothing_offers_what_one_that_checks_offers() {
+        let (_, leaf_der, tls) = test_identity();
+        let offered_by = |verify: ServerCertVerification| {
+            let mut server = (*build_rustls_server_config(&tls, None, 0).unwrap()).clone();
+            let noting = Arc::new(NotingSchemes {
+                inner: server.cert_resolver.clone(),
+                offered: std::sync::Mutex::new(Vec::new()),
+            });
+            server.cert_resolver = noting.clone();
+            let client = build_rustls_client_config(&verify, &["h3"]).unwrap();
+            assert!(tls_handshake(client, Arc::new(server), TEST_NAME).is_ok());
+            noting.offered.lock().unwrap().clone()
+        };
+        // The schemes of the provider, the one for a P-384 key among them, which a
+        // server with such a key has to be offered to be able to sign at all; and
+        // nothing in them that tells this client from one that checks.
+        let unchecked = offered_by(ServerCertVerification::InsecureSkipVerify);
+        assert!(unchecked.contains(&SignatureScheme::ECDSA_NISTP384_SHA384));
+        assert_eq!(
+            unchecked,
+            offered_by(ServerCertVerification::Pin(certificate_pin(&leaf_der)))
+        );
+        assert_eq!(
+            unchecked,
+            pure_rust_crypto_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        );
     }
 
     #[test]
