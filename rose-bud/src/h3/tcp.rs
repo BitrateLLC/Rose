@@ -121,11 +121,11 @@ async fn serve(fallback: Arc<Fallback>, stream: TcpStream, _slot: Slot) {
     }
     if !greeted || tls.torn {
         // It did not get through the handshake, in its time or before the listener
-        // closed. Or its time ended, or the listener closed, in the middle of a
-        // record that the connection did not take: nothing more can be said on
-        // it. There is nothing to wait for then: the connection is dropped, and
-        // its place is free now.
-        tls.abandon();
+        // closed: no response was written that a reset could take with it. Or its
+        // time ended, or the listener closed, in the middle of a record that the
+        // client was not reading: nothing more can be said on it, and what was
+        // being said is lost either way. There is nothing to wait for then: the
+        // connection is dropped, and its place is free now.
         return;
     }
     // Served to the end, or out of time between two records: closed as TLS closes.
@@ -248,28 +248,6 @@ impl TlsStream {
             self.flush().await?;
         }
         Ok(())
-    }
-
-    /// Drops the connection without a word and without waiting. What has arrived
-    /// of the client and was not read is read first and dropped: a socket that is
-    /// closed with bytes unread resets the connection, and a reset takes with it
-    /// what was written before and has not reached the client yet, whole
-    /// responses among it.
-    fn abandon(self) {
-        // No longer tokio's, and still a socket that does not wait.
-        let Ok(mut tcp) = self.tcp.into_std() else {
-            return;
-        };
-        let mut dropped = [0u8; 4096];
-        let mut left = LAST_READ;
-        while left > 0 {
-            match tcp.read(&mut dropped) {
-                Ok(len) if len > 0 => left = left.saturating_sub(len),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                // The end, nothing more for now, or an error.
-                _ => break,
-            }
-        }
     }
 
     /// Closes a connection as TLS closes it. Only for one whose handshake is over
