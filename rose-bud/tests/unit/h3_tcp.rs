@@ -693,7 +693,10 @@ async fn a_connection_that_does_not_get_through_the_handshake_is_dropped() {
     }
 
     // The same when the listener closes over a handshake that has not come to its
-    // end: it does not wait for the client.
+    // end: it does not wait for the client. Here the server may not have come to
+    // read what the client sent, and a socket that is dropped with bytes unread
+    // resets the connection: that end is as good, there is nothing it could take
+    // with it.
     let (server, tcp) = with_fallback(|limits| limits.handshake_timeout = Duration::from_secs(30));
     let mut silent = within("a connection", tokio::net::TcpStream::connect(tcp))
         .await
@@ -708,8 +711,11 @@ async fn a_connection_that_does_not_get_through_the_handshake_is_dropped() {
     .await;
     let waited = closed.elapsed();
     assert!(waited < 1_500 * MS, "{waited:?}");
-    let end = within("the end", silent.read(&mut [0u8; 1])).await;
-    assert!(matches!(end, Ok(0)), "{end:?}");
+    match within("the end", silent.read(&mut [0u8; 1])).await {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
