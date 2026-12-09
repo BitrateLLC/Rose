@@ -614,6 +614,9 @@ pub struct DelayRelay {
     pub addr: SocketAddr,
     /// Whether datagrams towards the server, and towards the client, are dropped.
     cut: [Arc<AtomicBool>; 2],
+    /// Datagrams towards the server, and towards the client: taken from a socket,
+    /// and passed on to the other.
+    carried: [Arc<[AtomicU64; 2]>; 2],
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -627,15 +630,23 @@ impl DelayRelay {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         ];
+        let carried: [Arc<[AtomicU64; 2]>; 2] = Default::default();
         let (up_tx, mut up_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
         let (down_tx, mut down_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
         let mut tasks = Vec::new();
-        // Readers stamp each datagram with its delivery time.
+        // Readers stamp each datagram with its delivery time. A read that fails says
+        // nothing about the datagrams behind it, so reading goes on.
         tasks.push(tokio::spawn({
             let (front, client, cut) = (front.clone(), client.clone(), cut[0].clone());
+            let carried = carried[0].clone();
             async move {
                 let mut buffer = vec![0u8; 65_535];
-                while let Ok((len, from)) = front.recv_from(&mut buffer).await {
+                loop {
+                    let Ok((len, from)) = front.recv_from(&mut buffer).await else {
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    carried[0].fetch_add(1, Ordering::Relaxed);
                     *client.lock().unwrap() = Some(from);
                     if !cut.load(Ordering::Relaxed) {
                         let _ = up_tx.send((Instant::now() + one_way, buffer[..len].to_vec()));
@@ -645,9 +656,15 @@ impl DelayRelay {
         }));
         tasks.push(tokio::spawn({
             let (back, cut) = (back.clone(), cut[1].clone());
+            let carried = carried[1].clone();
             async move {
                 let mut buffer = vec![0u8; 65_535];
-                while let Ok((len, from)) = back.recv_from(&mut buffer).await {
+                loop {
+                    let Ok((len, from)) = back.recv_from(&mut buffer).await else {
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    carried[0].fetch_add(1, Ordering::Relaxed);
                     if from == server && !cut.load(Ordering::Relaxed) {
                         let _ = down_tx.send((Instant::now() + one_way, buffer[..len].to_vec()));
                     }
@@ -657,40 +674,60 @@ impl DelayRelay {
         // Writers deliver in order when the time has come, unless the direction was
         // cut while the datagram was under way.
         tasks.push(tokio::spawn({
-            let cut = cut[0].clone();
+            let (cut, carried) = (cut[0].clone(), carried[0].clone());
             async move {
                 while let Some((at, data)) = up_rx.recv().await {
                     tokio::time::sleep_until(at.into()).await;
-                    if !cut.load(Ordering::Relaxed) {
-                        let _ = back.send_to(&data, server).await;
+                    if !cut.load(Ordering::Relaxed) && back.send_to(&data, server).await.is_ok() {
+                        carried[1].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }));
         tasks.push(tokio::spawn({
-            let cut = cut[1].clone();
+            let (cut, carried) = (cut[1].clone(), carried[1].clone());
             async move {
                 while let Some((at, data)) = down_rx.recv().await {
                     tokio::time::sleep_until(at.into()).await;
                     let to = *client.lock().unwrap();
-                    if let (Some(to), false) = (to, cut.load(Ordering::Relaxed)) {
-                        let _ = front.send_to(&data, to).await;
+                    if let (Some(to), false) = (to, cut.load(Ordering::Relaxed))
+                        && front.send_to(&data, to).await.is_ok()
+                    {
+                        carried[1].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }));
-        Self { addr, cut, tasks }
+        Self {
+            addr,
+            cut,
+            carried,
+            tasks,
+        }
+    }
+
+    /// How many datagrams of one direction the relay has taken from its socket, and
+    /// how many of them it has passed on.
+    pub fn carried(&self, dir: Dir) -> (u64, u64) {
+        let carried = &self.carried[Self::index(dir)];
+        (
+            carried[0].load(Ordering::Relaxed),
+            carried[1].load(Ordering::Relaxed),
+        )
+    }
+
+    fn index(dir: Dir) -> usize {
+        match dir {
+            Dir::ToServer => 0,
+            Dir::ToClient => 1,
+        }
     }
 
     /// Drops every datagram of one direction from now on, those under way included:
     /// the side that sends the other way gets no acknowledgement any more, and hears
     /// nothing else either.
     pub fn cut(&self, dir: Dir) {
-        let index = match dir {
-            Dir::ToServer => 0,
-            Dir::ToClient => 1,
-        };
-        self.cut[index].store(true, Ordering::Relaxed);
+        self.cut[Self::index(dir)].store(true, Ordering::Relaxed);
     }
 }
 

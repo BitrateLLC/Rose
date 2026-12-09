@@ -1450,7 +1450,19 @@ enum ClosedBy {
 /// nothing from the server, and asks that the server learns of it at once.
 async fn close_past_a_full_window(control: CongestionControl, by: ClosedBy) {
     let what = format!("{control}, closed by {by:?}");
-    let server = ProxyServer::start_with(|config| config.congestion = control).await;
+    // The server takes no data before the handshake here. One that does can be
+    // left unable to read its client: the library changes a connection's keys by
+    // itself after 10 to 1000 packets it sent, and where that falls into a silence
+    // of the client as long as this test makes it, the library drops the keys of
+    // before together with those of the early data, and with them all that the
+    // client, who never heard of the change, still sends: the close as well
+    // (`PROTOCOL.md` section 12, on `Timer::KeyDiscard`). That happened here in
+    // about one close of 800, and is not what this test is about.
+    let server = ProxyServer::start_with(|config| {
+        config.congestion = control;
+        config.accept_zero_rtt = false;
+    })
+    .await;
     let relay = DelayRelay::start(server.addr, Duration::from_millis(10)).await;
     let config = server.client_config_via(relay.addr);
     let config = match control {
@@ -1468,8 +1480,9 @@ async fn close_past_a_full_window(control: CongestionControl, by: ClosedBy) {
     relay.cut(Dir::ToClient);
     let window = window_full(&what, &upward).await;
     let closing = Instant::now();
-    let sent = upward.stats().udp_tx.datagrams;
+    let sent = upward.stats().udp_tx;
     let heard = downward.stats().udp_rx.datagrams;
+    let (carried, socket) = (relay.carried(Dir::ToServer), server.listener.stats());
     let code = match by {
         ClosedBy::Client => {
             client.close();
@@ -1483,15 +1496,29 @@ async fn close_past_a_full_window(control: CongestionControl, by: ClosedBy) {
     let reason = tokio::time::timeout(Duration::from_secs(5), downward.closed())
         .await
         .unwrap_or_else(|_| {
-            // The packet that closes is sent once: whether it never left or was lost
-            // on the way is what a failure here has to tell.
-            let after = upward.stats().udp_tx.datagrams - sent;
-            let server = downward.stats();
-            let arrived = server.udp_rx.datagrams - heard;
-            let closes = server.frame_rx.connection_close;
+            // The packet that closes is sent once. What each station counted after
+            // the close tells whether it left, how far it came, and whether it could
+            // be read: the client's connection (a close is a short datagram, a probe
+            // of a sender with data a full one), the relay, the server's socket and
+            // what it let through, the server's connection. quinn does not count the
+            // CONNECTION_CLOSE frames it sends, only those it reads.
+            let left = upward.stats().udp_tx;
+            let (left, bytes) = (left.datagrams - sent.datagrams, left.bytes - sent.bytes);
+            let relayed = relay.carried(Dir::ToServer);
+            let (taken, passed_on) = (relayed.0 - carried.0, relayed.1 - carried.1);
+            let now = server.listener.stats();
+            let read = now.datagrams_received - socket.datagrams_received;
+            let dropped = now.datagrams_dropped - socket.datagrams_dropped;
+            let errors = now.receive_errors - socket.receive_errors;
+            let end = downward.stats();
+            let arrived = end.udp_rx.datagrams - heard;
+            let closes = end.frame_rx.connection_close;
             panic!(
-                "{what}: the close did not arrive ({after} datagrams left the client after \
-                 it, {arrived} reached the server, which read {closes} CONNECTION_CLOSE)"
+                "{what}: the close did not arrive. After it: {left} datagrams with {bytes} \
+                 bytes left the client's connection; the relay took {taken} and passed on \
+                 {passed_on}; the server's socket read {read}, dropped {dropped} and had \
+                 {errors} errors; {arrived} reached the server's connection, which read \
+                 {closes} CONNECTION_CLOSE"
             )
         });
     let took = closing.elapsed();
