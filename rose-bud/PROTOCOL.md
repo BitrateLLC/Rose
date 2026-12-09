@@ -2205,6 +2205,9 @@ After the `close_notify` the server reads and drops what the client still sends,
 for at most 2 s and 64 KiB, so that a reset does not take the last response with
 it. A connection whose handshake never finished has no such response: it is closed
 when its time is over, or when the listener closes, without waiting for the client.
+So is a connection whose time is over, or whose listener closes, while the server
+stands in the middle of a TLS record that the client does not read: no
+`close_notify` can follow half a record, and none is sent.
 
 ### 19.9 The certificate, and how a client checks it
 

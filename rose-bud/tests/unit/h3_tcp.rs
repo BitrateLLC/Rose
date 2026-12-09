@@ -674,29 +674,38 @@ async fn a_connection_that_does_not_get_through_the_handshake_is_dropped() {
         limits.handshake_timeout = 300 * MS;
         limits.idle_timeout = Duration::from_secs(30);
     });
-    for begun in [&[][..], &HALF_A_RECORD[..]] {
+    for (nth, begun) in [&[][..], &HALF_A_RECORD[..]].into_iter().enumerate() {
         let started = std::time::Instant::now();
         let mut silent = within("a connection", tokio::net::TcpStream::connect(tcp))
             .await
             .unwrap();
         silent.write_all(begun).await.unwrap();
-        until("it has a place", || server.shared().tcp_slots.taken() == 1).await;
+        // Counted, and not seen in its place: a machine that stops for the time of
+        // the handshake here would look for it there when it is gone.
+        until("it was taken", || {
+            server.listener.stats().h3_tcp_connections == nth as u64 + 1
+        })
+        .await;
         until("the place is free", || {
             server.shared().tcp_slots.taken() == 0
         })
         .await;
         let waited = started.elapsed();
         assert!(waited >= 290 * MS && waited < 1_800 * MS, "{waited:?}");
-        // Closed, not reset, and without a byte.
-        let end = within("the end", silent.read(&mut [0u8; 1])).await;
-        assert!(matches!(end, Ok(0)), "{end:?}");
+        // Without a byte. A connection that sent nothing is closed and not reset.
+        // One that sent something is reset if the server had not read all of it
+        // when it dropped the connection, which it has unless it was kept from
+        // running: that end is as good, there is nothing it could take with it.
+        match within("the end", silent.read(&mut [0u8; 1])).await {
+            Ok(0) => {}
+            Err(error) if !begun.is_empty() && error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     // The same when the listener closes over a handshake that has not come to its
-    // end: it does not wait for the client. Here the server may not have come to
-    // read what the client sent, and a socket that is dropped with bytes unread
-    // resets the connection: that end is as good, there is nothing it could take
-    // with it.
+    // end: it does not wait for the client. Here the server may well not have come
+    // to read what the client sent.
     let (server, tcp) = with_fallback(|limits| limits.handshake_timeout = Duration::from_secs(30));
     let mut silent = within("a connection", tokio::net::TcpStream::connect(tcp))
         .await
@@ -716,6 +725,61 @@ async fn a_connection_that_does_not_get_through_the_handshake_is_dropped() {
         Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_ends_in_the_middle_of_a_record_is_dropped() {
+    // More is asked for than the sockets between server and client hold, and
+    // nothing of it is read: the server comes to stand in the middle of a TLS
+    // record. When the listener closes then, there is no close of TLS that could
+    // be said and no response that could still arrive whole, so the connection is
+    // not given the moment a served one gets to close: its place is free at once.
+    const ASKED: u64 = 20;
+    let (server, tcp) = with_fallback(|_| {});
+    // A small window, so that the server stands after little.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let plain = within("a connection", socket.connect(tcp))
+        .await
+        .unwrap()
+        .into_std()
+        .unwrap();
+    plain.set_nonblocking(false).unwrap();
+    let client = blocking(move || {
+        let mut client = Https::over(plain).expect("connected");
+        client.write(
+            &format!("GET /big.bin HTTP/1.1\r\nHost: {SERVER_NAME}\r\n\r\n").repeat(ASKED as usize),
+        );
+        client
+    })
+    .await;
+    // It stands when it has taken no further request for a second: a response
+    // takes a small part of that to write.
+    let taken = || server.listener.stats().h3_requests;
+    let stood = within("a server that stands", async {
+        let (mut seen, mut since) = (taken(), std::time::Instant::now());
+        loop {
+            tokio::time::sleep(20 * MS).await;
+            if taken() != seen {
+                (seen, since) = (taken(), std::time::Instant::now());
+            } else if seen > 0 && since.elapsed() >= 1_000 * MS {
+                break seen;
+            }
+        }
+    })
+    .await;
+    assert!(stood < ASKED, "all {ASKED} requests were answered");
+    assert_eq!(server.shared().tcp_slots.taken(), 1);
+
+    let closed = std::time::Instant::now();
+    server.shared().close();
+    until("the place is free", || {
+        server.shared().tcp_slots.taken() == 0
+    })
+    .await;
+    let waited = closed.elapsed();
+    assert!(waited < 1_500 * MS, "{waited:?}");
+    drop(client);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

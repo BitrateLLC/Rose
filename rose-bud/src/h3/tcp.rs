@@ -94,12 +94,18 @@ async fn serve(fallback: Arc<Fallback>, stream: TcpStream, _slot: Slot) {
     };
     let limits = &fallback.shared.limits;
     let oldest = Instant::now() + limits.max_age;
+    // Whether the handshake came to its end, the last thing the server says in it
+    // included.
+    let mut greeted = false;
     let serving = async {
         // The handshake has its own time, as on the QUIC side. What came with its
         // end is the beginning of the first request.
         let mut buffer = Vec::new();
         match tokio::time::timeout(limits.handshake_timeout, tls.handshake(&mut buffer)).await {
-            Ok(Ok(true)) => serve_requests(&fallback, &mut tls, buffer).await,
+            Ok(Ok(true)) => {
+                greeted = true;
+                serve_requests(&fallback, &mut tls, buffer).await
+            }
             // The client closed, or took too long: closed without a word.
             Ok(Ok(false)) | Err(_) => Ok(()),
             Ok(Err(error)) => Err(error),
@@ -113,14 +119,16 @@ async fn serve(fallback: Arc<Fallback>, stream: TcpStream, _slot: Slot) {
         // The connection broke, or the client did; an alert went out if there was one.
         return;
     }
-    if tls.session.is_handshaking() {
+    if !greeted || tls.torn {
         // It did not get through the handshake, in its time or before the listener
-        // closed. No response was written that a reset could take with it, so
-        // there is nothing to wait for: the connection is dropped, and its place
-        // is free now.
+        // closed: no response was written that a reset could take with it. Or its
+        // time ended, or the listener closed, in the middle of a record that the
+        // client was not reading: nothing more can be said on it, and what was
+        // being said is lost either way. There is nothing to wait for then: the
+        // connection is dropped, and its place is free now.
         return;
     }
-    // Served to the end, or out of time: closed as TLS closes.
+    // Served to the end, or out of time between two records: closed as TLS closes.
     let _ = tokio::time::timeout(LAST_WORDS, tls.close()).await;
 }
 
@@ -242,19 +250,17 @@ impl TlsStream {
         Ok(())
     }
 
-    /// Closes a connection whose handshake is over as TLS closes it, where that can
-    /// still be said: not in the middle of a record. (A connection that did not get
-    /// through its handshake does not come here: `serve` drops it.)
+    /// Closes a connection as TLS closes it. Only for one whose handshake is over
+    /// and that is not in the middle of a record, where that can still be said:
+    /// `serve` drops the others.
     ///
     /// Then it reads on for a moment and drops what comes. A socket that is closed
     /// with bytes unread resets the connection, and a reset can take the response
     /// with it that was just written: the body of a request nobody read is such
     /// bytes. The caller bounds that moment.
     async fn close(&mut self) -> io::Result<()> {
-        if !self.torn {
-            self.session.send_close_notify();
-            self.flush().await?;
-        }
+        self.session.send_close_notify();
+        self.flush().await?;
         self.tcp.shutdown().await?;
         let mut dropped = [0u8; 4096];
         let mut left = LAST_READ;
