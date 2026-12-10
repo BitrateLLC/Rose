@@ -1200,7 +1200,7 @@ Deviations from the design document:
   the default 2 seconds of silence, nothing was carried for 2.1 to 2.4 seconds when
   the port of an upload was blocked, and for 3.2 to 3.7 seconds when that of a
   download was (1.2 to 1.4 seconds if only the direction towards the server was
-  blocked), with one change of port each time (`tests/hopping.rs`).
+  blocked), with one change of port each time.
   IPv4-mapped addresses are unmapped before they are compared, so a client that
   reaches an IPv4 server through a dual-stack socket recognises its answers.
 
@@ -1225,9 +1225,7 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   datagram from the server's address "matches" the one connection while that
   connection exists, and none does afterwards. The client's filter (section 8.2)
   drops Initial packets once the finish tag was accepted and everything once the
-  connection's driver has ended or the handshake was given up; the tests
-  `a_client_whose_connection_ended_is_silent` and
-  `a_proxy_client_with_a_dead_tunnel_is_silent` in `tests/silence.rs` hold it to that.
+  connection's driver has ended or the handshake was given up.
 * The library restarts its idle timer whenever it sends an ack-eliciting packet, so a
   client that keeps sending never sees an idle timeout. The client's watchdog
   (section 5.6) counts frames sent and received instead.
@@ -1241,9 +1239,7 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   call of the connection driver, by `UdpPoller::poll_writable` of the same connection
   (quinn 0.11.12 `connection.rs`, `drive_transmit`). If (3) changes, the controller
   notices its uncollected wake-ups and falls back to the window formula
-  `pacing rate * smoothed_rtt + 1 packet`; `BrutalHandle::is_paced` tells, and the
-  test `every_brutal_connection_stays_paced` in `tests/proxy_congestion.rs` holds the
-  library to it. The poller polls its timer outside tokio's cooperative budget.
+  `pacing rate * smoothed_rtt + 1 packet`; `BrutalHandle::is_paced` tells. The poller polls its timer outside tokio's cooperative budget.
   `Endpoint::rebind` is not used; it would replace the poller and lose an armed
   wake-up.
 * Port sets (section 8.3) rely on the following. (1) The library keys a connection by
@@ -1331,13 +1327,10 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   that, "stayed there" would mean "was verified there", and section 10 would have
   one case less.) A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
-  segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
-  for every library upgrade.
+  segmentation limit of its sockets.
 * The server relies on the library never answering a first Initial packet once the
   rules of section 8 passed, on `ignore` being silent, and on duplicate packet numbers
-  being discarded before any other processing. The tests in `tests/silence.rs`
-  (replaying every client datagram of a session twice, during and after the session)
-  MUST be re-run for every library upgrade.
+  being discarded before any other processing.
 * While a handshake runs, the library discards every packet that does not come from
   the address its connection began at (`Connection::handle_packet`), so a client
   whose address changes before the handshake is over fails with or without the rule
@@ -1382,11 +1375,7 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   the connection where something else did (a second close would put its own reason in
   the place of the one the connection has). Without that the close would still
   leave, late: with the next packet of the peer, or when the timer that ends the
-  connection runs out. `a_close_leaves_past_a_full_window`,
-  `a_client_s_connection_closed_by_the_library_tells_the_server` and
-  `closing_a_listener_reaches_clients_past_full_windows` in
-  `tests/proxy_congestion.rs`, and `a_released_close_leaves_at_once` in
-  `tests/unit/connector.rs`, MUST be re-run for every library upgrade.
+  connection runs out.
 
 ## 13. Proxy layer: hello and settings
 

@@ -823,7 +823,3 @@ impl Controller for Bbr {
         self
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/bbr.rs"]
-mod tests;

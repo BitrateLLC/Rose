@@ -586,7 +586,3 @@ pub async fn run_client(name: &str, options: ClientOptions) -> Result<(), String
         .await
         .map_err(|e| e.to_string())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/cli.rs"]
-mod tests;

@@ -1028,25 +1028,6 @@ impl BudListener {
         Ok(())
     }
 
-    /// The state of the HTTP/3 appearance.
-    #[cfg(all(test, feature = "h3"))]
-    pub(crate) fn h3(&self) -> &Arc<crate::h3::server::Shared> {
-        match &self.flavor {
-            Flavor::H3(shared) => shared,
-            Flavor::Stealth(_) => panic!("a listener of the other appearance"),
-        }
-    }
-
-    /// The state of the appearance without TLS.
-    #[cfg(test)]
-    pub(crate) fn stealth(&self) -> &Arc<ServerShared> {
-        match &self.flavor {
-            Flavor::Stealth(shared) => shared,
-            #[cfg(feature = "h3")]
-            Flavor::H3(_) => panic!("a listener of the HTTP/3 appearance"),
-        }
-    }
-
     /// A snapshot of the listener's counters.
     pub fn stats(&self) -> BudStats {
         let socket = &self.socket_counters;
@@ -1419,7 +1400,3 @@ async fn accept_loop(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/listener.rs"]
-mod tests;

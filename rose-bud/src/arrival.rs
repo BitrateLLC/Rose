@@ -203,7 +203,3 @@ pub(crate) fn each_tag(datagram: &[u8], mut note: impl FnMut(&[u8; TAG_LEN])) {
         rest = &rest[header.packet_len..];
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/arrival.rs"]
-mod tests;

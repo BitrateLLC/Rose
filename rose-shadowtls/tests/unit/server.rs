@@ -569,6 +569,73 @@ async fn shadowtls_v3_handles_hrr_middlebox_ccs_and_fragmented_retried_client_he
     srv_task.abort();
 }
 
+/// Like sing-shadowtls (FastFail relay group), a handshake server that goes away before the
+/// client's HMAC-tagged frame ends the handshake and closes the client as well, instead of
+/// leaving it open until the handshake timeout (a difference a replayed ClientHello could see).
+#[tokio::test]
+async fn shadowtls_v3_handshake_server_close_before_auth_closes_client() {
+    let server_random = [0x24u8; 32];
+    let hs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hs_addr = hs_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut conn, _) = hs_listener.accept().await.unwrap();
+        let mut rb = RecordBuffer::new();
+        let _ = rb.read_record(&mut conn).await;
+        write_tls_record(&mut conn, &build_server_hello(server_random, true))
+            .await
+            .unwrap();
+        let enc_hs = TlsRecord {
+            content_type: CONTENT_TYPE_APPLICATION_DATA,
+            version: [0x03, 0x03],
+            payload: b"server-flight-then-close".to_vec(),
+        };
+        write_tls_record(&mut conn, &enc_hs).await.unwrap();
+        conn.shutdown().await.unwrap();
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let cfg = ServerConfig::new(
+        Endpoint::new("127.0.0.1", proxy_addr.port()),
+        ShadowTlsVersion::V3,
+        HandshakeTarget::new("127.0.0.1", hs_addr.port()),
+    )
+    .with_users(vec![ShadowTlsUser::new("alice", "hunter2")]);
+    let server = ShadowTlsServer::new(cfg).unwrap();
+    let accept_task = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        server.accept_connection(conn).await.map(|_| ())
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut rb = RecordBuffer::new();
+    let ch = build_client_hello("example.com", Some(b"hunter2"), [0xCC; 28]);
+    write_tls_record(&mut client, &ch).await.unwrap();
+
+    // Everything the handshake server sent before closing still reaches the client.
+    let sh = rb.read_record(&mut client).await.unwrap();
+    assert_eq!(sh.content_type, CONTENT_TYPE_HANDSHAKE);
+    let hs_app = rb.read_record(&mut client).await.unwrap();
+    assert_eq!(hs_app.content_type, CONTENT_TYPE_APPLICATION_DATA);
+    let mut plain_hs = hs_app.payload[4..].to_vec();
+    apply_xor_mask(&mut plain_hs, &v3_xor_key(b"hunter2", &server_random));
+    assert_eq!(&plain_hs, b"server-flight-then-close");
+
+    // Then the client is closed promptly, well before the handshake timeout.
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "client must be closed, got {read:?} with {} bytes",
+        rest.len()
+    );
+    let accepted = tokio::time::timeout(Duration::from_secs(2), accept_task)
+        .await
+        .expect("accept must finish")
+        .unwrap();
+    assert!(accepted.is_err(), "the handshake must fail");
+}
+
 #[test]
 fn wildcard_sni_rejects_shorthand_and_private_ips() {
     assert!(!is_valid_sni_domain("127.1"));

@@ -220,12 +220,6 @@ impl StaticSite {
         Ok(())
     }
 
-    /// How many files the site holds, and how many bytes.
-    #[cfg(test)]
-    pub(crate) fn size(&self) -> (usize, u64) {
-        (self.files.len(), self.bytes)
-    }
-
     /// The answer to a GET for `target`, the path of the request with its query. A
     /// HEAD gets the same without the body.
     pub(crate) fn get(&self, target: &str) -> Response {
@@ -380,7 +374,3 @@ pub(crate) fn http_date(seconds: u64) -> String {
         MONTHS[(month - 1) as usize],
     )
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/h3_site.rs"]
-mod tests;

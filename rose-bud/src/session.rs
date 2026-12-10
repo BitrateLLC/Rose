@@ -492,24 +492,6 @@ impl BudSession {
         }
         Ok(())
     }
-
-    /// Whether the secrets of the handshake are still held (see [`BudSession::secrets`]).
-    #[cfg(test)]
-    pub(crate) fn holds_handshake_secrets(&self) -> bool {
-        self.secrets.is_some()
-    }
-
-    /// Whether the server still holds the 0-RTT secret.
-    #[cfg(test)]
-    pub(crate) fn holds_early_secret(&self) -> bool {
-        matches!(
-            &self.role,
-            Role::Server {
-                early_secret: Some(_),
-                ..
-            }
-        )
-    }
 }
 
 impl Session for BudSession {

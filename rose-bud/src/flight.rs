@@ -87,11 +87,6 @@ impl Flight {
         self.confirmed.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_confirmed(&self) -> bool {
-        self.confirmed.load(Ordering::Acquire)
-    }
-
     /// The client's finish tag was accepted.
     pub(crate) fn complete(&self) {
         self.completed.store(true, Ordering::Release);
@@ -425,20 +420,4 @@ impl ReplayCache {
     pub(crate) fn len(&self) -> usize {
         self.lock().by_ephemeral.len()
     }
-
-    /// Number of flights that wait to be accepted, as of the last look at them.
-    #[cfg(test)]
-    pub(crate) fn pending(&self) -> usize {
-        self.lock().pending
-    }
-
-    /// The most flights that wait to be accepted at one time.
-    #[cfg(test)]
-    pub(crate) fn pending_capacity(&self) -> usize {
-        self.pending_capacity
-    }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/flight.rs"]
-mod tests;

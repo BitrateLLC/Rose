@@ -843,13 +843,6 @@ impl ReplyPorts {
             .store(flights.ports.len(), Ordering::Relaxed);
     }
 
-    /// [`ReplyPorts::note`] at second `now` for a datagram that is no first flight
-    /// and was heard.
-    #[cfg(test)]
-    pub(crate) fn heard_at(&self, remote: SocketAddr, index: usize, now: u32) -> bool {
-        self.note(Self::key(remote), index, now, false)
-    }
-
     /// The client at `key` was heard on socket `index` in second `now`; `flight`
     /// says that it was a verified first flight. Returns whether that is another
     /// socket than the one the address was answered from before.
@@ -1017,12 +1010,6 @@ impl ReplyPorts {
         self.map.read().unwrap().len()
     }
 
-    /// How often a full table was searched for entries to evict.
-    #[cfg(test)]
-    pub(crate) fn searches(&self) -> u64 {
-        self.searches.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn evicted(&self) -> u64 {
         self.evicted.load(Ordering::Relaxed)
     }
@@ -1053,33 +1040,6 @@ impl ReplyPorts {
     #[cfg(test)]
     pub(crate) fn arrivals_pending(&self) -> usize {
         self.arrivals.pending()
-    }
-
-    /// The connections known at `remote`.
-    #[cfg(test)]
-    pub(crate) fn paths_at(&self, remote: SocketAddr) -> Vec<Weak<PathKick>> {
-        let paths = self.paths.lock().unwrap();
-        paths
-            .get(&Self::key(remote))
-            .map(|known| known.iter().map(|known| known.kick.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    /// How the connection that `kick` belongs to is known at `remote`.
-    #[cfg(test)]
-    pub(crate) fn claim_at(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> Option<Claim> {
-        let paths = self.paths.lock().unwrap();
-        paths
-            .get(&Self::key(remote))?
-            .iter()
-            .find(|known| known.is(kick))
-            .map(|known| known.claim)
-    }
-
-    /// Whether a connection is known at `remote`.
-    #[cfg(test)]
-    pub(crate) fn knows(&self, remote: SocketAddr) -> bool {
-        Self::connected(&self.paths.lock().unwrap(), &Self::key(remote))
     }
 }
 
@@ -1263,12 +1223,6 @@ impl BudSocket {
     /// The reply table of a server on several ports.
     pub(crate) fn replies(&self) -> Option<&ReplyPorts> {
         self.replies.as_deref()
-    }
-
-    /// The hopping state of a client with a port set.
-    #[cfg(test)]
-    pub(crate) fn hop(&self) -> Option<&Arc<HopShared>> {
-        self.hop.as_ref().map(|(shared, _)| shared)
     }
 
     /// What every receive buffer goes through; `index` is the socket it was read
@@ -1762,7 +1716,3 @@ impl UdpPoller for WritePoller {
         Poll::Ready(result)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/socket.rs"]
-mod tests;

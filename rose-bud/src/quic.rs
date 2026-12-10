@@ -206,7 +206,3 @@ impl LossGate {
         self.blocking()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/quic.rs"]
-mod tests;

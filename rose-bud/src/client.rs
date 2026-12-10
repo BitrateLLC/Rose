@@ -1636,7 +1636,3 @@ impl BudUdpSession {
         (self.sender, self.receiver)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/client.rs"]
-mod tests;

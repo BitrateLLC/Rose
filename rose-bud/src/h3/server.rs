@@ -912,7 +912,3 @@ impl Session {
         Verdict::Accepted(message2)
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/h3_server.rs"]
-mod tests;

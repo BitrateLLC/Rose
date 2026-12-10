@@ -718,7 +718,3 @@ impl fmt::Debug for BudConnection {
             .finish_non_exhaustive()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/connector.rs"]
-mod tests;

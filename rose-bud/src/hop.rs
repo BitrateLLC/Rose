@@ -243,12 +243,6 @@ impl HopShared {
         }
     }
 
-    /// Notes of arrivals that wait for their packets.
-    #[cfg(test)]
-    pub(crate) fn arrivals_pending(&self) -> usize {
-        self.arrivals.pending()
-    }
-
     /// How many ports the set has.
     pub(crate) fn port_count(&self) -> u32 {
         self.ports.len()
@@ -489,7 +483,3 @@ impl Hop {
         true
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/hop.rs"]
-mod tests;

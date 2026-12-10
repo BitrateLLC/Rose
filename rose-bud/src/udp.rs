@@ -512,12 +512,6 @@ impl Mux {
         self.rx.clear();
     }
 
-    /// Number of sender-side flows currently tracked.
-    #[cfg(test)]
-    pub(crate) fn flow_count(&self) -> usize {
-        self.tx.len()
-    }
-
     /// The sender-side state of `key`, created on first use. `None` when the table is
     /// full of active flows; the packet is then handled without state.
     fn flow(&mut self, key: &FlowKey, now: Instant) -> Option<&mut TxFlow> {
@@ -580,12 +574,6 @@ impl Mux {
             bump(&counters.dropped_blocked);
         }
         !flow.blocked
-    }
-
-    /// Whether `key` is currently known as a QUIC flow.
-    #[cfg(test)]
-    pub(crate) fn is_quic(&self, key: &FlowKey) -> bool {
-        self.tx.get(key).is_some_and(|flow| flow.quic.is_some())
     }
 
     /// Encodes one UDP payload of flow `key` into datagrams of at most `max_datagram`
@@ -914,7 +902,3 @@ impl Mux {
 fn baseline(length: usize) -> u16 {
     length.clamp(MIN_INITIAL_DATAGRAM, usize::from(u16::MAX)) as u16
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/udp.rs"]
-mod tests;

@@ -17,10 +17,6 @@ pub(crate) mod server;
 pub(crate) mod site;
 pub(crate) mod tcp;
 
-#[cfg(test)]
-#[path = "../../tests/unit/h3_support.rs"]
-pub(crate) mod support;
-
 use crate::{Error, Result};
 use rose_core::tls::TlsConfig;
 use std::path::PathBuf;

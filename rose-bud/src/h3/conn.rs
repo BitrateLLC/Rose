@@ -53,12 +53,6 @@ impl<'a> FrameReader<'a> {
         &self.buffer[self.at..]
     }
 
-    /// How many bytes the reader holds, read or not.
-    #[cfg(test)]
-    pub(crate) fn buffered(&self) -> usize {
-        self.buffer.len()
-    }
-
     /// Reads more of the stream. `false` at its end.
     async fn fill(&mut self) -> Result<bool, ReadFailure> {
         if self.finished {

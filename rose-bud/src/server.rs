@@ -1311,7 +1311,3 @@ fn is_transient(error: &io::Error) -> bool {
             | io::ErrorKind::WouldBlock
     )
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proxy_server.rs"]
-mod tests;

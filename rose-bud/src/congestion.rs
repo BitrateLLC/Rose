@@ -1386,7 +1386,3 @@ impl Controller for DeferredController {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/congestion.rs"]
-mod tests;

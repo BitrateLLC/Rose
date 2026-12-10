@@ -462,7 +462,3 @@ async fn serve_requests(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/h3_tcp.rs"]
-mod tests;

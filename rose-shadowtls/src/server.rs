@@ -869,9 +869,10 @@ impl ShadowTlsServer {
                 hmac_s.update(b"S");
 
                 // Relay remaining TLS 1.3 handshake records using cancel-safe RecordBuffer.
-                // Like sing-shadowtls, the handshake server closing its side only stops that
-                // relay direction; the client may still authenticate.
-                let mut server_open = true;
+                // Like sing-shadowtls (task group with FastFail), any failure of either relay
+                // direction before the client's HMAC-tagged frame ends the handshake: the
+                // handshake server closing (EOF), a read error or a failed write tears down both
+                // sides, so the client sees the connection close just as the real server closed it.
                 loop {
                     tokio::select! {
                         c_rec = client_rb.read_record(&mut client) => {
@@ -886,23 +887,10 @@ impl ShadowTlsServer {
                                     ));
                                 }
                             }
-                            // After the handshake server closed, drop in-flight client records
-                            // (CCS/Finished) instead of failing the handshake on a broken pipe.
-                            // A write failure means the handshake server just went away (its
-                            // EOF may not have been read yet): treat it like that EOF.
-                            if server_open && write_tls_record(&mut hs_conn, &rec).await.is_err() {
-                                server_open = false;
-                            }
+                            write_tls_record(&mut hs_conn, &rec).await?;
                         }
-                        s_rec = server_rb.read_record(&mut hs_conn), if server_open => {
-                            let rec = match s_rec {
-                                Ok(rec) => rec,
-                                Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                                    server_open = false;
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            };
+                        s_rec = server_rb.read_record(&mut hs_conn) => {
+                            let rec = s_rec?;
                             if rec.content_type == CONTENT_TYPE_APPLICATION_DATA {
                                 // Keep every TLS 1.3 encrypted handshake record intact (never split AEAD
                                 // ciphertext across records!). rec.payload.len() <= 16640, so +4 <= 16644 <= u16::MAX.

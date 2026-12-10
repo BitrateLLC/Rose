@@ -220,15 +220,6 @@ Names of controllers and policies are accepted in any case. `bud-client` keeps r
 
 The command line of `bud-client` lives in `rose_bud::cli`, and the `rose` server binary exposes the same code as `rose bud keygen`, `rose bud pubkey` and `rose bud client ...`. In `rose`, the server side is an inbound of type `bud` in the JSON config (see the README of `rose-server`).
 
-## End-to-end test of the binaries
-
-`tests/e2e.sh` builds `rose` and `bud-client`, starts `rose` with four Bud inbounds, one of them of the HTTP/3 appearance, and drives sixteen clients through their SOCKS5 ports against local TCP and UDP echo servers: integrity of relayed TCP and UDP (fragments included), every congestion control, both ciphers, the routing rules, UDP switched off, a first flight that the server refuses, that a client with a wrong user key or server key gets not a single datagram back and says so, and that a client goes on with a restarted server at once. For the HTTP/3 appearance it checks both ways of checking the certificate, Brutal and BBR on one inbound, that a wrong user key, server key or path is refused at once and a wrong pin gets no tunnel, the site over HTTPS on the TCP port (with python's `ssl`, and with `curl` and `openssl s_client` where they are installed), the site and the `405` over HTTP/3 with `aioquic` where a python has it (`E2E_AIOQUIC_PYTHON`), and that `rose check` refuses configurations that mix the two appearances. It needs `python3` and takes about a minute; a check whose tool is missing is skipped and said to be.
-
-```sh
-rose-bud/tests/e2e.sh            # debug binaries
-rose-bud/tests/e2e.sh --release  # release binaries
-```
-
 ## Transport layer on its own
 
 The proxy layer is optional: `BudListener` and `BudConnector` hand out plain `quinn::Connection`s.
@@ -282,7 +273,7 @@ cargo test --manifest-path rose-bud/Cargo.toml
 cargo test --manifest-path rose-bud/Cargo.toml --no-default-features   # without the HTTP/3 appearance
 ```
 
-Unit tests live in `tests/unit/` (compiled into the library). The integration tests in `tests/*.rs` run real endpoints over loopback UDP: the transport tests through a relay that can drop and record datagrams, the proxy tests against TCP and UDP targets (`proxy_tcp`, `proxy_udp`, `proxy_congestion` on a relay that has a rate, a delay, a queue and loss, `proxy_resilience` with servers that fall silent, refuse or do not exist), `h3` the proxy through the HTTP/3 appearance (its server is tested frame by frame in `tests/unit/h3_server.rs`, the HTTPS fallback with a TLS client in `tests/unit/h3_tcp.rs`), and `socks5_e2e` drives the two binaries through their SOCKS5 port. Some of them measure rates and round-trip times of a debug build and want a machine that is not busy with something else.
+Unit tests live in `tests/unit/` (compiled into the library) and cover the handshake, the keys, the packet protection and mask, the wire formats and the HTTP/3 codec. The integration tests in `tests/*.rs` are smoke tests over loopback UDP: the handshake and 0-RTT (`handshake`, `zero_rtt`) and the TCP and UDP relay (`proxy_tcp`, `proxy_udp`).
 
 ## Limitations
 

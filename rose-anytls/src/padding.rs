@@ -12,6 +12,28 @@ stop=8
 6=500-1000
 7=500-1000";
 
+/// Largest padding record size clients accept (sing-anytls `maxPaddingSize`).
+pub const MAX_PADDING_SIZE: u64 = 1 << 20;
+
+/// Checks one comma-separated item of a padding line: `c` or `min-max`.
+///
+/// Clients (sing-anytls) silently skip items outside these rules, so a scheme carrying them
+/// would be pushed and then not applied. Refuse it here instead: the bounds may come in
+/// either order, and after ordering `1 <= min <= max <= MAX_PADDING_SIZE`.
+fn validate_padding_item(item: &str) -> Result<()> {
+    if item == "c" {
+        return Ok(());
+    }
+    let (min, max) = item.split_once('-').ok_or(Error::InvalidPaddingScheme)?;
+    let min: u64 = min.parse().map_err(|_| Error::InvalidPaddingScheme)?;
+    let max: u64 = max.parse().map_err(|_| Error::InvalidPaddingScheme)?;
+    let (min, max) = if min > max { (max, min) } else { (min, max) };
+    if min == 0 || max > MAX_PADDING_SIZE {
+        return Err(Error::InvalidPaddingScheme);
+    }
+    Ok(())
+}
+
 /// Padding scheme pushed to AnyTLS clients when their `padding-md5` differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaddingScheme {
@@ -39,9 +61,13 @@ impl PaddingScheme {
                 let _: u32 = v.parse().map_err(|_| Error::InvalidPaddingScheme)?;
                 has_stop = true;
             } else {
-                let _: u32 = k.parse().map_err(|_| Error::InvalidPaddingScheme)?;
-                if v.is_empty() {
+                // sing-anytls ignores keys that are not the canonical decimal form.
+                let packet: u32 = k.parse().map_err(|_| Error::InvalidPaddingScheme)?;
+                if packet.to_string() != k || v.is_empty() {
                     return Err(Error::InvalidPaddingScheme);
+                }
+                for item in v.split(',') {
+                    validate_padding_item(item)?;
                 }
             }
         }
@@ -171,6 +197,39 @@ pub(crate) fn md5_hex(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Items sing-anytls would silently skip are refused when the scheme is built.
+    #[test]
+    fn padding_items_follow_client_range_rules() {
+        let scheme = |line: &str| PaddingScheme::new(format!("stop=8\n{line}"));
+        for ok in [
+            "0=30-30",
+            "2=400-500,c,500-1000",
+            "1=400-100",
+            "3=1-1048576",
+            "4=c",
+        ] {
+            assert!(scheme(ok).is_ok(), "{ok} must be accepted");
+        }
+        for bad in [
+            "0=0-10",
+            "0=10-0",
+            "0=1-1048577",
+            "0=-5-10",
+            "0=10",
+            "0=a-b",
+            "0=10-20,",
+            "0=10-20,x",
+            "01=10-20",
+            "+1=10-20",
+        ] {
+            assert!(
+                matches!(scheme(bad), Err(Error::InvalidPaddingScheme)),
+                "{bad} must be refused"
+            );
+        }
+        assert!(PaddingScheme::new(DEFAULT_PADDING_SCHEME).is_ok());
+    }
 
     #[test]
     fn md5_matches_rfc1321() {
