@@ -4,7 +4,7 @@
 
 use crate::error::Result;
 use crate::host::HostCollector;
-use crate::protocol::AgentMessage;
+use crate::protocol::{AgentMessage, SyncError, SyncErrors, SyncKind};
 use crate::reconciler::Reconciler;
 use crate::telemetry::NodeMetricsDelta;
 use crate::traits::{ControlEvent, ControlPlane, DynamicRouterDialer};
@@ -107,6 +107,7 @@ impl AgentRunner {
         let mut next_batch_id: u64 = 1;
         let mut pending_batches: BTreeMap<u64, PendingBatch> = BTreeMap::new();
         let mut carry_flushed: BTreeMap<u64, NodeMetricsDelta> = BTreeMap::new();
+        let mut sync_errors = SyncErrors::default();
         let mut report_timer = tokio::time::interval(self.config.report_interval);
         report_timer.tick().await; // skip immediate first tick
 
@@ -130,6 +131,7 @@ impl AgentRunner {
                                 current_revision: reconciler.current_revision(),
                                 system: host_collector.collect(),
                                 nodes: final_nodes,
+                                sync_errors: sync_errors.clone(),
                             };
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(500),
@@ -156,6 +158,7 @@ impl AgentRunner {
                         &mut carry_flushed,
                         &reconciler,
                         &mut host_collector,
+                        &sync_errors,
                         deltas,
                     );
                 }
@@ -194,6 +197,7 @@ impl AgentRunner {
                                         current_revision: batch.current_revision,
                                         system: system.clone(),
                                         nodes: batch.nodes.clone(),
+                                        sync_errors: sync_errors.clone(),
                                     };
                                     if tokio::time::timeout(
                                         Duration::from_millis(500),
@@ -208,8 +212,20 @@ impl AgentRunner {
                             }
                         }
                         ControlEvent::SyncDesiredState(state) => {
-                            let flushed = reconciler.apply_desired_state(state, true).await;
-                            merge_carry_deltas(&mut carry_flushed, flushed);
+                            let revision = state.revision;
+                            match reconciler.apply_desired_state(state, true).await {
+                                Ok(flushed) => {
+                                    merge_carry_deltas(&mut carry_flushed, flushed);
+                                    sync_errors.clear_all();
+                                }
+                                Err(err) => sync_errors.record(SyncError {
+                                    kind: SyncKind::SyncNodes,
+                                    revision: Some(revision),
+                                    node_id: None,
+                                    error: err.to_string(),
+                                    at: unix_timestamp(),
+                                }),
+                            }
                             // Push an immediate status report so the panel sees new node states right away.
                             let deltas = combine_live_and_carry_deltas(
                                 reconciler.collect_metrics_deltas().await,
@@ -223,17 +239,75 @@ impl AgentRunner {
                                 &mut carry_flushed,
                                 &reconciler,
                                 &mut host_collector,
+                                &sync_errors,
                                 deltas,
                             );
                         }
                         ControlEvent::UpdateNodeUsers { node_id, users } => {
-                            if let Err(err) = reconciler.apply_user_update(node_id, users) {
-                                eprintln!("rose-agent: update_users({node_id}) failed: {err}");
+                            let changed = match reconciler.apply_user_update(node_id, users) {
+                                Ok(()) => sync_errors.clear(SyncKind::UpdateUsers, Some(node_id)),
+                                Err(err) => {
+                                    eprintln!("rose-agent: update_users({node_id}) failed: {err}");
+                                    sync_errors.record(SyncError {
+                                        kind: SyncKind::UpdateUsers,
+                                        revision: None,
+                                        node_id: Some(node_id),
+                                        error: err.to_string(),
+                                        at: unix_timestamp(),
+                                    });
+                                    true
+                                }
+                            };
+                            // Tell the panel at once when a failure appears or clears.
+                            if changed {
+                                let deltas = combine_live_and_carry_deltas(
+                                    reconciler.collect_metrics_deltas().await,
+                                    &mut carry_flushed,
+                                );
+                                send_metrics_batch(
+                                    &outbound_tx,
+                                    &boot_id,
+                                    &mut next_batch_id,
+                                    &mut pending_batches,
+                                    &mut carry_flushed,
+                                    &reconciler,
+                                    &mut host_collector,
+                                    &sync_errors,
+                                    deltas,
+                                );
                             }
                         }
                         ControlEvent::UpdateRouting { routing } => {
-                            if let Err(err) = reconciler.apply_routing(routing) {
-                                eprintln!("rose-agent: update_routing failed: {err}");
+                            let changed = match reconciler.apply_routing(routing) {
+                                Ok(()) => sync_errors.clear(SyncKind::UpdateRouting, None),
+                                Err(err) => {
+                                    eprintln!("rose-agent: update_routing failed: {err}");
+                                    sync_errors.record(SyncError {
+                                        kind: SyncKind::UpdateRouting,
+                                        revision: None,
+                                        node_id: None,
+                                        error: err.to_string(),
+                                        at: unix_timestamp(),
+                                    });
+                                    true
+                                }
+                            };
+                            if changed {
+                                let deltas = combine_live_and_carry_deltas(
+                                    reconciler.collect_metrics_deltas().await,
+                                    &mut carry_flushed,
+                                );
+                                send_metrics_batch(
+                                    &outbound_tx,
+                                    &boot_id,
+                                    &mut next_batch_id,
+                                    &mut pending_batches,
+                                    &mut carry_flushed,
+                                    &reconciler,
+                                    &mut host_collector,
+                                    &sync_errors,
+                                    deltas,
+                                );
                             }
                         }
                         ControlEvent::Ack { batch_id } => {
@@ -252,6 +326,7 @@ impl AgentRunner {
                                 &mut carry_flushed,
                                 &reconciler,
                                 &mut host_collector,
+                                &sync_errors,
                                 deltas,
                             );
                         }
@@ -296,6 +371,7 @@ fn send_metrics_batch(
     carry_flushed: &mut BTreeMap<u64, NodeMetricsDelta>,
     reconciler: &Reconciler,
     host_collector: &mut HostCollector,
+    sync_errors: &SyncErrors,
     deltas: Vec<NodeMetricsDelta>,
 ) {
     let batch_id = *next_batch_id;
@@ -309,6 +385,7 @@ fn send_metrics_batch(
         current_revision,
         system: host_collector.collect(),
         nodes: deltas.clone(),
+        sync_errors: sync_errors.clone(),
     };
     if outbound_tx.try_send(msg).is_ok() {
         *next_batch_id += 1;

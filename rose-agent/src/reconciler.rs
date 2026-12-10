@@ -71,7 +71,7 @@ impl Reconciler {
         if let Some(routing_val) = &state.routing {
             build_router(routing_val)?;
         }
-        let _ = self.apply_desired_state(state, false).await;
+        self.apply_desired_state(state, false).await?;
         Ok(true)
     }
 
@@ -87,12 +87,13 @@ impl Reconciler {
     /// Reconciles live inbounds against `state`.
     ///
     /// Returns any final traffic deltas flushed from nodes that were stopped or recreated,
-    /// ensuring zero bytes are lost across node lifecycle transitions.
+    /// ensuring zero bytes are lost across node lifecycle transitions, or the routing error
+    /// for which the whole state was rejected (nothing is changed then).
     pub async fn apply_desired_state(
         &mut self,
         state: DesiredState,
         persist: bool,
-    ) -> Vec<NodeMetricsDelta> {
+    ) -> Result<Vec<NodeMetricsDelta>> {
         let mut flushed = Vec::new();
 
         // 1. Validate & update global routing rules BEFORE mutating any nodes, desired state,
@@ -106,7 +107,7 @@ impl Reconciler {
                         "rose-agent: rejecting desired state rev {} due to invalid routing: {err}",
                         state.revision
                     );
-                    return Vec::new();
+                    return Err(err);
                 }
             }
         }
@@ -208,7 +209,7 @@ impl Reconciler {
             self.persist_snapshot();
         }
 
-        flushed
+        Ok(flushed)
     }
 
     /// Zero-downtime user list update for a single running node.

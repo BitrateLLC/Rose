@@ -18,7 +18,10 @@ pub mod ws_client;
 
 pub use error::{Error, Result};
 pub use host::{HostCollector, HostInfo, SystemStats};
-pub use protocol::{AgentMessage, DesiredState, NodeSpec, SUPPORTED_PROTOCOLS, SUPPORTED_TRANSPORTS};
+pub use protocol::{
+    AgentMessage, DesiredState, NodeSpec, SUPPORTED_PROTOCOLS, SUPPORTED_TRANSPORTS, SyncError,
+    SyncErrors, SyncKind,
+};
 pub use reconciler::Reconciler;
 pub use runner::{AgentConfig, AgentRunner};
 pub use telemetry::{

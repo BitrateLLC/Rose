@@ -156,6 +156,91 @@ impl DesiredState {
     }
 }
 
+/// Panel command a [`SyncError`] refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncKind {
+    SyncNodes,
+    UpdateUsers,
+    UpdateRouting,
+}
+
+impl SyncKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SyncNodes => "sync_nodes",
+            Self::UpdateUsers => "update_users",
+            Self::UpdateRouting => "update_routing",
+        }
+    }
+}
+
+/// A panel command the agent could not apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncError {
+    pub kind: SyncKind,
+    /// The rejected `sync_nodes` revision.
+    pub revision: Option<u64>,
+    /// The node of a rejected `update_users`.
+    pub node_id: Option<u64>,
+    pub error: String,
+    /// Unix time of the failure.
+    pub at: u64,
+}
+
+impl SyncError {
+    fn to_json(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "kind".to_owned(),
+            JsonValue::String(self.kind.as_str().into()),
+        );
+        if let Some(rev) = self.revision {
+            map.insert("revision".to_owned(), JsonValue::UInt(rev));
+        }
+        if let Some(id) = self.node_id {
+            map.insert("node_id".to_owned(), JsonValue::UInt(id));
+        }
+        map.insert("error".to_owned(), JsonValue::String(self.error.clone()));
+        map.insert("at".to_owned(), JsonValue::UInt(self.at));
+        JsonValue::Object(map)
+    }
+}
+
+/// The panel commands that are currently failing, carried in every `report_metrics`
+/// as `sync_errors` so the panel learns about them even across reconnects.
+///
+/// An applied `sync_nodes` replaces the whole state and clears every entry; an applied
+/// `update_users` or `update_routing` clears the entry of the same node or of routing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SyncErrors(Vec<SyncError>);
+
+impl SyncErrors {
+    pub fn entries(&self) -> &[SyncError] {
+        &self.0
+    }
+
+    /// Records a failure, replacing an earlier one for the same command and node.
+    pub fn record(&mut self, error: SyncError) {
+        self.0
+            .retain(|e| !(e.kind == error.kind && e.node_id == error.node_id));
+        self.0.push(error);
+    }
+
+    /// Clears the failure of `kind` (for `node_id`); returns whether one was cleared.
+    pub fn clear(&mut self, kind: SyncKind, node_id: Option<u64>) -> bool {
+        let before = self.0.len();
+        self.0.retain(|e| !(e.kind == kind && e.node_id == node_id));
+        self.0.len() != before
+    }
+
+    /// Clears every failure; returns whether there was one.
+    pub fn clear_all(&mut self) -> bool {
+        let had = !self.0.is_empty();
+        self.0.clear();
+        had
+    }
+}
+
 /// Outbound messages sent from Rose Agent to the Panel.
 #[derive(Clone, Debug)]
 pub enum AgentMessage {
@@ -175,6 +260,8 @@ pub enum AgentMessage {
         current_revision: u64,
         system: SystemStats,
         nodes: Vec<NodeMetricsDelta>,
+        /// Panel commands that are currently failing (see [`SyncErrors`]).
+        sync_errors: SyncErrors,
     },
 }
 
@@ -269,6 +356,7 @@ impl AgentMessage {
                 current_revision,
                 system,
                 nodes,
+                sync_errors,
             } => {
                 let mut sys_map = BTreeMap::new();
                 sys_map.insert("uptime_secs".to_owned(), JsonValue::UInt(system.uptime_secs));
@@ -386,6 +474,16 @@ impl AgentMessage {
                     ("current_revision", JsonValue::UInt(*current_revision)),
                     ("system", JsonValue::Object(sys_map)),
                     ("nodes", JsonValue::Array(node_vals)),
+                    (
+                        "sync_errors",
+                        JsonValue::Array(
+                            sync_errors
+                                .entries()
+                                .iter()
+                                .map(SyncError::to_json)
+                                .collect(),
+                        ),
+                    ),
                 ])
                 .to_json_string()
             }
@@ -434,5 +532,66 @@ pub fn parse_control_event(text: &str) -> Result<ControlEvent> {
         }
         "force_report" => Ok(ControlEvent::ForceReport),
         other => Err(Error::Protocol(format!("unknown panel message type '{other}'"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(kind: SyncKind, node_id: Option<u64>, error: &str) -> SyncError {
+        SyncError {
+            kind,
+            revision: None,
+            node_id,
+            error: error.to_owned(),
+            at: 1,
+        }
+    }
+
+    #[test]
+    fn sync_errors_replace_and_clear_per_command_and_node() {
+        let mut errors = SyncErrors::default();
+        errors.record(failure(SyncKind::UpdateUsers, Some(1), "a"));
+        errors.record(failure(SyncKind::UpdateUsers, Some(2), "b"));
+        errors.record(failure(SyncKind::UpdateUsers, Some(1), "c"));
+        errors.record(failure(SyncKind::UpdateRouting, None, "d"));
+        let seen: Vec<_> = errors.entries().iter().map(|e| e.error.as_str()).collect();
+        assert_eq!(seen, ["b", "c", "d"]);
+
+        assert!(errors.clear(SyncKind::UpdateUsers, Some(2)));
+        assert!(!errors.clear(SyncKind::UpdateUsers, Some(2)));
+        assert!(!errors.clear(SyncKind::SyncNodes, None));
+        assert_eq!(errors.entries().len(), 2);
+        assert!(errors.clear_all());
+        assert!(!errors.clear_all());
+    }
+
+    #[test]
+    fn report_carries_sync_errors() {
+        let mut errors = SyncErrors::default();
+        errors.record(SyncError {
+            kind: SyncKind::SyncNodes,
+            revision: Some(5),
+            node_id: None,
+            error: "routing.rules[0].action: unsupported action 'direct'".to_owned(),
+            at: 1_700_000_000,
+        });
+        let msg = AgentMessage::ReportMetrics {
+            batch_id: 1,
+            boot_id: "b".to_owned(),
+            timestamp: 0,
+            current_revision: 4,
+            system: SystemStats::default(),
+            nodes: Vec::new(),
+            sync_errors: errors,
+        };
+        let val = json::parse(&msg.to_json_string()).unwrap();
+        let list = val.as_object().unwrap()["sync_errors"].as_array().unwrap();
+        let e = list[0].as_object().unwrap();
+        assert_eq!(e["kind"].as_str(), Some("sync_nodes"));
+        assert_eq!(e["revision"].as_u64(), Some(5));
+        assert!(!e.contains_key("node_id"));
+        assert_eq!(e["at"].as_u64(), Some(1_700_000_000));
     }
 }

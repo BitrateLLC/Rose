@@ -1215,6 +1215,7 @@ async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
             udp_conns: Some(24),
         },
         nodes: Vec::new(),
+        sync_errors: rose_agent::SyncErrors::default(),
     };
     let parsed_report = json::parse(&sample_report.to_json_string()).unwrap();
     let sys = parsed_report.as_object().unwrap()["system"]
@@ -1321,4 +1322,119 @@ async fn agent_offline_shutdown_exits_promptly_without_waiting_drain_timeout() {
         "offline shutdown took too long: {:?}",
         t0.elapsed()
     );
+}
+
+#[tokio::test]
+async fn agent_reports_failed_panel_commands_until_a_sync_succeeds() {
+    let port = {
+        let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        p.local_addr().unwrap().port()
+    };
+    let panel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let panel_addr = panel_listener.local_addr().unwrap();
+
+    let panel_task = tokio::spawn(async move {
+        let (tcp, _) = panel_listener.accept().await.unwrap();
+        let (_, _, mut ws) = accept_mock_ws(tcp).await;
+        let _hello = mock_ws_read_text(&mut ws).await;
+        let node = format!(
+            r#"{{"node_id":7,"tag":"n7","type":"socks","listen":"127.0.0.1","port":{port},"users":[{{"username":"u","password":"p"}}]}}"#
+        );
+        // Each command below is followed by exactly one immediate report.
+        let next_report = async |ws: &mut TcpStream, cmd: String| {
+            mock_ws_send_text(ws, &cmd).await;
+            let report = json::parse(&mock_ws_read_text(ws).await).unwrap();
+            let obj = report.as_object().unwrap();
+            assert_eq!(obj["type"].as_str(), Some("report_metrics"));
+            let errors: Vec<(String, Option<u64>, Option<u64>)> = obj["sync_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let e = e.as_object().unwrap();
+                    assert!(!e["error"].as_str().unwrap().is_empty());
+                    assert!(e["at"].as_u64().unwrap() > 0);
+                    (
+                        e["kind"].as_str().unwrap().to_owned(),
+                        e.get("revision").and_then(json::JsonValue::as_u64),
+                        e.get("node_id").and_then(json::JsonValue::as_u64),
+                    )
+                })
+                .collect();
+            (obj["current_revision"].as_u64().unwrap(), errors)
+        };
+        let s = |k: &str| k.to_owned();
+
+        let (rev, errors) = next_report(
+            &mut ws,
+            format!(r#"{{"type":"sync_nodes","revision":1,"nodes":[{node}]}}"#),
+        )
+        .await;
+        assert_eq!((rev, errors), (1, vec![]));
+
+        // Invalid routing: the whole state is refused and the agent stays at revision 1.
+        let (rev, errors) = next_report(
+            &mut ws,
+            r#"{"type":"sync_nodes","revision":2,"routing":{"rules":[{"action":"direct","port":25}]},"nodes":[]}"#
+                .to_owned(),
+        )
+        .await;
+        assert_eq!((rev, errors), (1, vec![(s("sync_nodes"), Some(2), None)]));
+
+        let (_, errors) = next_report(
+            &mut ws,
+            r#"{"type":"update_users","node_id":99,"users":[]}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(
+            errors,
+            vec![
+                (s("sync_nodes"), Some(2), None),
+                (s("update_users"), None, Some(99))
+            ]
+        );
+
+        let (_, errors) = next_report(
+            &mut ws,
+            r#"{"type":"update_routing","routing":{"rules":[{"action":"reject"}]}}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(errors.len(), 3);
+        assert_eq!(errors[2], (s("update_routing"), None, None));
+
+        // A valid routing update clears only its own entry.
+        let (_, errors) = next_report(
+            &mut ws,
+            r#"{"type":"update_routing","routing":{"rules":[]}}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(errors.len(), 2);
+
+        // An applied sync_nodes replaces the whole state and clears every failure.
+        let (rev, errors) = next_report(
+            &mut ws,
+            format!(r#"{{"type":"sync_nodes","revision":3,"nodes":[{node}]}}"#),
+        )
+        .await;
+        assert_eq!((rev, errors), (3, vec![]));
+    });
+
+    let ws_cfg = WsPanelConfig::new(format!("ws://{panel_addr}/agent/ws"), "secret", "node-errs");
+    let provider = Arc::new(WsPanelProvider::new(ws_cfg).unwrap());
+    let mut agent_cfg = AgentConfig::new("node-errs", "0.1.0");
+    agent_cfg.report_interval = Duration::from_secs(60);
+    let (shutdown_tx, shutdown_sig) = ShutdownSignal::channel();
+    let runner_task = tokio::spawn(async move {
+        AgentRunner::new(agent_cfg, provider)
+            .run(shutdown_sig)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), panel_task)
+        .await
+        .expect("panel script finished")
+        .unwrap();
+    let _ = shutdown_tx.send(true);
+    runner_task.await.unwrap();
 }
