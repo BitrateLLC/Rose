@@ -495,7 +495,7 @@ fn probe_virtualization(buf: &mut String, cpuinfo_has_hypervisor: bool) -> Optio
         String::new()
     };
 
-    detect_virtualization_from_hints(
+    let detected = detect_virtualization_from_hints(
         has_dockerenv,
         has_containerenv,
         has_openvz,
@@ -504,7 +504,40 @@ fn probe_virtualization(buf: &mut String, cpuinfo_has_hypervisor: bool) -> Optio
         &vendor,
         &hypervisor_type,
         cpuinfo_has_hypervisor,
-    )
+    );
+    // Hosting providers often rebrand the DMI strings; the CPUID signature still names the hypervisor.
+    if detected.as_deref() == Some("vm")
+        && let Some(name) = probe_cpuid_hypervisor()
+    {
+        return Some(name.to_owned());
+    }
+    detected
+}
+
+/// Must only be called when the CPU reports the `hypervisor` flag: the leaves are undefined otherwise.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_cpuid_hypervisor() -> Option<&'static str> {
+    let signature = |leaf: u32| {
+        let regs = std::arch::x86_64::__cpuid(leaf);
+        let mut sig = [0u8; 12];
+        sig[..4].copy_from_slice(&regs.ebx.to_le_bytes());
+        sig[4..8].copy_from_slice(&regs.ecx.to_le_bytes());
+        sig[8..].copy_from_slice(&regs.edx.to_le_bytes());
+        sig
+    };
+    // KVM with Hyper-V enlightenments (Windows-friendly hosts) answers as Hyper-V on the first
+    // leaf and moves its own signature to the second one.
+    match hypervisor_from_signature(&signature(0x4000_0000)) {
+        Some("hyperv") => {
+            hypervisor_from_signature(&signature(0x4000_0100)).or(Some("hyperv"))
+        }
+        other => other,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+fn probe_cpuid_hypervisor() -> Option<&'static str> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -981,6 +1014,21 @@ fn detect_virtualization_from_hints(
     Some("none".to_owned())
 }
 
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+fn hypervisor_from_signature(signature: &[u8; 12]) -> Option<&'static str> {
+    match signature {
+        b"KVMKVMKVM\0\0\0" | b"Linux KVM Hv" => Some("kvm"),
+        b"TCGTCGTCGTCG" => Some("qemu"),
+        b"VMwareVMware" => Some("vmware"),
+        b"VBoxVBoxVBox" => Some("virtualbox"),
+        b"Microsoft Hv" => Some("hyperv"),
+        b"XenVMMXenVMM" => Some("xen"),
+        b" lrpepyh  vr" | b" prl hyperv " => Some("parallels"),
+        b"bhyve bhyve " => Some("bhyve"),
+        _ => None,
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn parse_physical_mount_points(mounts_content: &str) -> Vec<String> {
     use std::collections::HashSet;
@@ -1270,6 +1318,14 @@ model name\t: AMD EPYC 7B13 64-Core Processor
             detect_virtualization_from_hints(true, false, false, "", "", "", "", false).as_deref(),
             Some("docker")
         );
+
+        assert_eq!(
+            detect_virtualization_from_hints(false, false, false, "", "MoonVM", "MoonVM", "", true).as_deref(),
+            Some("vm")
+        );
+        assert_eq!(hypervisor_from_signature(b"KVMKVMKVM\0\0\0"), Some("kvm"));
+        assert_eq!(hypervisor_from_signature(b"Microsoft Hv"), Some("hyperv"));
+        assert_eq!(hypervisor_from_signature(&[0; 12]), None);
 
         let mounts = "\
 /dev/vda1 / ext4 rw,relatime 0 0
