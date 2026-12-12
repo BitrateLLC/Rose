@@ -43,17 +43,12 @@ const SERVER_FLAG_EARLY_DATA: u8 = 0x01;
 pub(crate) const MAX_SERVER_PARAMETERS: usize = noise::MAX_PAYLOAD_LEN - 3 - MAX_SERVER_SETTINGS;
 const _: () = assert!(MAX_SERVER_PARAMETERS >= 256);
 
-/// `time` in seconds since the Unix epoch, truncated to 32 bits. `None` for a time
-/// before the epoch: a clock that says so is wrong, and no timestamp is made from it.
-pub(crate) fn unix_seconds(time: SystemTime) -> Option<u32> {
+/// `time` in seconds since the Unix epoch, whole. `None` for a time before the epoch:
+/// a clock that says so is wrong, and no timestamp is made from it.
+pub(crate) fn unix_seconds_u64(time: SystemTime) -> Option<u64> {
     time.duration_since(UNIX_EPOCH)
         .ok()
-        .map(|since| since.as_secs() as u32)
-}
-
-/// The clock, as [`unix_seconds`] gives it.
-pub(crate) fn unix_now() -> Option<u32> {
-    unix_seconds(SystemTime::now())
+        .map(|since| since.as_secs())
 }
 
 /// Handshake results, available from [`quinn::Connection::handshake_data`] by downcasting.
