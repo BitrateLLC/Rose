@@ -18,6 +18,7 @@ pub mod quic;
 #[cfg(feature = "tls")]
 pub mod reality;
 pub mod replay;
+pub mod splice;
 pub mod tcp;
 #[cfg(feature = "tls")]
 pub mod tls;
@@ -41,9 +42,11 @@ pub use proxy_protocol::{
 #[cfg(feature = "tls")]
 pub use reality::{parse_short_id, RealityConfig};
 pub use replay::GenerationalReplayFilter;
+pub use splice::{spliced_bytes_total, SpliceEnd, SpliceSink, SpliceSource};
 pub use tcp::{
-    configure_tcp_stream, relay_bidirectional_with_timeouts, relay_tcp_with_timeouts,
-    set_zero_linger, FirstRequestDeadlineIo, RelayTimeouts, ACCEPT_ERROR_BACKOFF,
+    configure_tcp_stream, relay_bidirectional_with_timeouts, relay_tcp_with_splice,
+    relay_tcp_with_timeouts, set_zero_linger, FirstRequestDeadlineIo, RelayTimeouts,
+    ACCEPT_ERROR_BACKOFF,
 };
 #[cfg(feature = "tls")]
 pub use tls::{ServerSigningKey, TlsConfig};

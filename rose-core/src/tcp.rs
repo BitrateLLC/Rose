@@ -1,6 +1,7 @@
 //! Shared TCP socket tuning (`TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`) and
 //! bidirectional relay helpers with inactivity idle and half-close grace timeouts.
 
+use crate::splice::{self, SpliceOutcome, SpliceProbe, SpliceSink, SpliceSource, SpliceState};
 use socket2::{SockRef, TcpKeepalive};
 use std::future::Future;
 use std::io;
@@ -87,6 +88,10 @@ struct CopyTracked<'a, R, W> {
     read_done: bool,
     shutting_down: bool,
     total: u64,
+    /// Set when both ends of this direction may turn into raw TCP sockets.
+    splice_probe: Option<SpliceProbe<R, W>>,
+    /// Pipe of an active `splice(2)` transfer.
+    splice: Option<SpliceState>,
 }
 
 impl<'a, R, W> CopyTracked<'a, R, W> {
@@ -96,6 +101,7 @@ impl<'a, R, W> CopyTracked<'a, R, W> {
         started_at: Instant,
         last_activity_ms: &'a AtomicU64,
         buf_size: usize,
+        splice_probe: Option<SpliceProbe<R, W>>,
     ) -> Self {
         Self {
             reader,
@@ -109,6 +115,74 @@ impl<'a, R, W> CopyTracked<'a, R, W> {
             read_done: false,
             shutting_down: false,
             total: 0,
+            splice_probe,
+            splice: None,
+        }
+    }
+}
+
+impl<R, W> CopyTracked<'_, R, W>
+where
+    W: AsyncWrite + Unpin,
+{
+    /// Relays through `splice(2)` once both ends are raw sockets and nothing is buffered here.
+    ///
+    /// `Ready(Ok(true))`: the source reached EOF and all bytes were delivered.
+    /// `Ready(Ok(false))`: splicing does not apply (yet); continue with the user-space copy.
+    fn poll_splice(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let Some(probe) = self.splice_probe else {
+            return Poll::Ready(Ok(false));
+        };
+        if self.splice.is_none() {
+            if probe(&*self.reader, &*self.writer).is_none() {
+                return Poll::Ready(Ok(false));
+            }
+            // Bytes already handed to the writer must leave before the socket is used directly.
+            if self.need_flush {
+                ready!(Pin::new(&mut *self.writer).poll_flush(cx))?;
+                self.need_flush = false;
+            }
+            match SpliceState::new() {
+                Ok(state) => self.splice = Some(state),
+                Err(_) => {
+                    self.splice_probe = None;
+                    return Poll::Ready(Ok(false));
+                }
+            }
+        }
+
+        let Self {
+            reader,
+            writer,
+            started_at,
+            last_activity_ms,
+            total,
+            splice: Some(state),
+            ..
+        } = self
+        else {
+            unreachable!("splice state was just created");
+        };
+        let Some((src, dst)) = probe(&**reader, &**writer) else {
+            if state.has_pending() {
+                return Poll::Ready(Err(io::Error::other(
+                    "splice endpoint stopped being raw with bytes in flight",
+                )));
+            }
+            self.splice = None;
+            return Poll::Ready(Ok(false));
+        };
+        let (started_at, last_activity_ms) = (*started_at, *last_activity_ms);
+        let outcome = ready!(state.poll_transfer(cx, &src, &dst, total, || {
+            touch_activity(started_at, last_activity_ms)
+        }))?;
+        match outcome {
+            SpliceOutcome::Eof => Poll::Ready(Ok(true)),
+            SpliceOutcome::Unsupported => {
+                self.splice = None;
+                self.splice_probe = None;
+                Poll::Ready(Ok(false))
+            }
         }
     }
 }
@@ -128,6 +202,9 @@ where
         }
 
         loop {
+            if this.pos == this.cap && !this.read_done && ready!(this.poll_splice(cx))? {
+                this.read_done = true;
+            }
             if this.pos == this.cap && !this.read_done {
                 let mut read_buf = ReadBuf::new(&mut this.buf);
                 match Pin::new(&mut *this.reader).poll_read(cx, &mut read_buf) {
@@ -190,11 +267,68 @@ where
 /// never truncated while bytes keep flowing. Any I/O or protocol error in
 /// either direction aborts the relay immediately and returns `Err(e)`.
 pub async fn relay_tcp_with_timeouts<CR, CW, TR, TW>(
+    client_read: CR,
+    client_write: CW,
+    target_read: TR,
+    target_write: TW,
+    timeouts: RelayTimeouts,
+) -> io::Result<()>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    TR: AsyncRead + Unpin,
+    TW: AsyncWrite + Unpin,
+{
+    relay_tcp_inner(
+        client_read,
+        client_write,
+        target_read,
+        target_write,
+        timeouts,
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`relay_tcp_with_timeouts`] that switches each direction to zero-copy `splice(2)` as soon
+/// as both of its ends hand over raw TCP sockets (see [`SpliceSource`] / [`SpliceSink`]), for
+/// example once `xtls-rprx-vision` reaches direct copy. The two directions switch
+/// independently. Metered target halves keep their byte accounting, rate limits and
+/// revocation. Where `splice(2)` is unavailable the relay keeps copying in user space.
+pub async fn relay_tcp_with_splice<CR, CW, TR, TW>(
+    client_read: CR,
+    client_write: CW,
+    target_read: TR,
+    target_write: TW,
+    timeouts: RelayTimeouts,
+) -> io::Result<()>
+where
+    CR: AsyncRead + SpliceSource + Unpin,
+    CW: AsyncWrite + SpliceSink + Unpin,
+    TR: AsyncRead + SpliceSource + Unpin,
+    TW: AsyncWrite + SpliceSink + Unpin,
+{
+    relay_tcp_inner(
+        client_read,
+        client_write,
+        target_read,
+        target_write,
+        timeouts,
+        Some(splice::probe::<CR, TW>),
+        Some(splice::probe::<TR, CW>),
+    )
+    .await
+}
+
+async fn relay_tcp_inner<CR, CW, TR, TW>(
     mut client_read: CR,
     mut client_write: CW,
     mut target_read: TR,
     mut target_write: TW,
     timeouts: RelayTimeouts,
+    upload_splice: Option<SpliceProbe<CR, TW>>,
+    download_splice: Option<SpliceProbe<TR, CW>>,
 ) -> io::Result<()>
 where
     CR: AsyncRead + Unpin,
@@ -217,6 +351,7 @@ where
         started_at,
         &up_activity,
         BUF_SIZE,
+        upload_splice,
     );
     let download = CopyTracked::new(
         &mut target_read,
@@ -224,6 +359,7 @@ where
         started_at,
         &down_activity,
         BUF_SIZE,
+        download_splice,
     );
 
     tokio::pin!(upload);

@@ -1,5 +1,5 @@
 use rose_core::tls::{DirectAsyncRead, DirectAsyncWrite};
-use rose_core::Uuid;
+use rose_core::{SpliceEnd, SpliceSink, SpliceSource, Uuid};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -371,6 +371,8 @@ pub(crate) struct VisionReader<R: DirectAsyncRead> {
     raw_pos: usize,
     out_buf: Vec<u8>,
     out_pos: usize,
+    /// The client sent `CommandPaddingDirect` and `inner` now reads raw.
+    direct: bool,
 }
 
 impl<R: DirectAsyncRead> VisionReader<R> {
@@ -393,6 +395,7 @@ impl<R: DirectAsyncRead> VisionReader<R> {
             raw_pos: 0,
             out_buf: Vec::new(),
             out_pos: 0,
+            direct: false,
         }
     }
 
@@ -492,6 +495,7 @@ impl<R: DirectAsyncRead> VisionReader<R> {
                 }
                 if self.allow_direct {
                     self.inner.enable_direct_read();
+                    self.direct = true;
                 }
             }
             _ => {
@@ -504,6 +508,18 @@ impl<R: DirectAsyncRead> VisionReader<R> {
                 }
             }
         }
+    }
+}
+
+/// After `CommandPaddingDirect`, once every unpadded byte has been handed out, the client
+/// socket carries the inner TLS stream as is and can be spliced.
+impl<R: DirectAsyncRead + SpliceSource> SpliceSource for VisionReader<R> {
+    fn splice_source(&self) -> Option<SpliceEnd<'_>> {
+        let drained = self.out_pos >= self.out_buf.len() && self.raw_pos >= self.raw_buf.len();
+        if !self.direct || self.within_padding || !drained {
+            return None;
+        }
+        self.inner.splice_source()
     }
 }
 
@@ -597,6 +613,8 @@ pub(crate) struct VisionWriter<W: DirectAsyncWrite> {
     pending_pos: usize,
     pending_switch_direct: bool,
     pending_flush_before_direct: bool,
+    /// The `CommandPaddingDirect` block left and `inner` now writes raw.
+    direct: bool,
 }
 
 impl<W: DirectAsyncWrite> VisionWriter<W> {
@@ -617,6 +635,7 @@ impl<W: DirectAsyncWrite> VisionWriter<W> {
             pending_pos: 0,
             pending_switch_direct: false,
             pending_flush_before_direct: false,
+            direct: false,
         }
     }
 
@@ -731,10 +750,25 @@ impl<W: DirectAsyncWrite> VisionWriter<W> {
                 Poll::Ready(Ok(())) => {
                     self.pending_flush_before_direct = false;
                     self.inner.enable_direct_write();
+                    self.direct = true;
                 }
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+/// After the switch to direct copy has been written and flushed, the target's bytes go to the
+/// client socket unchanged and can be spliced.
+impl<W: DirectAsyncWrite + SpliceSink> SpliceSink for VisionWriter<W> {
+    fn splice_sink(&self) -> Option<SpliceEnd<'_>> {
+        let idle = self.pending_pos >= self.pending_write.len()
+            && !self.pending_switch_direct
+            && !self.pending_flush_before_direct;
+        if !self.direct || self.is_padding || !idle {
+            return None;
+        }
+        self.inner.splice_sink()
     }
 }
 

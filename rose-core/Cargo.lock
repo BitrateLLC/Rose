@@ -806,6 +806,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "libc",
  "p256",
  "quinn",
  "quinn-proto",

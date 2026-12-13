@@ -1,3 +1,4 @@
+use crate::splice::{SpliceEnd, SpliceSink, SpliceSource};
 use crate::{Endpoint, Error, Result};
 use std::future::Future;
 use std::io;
@@ -61,7 +62,7 @@ pub trait TrafficHook: Send + Sync {
 
 /// Parks a metered stream half: registers its waker for revocation, then re-checks
 /// the flag so a revocation racing with registration is never missed.
-fn park_until_revoked<T>(
+pub(crate) fn park_until_revoked<T>(
     guard: Option<&Arc<SessionGuard>>,
     read: bool,
     cx: &mut Context<'_>,
@@ -83,7 +84,7 @@ pub async fn wait_udp_rate_limit(delay: Duration) {
 }
 
 /// Error returned by metered streams whose [`TrafficHook`] reports revocation.
-fn revoked_error(guard: Option<&Arc<SessionGuard>>) -> Option<io::Error> {
+pub(crate) fn revoked_error(guard: Option<&Arc<SessionGuard>>) -> Option<io::Error> {
     guard.filter(|g| g.hook.is_revoked()).map(|_| {
         io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -92,8 +93,8 @@ fn revoked_error(guard: Option<&Arc<SessionGuard>>) -> Option<io::Error> {
     })
 }
 
-struct SessionGuard {
-    hook: Arc<dyn TrafficHook>,
+pub(crate) struct SessionGuard {
+    pub(crate) hook: Arc<dyn TrafficHook>,
 }
 
 impl Drop for SessionGuard {
@@ -168,7 +169,7 @@ impl MeteredTcpStream {
     }
 }
 
-fn poll_rate_limit_gate(
+pub(crate) fn poll_rate_limit_gate(
     sleep_slot: &mut Option<Pin<Box<tokio::time::Sleep>>>,
     guard: Option<&Arc<SessionGuard>>,
     is_uplink: bool,
@@ -353,6 +354,28 @@ impl AsyncWrite for MeteredWriteHalf {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// A rate-limit delay armed by the last ordinary read or write travels with the socket, so the
+// splice relay waits it out before moving more bytes.
+impl SpliceSource for MeteredReadHalf {
+    fn splice_source(&self) -> Option<SpliceEnd<'_>> {
+        Some(SpliceEnd {
+            stream: self.inner.as_ref(),
+            meter: self.guard.as_ref(),
+            not_before: self.sleep.as_ref().map(|sleep| sleep.deadline()),
+        })
+    }
+}
+
+impl SpliceSink for MeteredWriteHalf {
+    fn splice_sink(&self) -> Option<SpliceEnd<'_>> {
+        Some(SpliceEnd {
+            stream: self.inner.as_ref(),
+            meter: self.guard.as_ref(),
+            not_before: self.sleep.as_ref().map(|sleep| sleep.deadline()),
+        })
     }
 }
 

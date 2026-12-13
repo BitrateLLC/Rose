@@ -5,7 +5,8 @@ use crate::{Dialer, Error, Result, SessionContext};
 use rose_core::tls::{DirectAsyncRead, DirectAsyncWrite};
 use rose_core::xudp::{self, MuxOptions, XudpRegistry};
 use rose_core::{
-    packetaddr, relay_tcp_with_timeouts, udp, with_optional_timeout, Destination, RelayTimeouts,
+    packetaddr, relay_tcp_with_splice, relay_tcp_with_timeouts, udp, with_optional_timeout,
+    Destination, RelayTimeouts, SpliceSink, SpliceSource,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -92,8 +93,8 @@ pub(crate) async fn serve_tls<R, W>(
     handshake_timeout: Option<Duration>,
 ) -> Result<()>
 where
-    R: DirectAsyncRead,
-    W: DirectAsyncWrite,
+    R: DirectAsyncRead + SpliceSource,
+    W: DirectAsyncWrite + SpliceSink,
 {
     let request = with_optional_timeout(handshake_timeout, read_request(&mut reader)).await?;
     let user = users.authenticate(&request.uuid)?;
@@ -117,7 +118,8 @@ where
                 let state = VisionState::new(user.uuid);
                 let vision_reader = VisionReader::new(reader, Arc::clone(&state));
                 let vision_writer = VisionWriter::new(response, state);
-                relay_tcp_with_timeouts(
+                // Once both sides reach direct copy, each direction moves to splice(2).
+                relay_tcp_with_splice(
                     vision_reader,
                     vision_writer,
                     target_read,

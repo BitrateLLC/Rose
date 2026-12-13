@@ -1,7 +1,9 @@
 use crate::padding::{generate_padding_header, NaivePaddingReader, NaivePaddingWriter};
 use crate::{Error, Result};
 use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION};
+use http::header::{
+    HeaderName, HeaderValue, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -370,7 +372,9 @@ impl<D: Dialer + 'static> NaiveServer<D> {
         permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Response<Full<Bytes>> {
         if req.method() != Method::CONNECT {
-            return self.masquerade_response();
+            // Recent NaiveProxy clients send a browser-like GET/HEAD preamble before CONNECT on
+            // the same connection, so these must look like a normal web server's replies.
+            return self.masquerade_response_for(req.method() == Method::HEAD);
         }
 
         // Check Padding requirement BEFORE authentication so even with `send_407_on_auth_failure(true)`
@@ -443,6 +447,12 @@ impl<D: Dialer + 'static> NaiveServer<D> {
     }
 
     fn masquerade_response(&self) -> Response<Full<Bytes>> {
+        self.masquerade_response_for(false)
+    }
+
+    /// A `HEAD` reply carries the headers and `Content-Length` of the page but no body:
+    /// HTTP/2 peers reset the stream with `PROTOCOL_ERROR` if DATA follows a `HEAD` response.
+    fn masquerade_response_for(&self, head: bool) -> Response<Full<Bytes>> {
         let mut builder = Response::builder().status(self.masquerade.status);
         for (k, v) in &self.masquerade.headers {
             if let (Ok(name), Ok(val)) = (
@@ -452,8 +462,14 @@ impl<D: Dialer + 'static> NaiveServer<D> {
                 builder = builder.header(name, val);
             }
         }
+        let body = if head {
+            builder = builder.header(CONTENT_LENGTH, self.masquerade.body.len());
+            Bytes::new()
+        } else {
+            self.masquerade.body.clone()
+        };
         builder
-            .body(Full::new(self.masquerade.body.clone()))
+            .body(Full::new(body))
             .expect("valid masquerade response")
     }
 }

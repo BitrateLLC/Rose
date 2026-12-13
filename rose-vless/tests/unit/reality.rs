@@ -453,3 +453,217 @@ async fn reality_with_vision_mux_xudp_pads_and_unpads_both_directions() {
     udp_worker.await.unwrap();
     srv_task.await.unwrap().unwrap();
 }
+
+/// Counts the bytes a metered outbound sees, like the panel agent's traffic hook.
+#[derive(Default)]
+struct CountingHook {
+    up: std::sync::atomic::AtomicU64,
+    down: std::sync::atomic::AtomicU64,
+}
+
+impl rose_core::TrafficHook for CountingHook {
+    fn on_uplink(&self, bytes: u64) {
+        self.up
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn on_downlink(&self, bytes: u64) {
+        self.down
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct CountingDialer(Arc<CountingHook>);
+
+impl Dialer for CountingDialer {
+    fn connect_tcp<'a>(
+        &'a self,
+        _context: &'a rose_core::SessionContext,
+        destination: &'a Endpoint,
+    ) -> rose_core::BoxFuture<'a, rose_core::Result<TcpStream>> {
+        Box::pin(async move {
+            Ok(TcpStream::connect((destination.host.as_str(), destination.port)).await?)
+        })
+    }
+
+    fn open_session(
+        &self,
+        _context: &rose_core::SessionContext,
+    ) -> rose_core::Result<Option<Arc<dyn rose_core::TrafficHook>>> {
+        Ok(Some(Arc::clone(&self.0) as Arc<dyn rose_core::TrafficHook>))
+    }
+}
+
+fn bulk(len: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+/// After both directions reach Vision direct copy the server relays them with splice(2):
+/// bulk data arrives intact both ways and the metered outbound still counts every byte.
+#[tokio::test]
+async fn reality_vision_direct_copy_is_spliced_and_metered() {
+    const UP: usize = 12 << 20;
+    const DOWN: usize = 20 << 20;
+    let up_data = bulk(UP, 11);
+    let down_data = bulk(DOWN, 13);
+    let sh = crate::vision::test_tls13_server_hello(0x1301);
+    let sh_len = sh.len();
+
+    let inner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inner_addr = inner_listener.local_addr().unwrap();
+    let target_down = down_data.clone();
+    let inner_server = tokio::spawn(async move {
+        let (s, _) = inner_listener.accept().await.unwrap();
+        let (mut r, mut w) = s.into_split();
+        let mut ch = [0u8; 16];
+        r.read_exact(&mut ch).await.unwrap();
+        w.write_all(&sh).await.unwrap();
+        let mut client_app = [0u8; 13];
+        r.read_exact(&mut client_app).await.unwrap();
+        assert_eq!(&client_app, b"\x17\x03\x03inner-c2s!");
+        w.write_all(b"\x17\x03\x03\x00\x09first-app").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let writer = tokio::spawn(async move {
+            w.write_all(&target_down).await.unwrap();
+            w.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+        got
+    });
+
+    let short_id = parse_short_id("55667788").unwrap();
+    let reality = RealityConfig::new([0x56; 32], Endpoint::new("127.0.0.1", 9))
+        .with_server_names(vec!["vision.example.com".into()])
+        .with_short_ids(vec![short_id])
+        .with_imitate_dest(false);
+    let server_pub = reality.public_key();
+    let uuid: Uuid = "bf000d23-0752-40b4-affe-68f7707a9662".parse().unwrap();
+    let hook = Arc::new(CountingHook::default());
+    let mut config = ServerConfig::new(
+        Endpoint::new("127.0.0.1", 0),
+        vec![VlessUser::new(uuid).with_flow(FLOW_VISION)],
+    )
+    .with_reality(reality);
+    config.dialer = Some(Arc::new(CountingDialer(Arc::clone(&hook))));
+    let server = VlessServer::new(config).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        server.serve_connection(conn).await
+    });
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let client_secret = StaticSecret::from([0x8a; 32]);
+    let (ch, _) = build_reality_client_hello(
+        &server_pub,
+        &client_secret,
+        "vision.example.com",
+        short_id,
+        now,
+    );
+    let tcp = TcpStream::connect(srv_addr).await.unwrap();
+    let mut tls_client = client_handshake_for_test(tcp, &ch, &client_secret, None)
+        .await
+        .unwrap();
+
+    let mut addons = vec![(1 << 3) | 2, FLOW_VISION.len() as u8];
+    addons.extend_from_slice(FLOW_VISION.as_bytes());
+    let mut req = vec![PROTOCOL_VERSION];
+    req.extend_from_slice(uuid.as_bytes());
+    req.push(addons.len() as u8);
+    req.extend_from_slice(&addons);
+    req.push(COMMAND_TCP);
+    encode_v2ray_destination(&Destination::from(inner_addr), &mut req).unwrap();
+    let inner_ch = [
+        0x16, 0x03, 0x01, 0x00, 0x0b, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    req.extend_from_slice(uuid.as_bytes());
+    req.push(COMMAND_PADDING_CONTINUE);
+    req.extend_from_slice(&(inner_ch.len() as u16).to_be_bytes());
+    req.extend_from_slice(&4u16.to_be_bytes());
+    req.extend_from_slice(&inner_ch);
+    req.extend_from_slice(&[0xaa; 4]);
+    tls_client.writer.write_all(&req).await.unwrap();
+    tls_client.writer.flush().await.unwrap();
+
+    let mut head = [0u8; 2 + 16];
+    tls_client.reader.read_exact(&mut head).await.unwrap();
+    let mut pad_hdr = [0u8; 5];
+    tls_client.reader.read_exact(&mut pad_hdr).await.unwrap();
+    assert_eq!(pad_hdr[0], COMMAND_PADDING_CONTINUE);
+    let skip = u16::from_be_bytes([pad_hdr[1], pad_hdr[2]]) as usize
+        + u16::from_be_bytes([pad_hdr[3], pad_hdr[4]]) as usize;
+    tls_client
+        .reader
+        .read_exact(&mut vec![0u8; skip])
+        .await
+        .unwrap();
+
+    tls_client
+        .writer
+        .write_all(&[COMMAND_PADDING_DIRECT, 0, 0, 0, 2, 0xbb, 0xcc])
+        .await
+        .unwrap();
+    tls_client.writer.flush().await.unwrap();
+    tls_client.writer.enable_direct_write();
+    tls_client
+        .writer
+        .write_all(b"\x17\x03\x03inner-c2s!")
+        .await
+        .unwrap();
+    tls_client.writer.flush().await.unwrap();
+
+    tls_client.reader.read_exact(&mut pad_hdr).await.unwrap();
+    assert_eq!(pad_hdr[0], COMMAND_PADDING_DIRECT);
+    let clen = u16::from_be_bytes([pad_hdr[1], pad_hdr[2]]) as usize;
+    let plen = u16::from_be_bytes([pad_hdr[3], pad_hdr[4]]) as usize;
+    let mut app1 = vec![0u8; clen + plen];
+    tls_client.reader.read_exact(&mut app1).await.unwrap();
+    assert_eq!(&app1[..clen], b"\x17\x03\x03\x00\x09first-app");
+    tls_client.reader.enable_direct_read();
+
+    let spliced_before = rose_core::spliced_bytes_total();
+    let mut client_writer = tls_client.writer;
+    let mut client_reader = tls_client.reader;
+    let client_up = up_data.clone();
+    let uploader = tokio::spawn(async move {
+        client_writer.write_all(&client_up).await.unwrap();
+        client_writer.shutdown().await.unwrap();
+        client_writer
+    });
+    let mut at_client = Vec::new();
+    client_reader.read_to_end(&mut at_client).await.unwrap();
+    let _keep_open = uploader.await.unwrap();
+
+    let at_target = inner_server.await.unwrap();
+    srv.await.unwrap().unwrap();
+
+    assert!(at_target == up_data, "uplink corrupted");
+    assert!(at_client == down_data, "downlink corrupted");
+    let up_total = (inner_ch.len() + 13 + UP) as u64;
+    let down_total = (sh_len + 14 + DOWN) as u64;
+    use std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(hook.up.load(SeqCst), up_total);
+    assert_eq!(hook.down.load(SeqCst), down_total);
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        let spliced = rose_core::spliced_bytes_total() - spliced_before;
+        assert!(
+            spliced >= (UP + DOWN) as u64 * 9 / 10,
+            "direct copy was not spliced: {spliced} bytes"
+        );
+    }
+}

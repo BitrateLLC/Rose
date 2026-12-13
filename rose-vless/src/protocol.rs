@@ -2,6 +2,7 @@ use crate::{Error, Result};
 use rose_core::address::{read_v2ray_destination, Destination};
 use rose_core::tls::DirectAsyncWrite;
 use rose_core::udp::{PacketReader, PacketWriter};
+use rose_core::{SpliceEnd, SpliceSink};
 use rose_core::Uuid;
 use std::io;
 use std::pin::Pin;
@@ -291,6 +292,15 @@ impl<W: AsyncWrite + Unpin + Send> PacketWriter for ResponseWriter<W> {
 impl<W: DirectAsyncWrite> DirectAsyncWrite for ResponseWriter<W> {
     fn enable_direct_write(&mut self) {
         self.inner.enable_direct_write();
+    }
+}
+
+impl<W: AsyncWrite + Unpin + SpliceSink> SpliceSink for ResponseWriter<W> {
+    fn splice_sink(&self) -> Option<SpliceEnd<'_>> {
+        if !self.header_sent || self.pending_pos < self.pending.len() {
+            return None;
+        }
+        self.inner.splice_sink()
     }
 }
 

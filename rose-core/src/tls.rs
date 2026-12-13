@@ -2227,6 +2227,14 @@ impl<R: AsyncRead + Unpin + Send> DirectAsyncRead for TlsReader<R> {
     }
 }
 
+impl crate::splice::SpliceSource for TlsReader<OwnedReadHalf> {
+    fn splice_source(&self) -> Option<crate::splice::SpliceEnd<'_>> {
+        let between_records = matches!(self.record_state, ReadRecordState::Header { pos: 0, .. });
+        (self.direct && !self.eof && self.plaintext_pos >= self.plaintext.len() && between_records)
+            .then(|| crate::splice::SpliceEnd::new(self.inner.as_ref()))
+    }
+}
+
 impl<R: AsyncRead + Unpin> AsyncRead for TlsReader<R> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -2447,6 +2455,13 @@ impl<W: AsyncWrite + Unpin + Send> DirectAsyncWrite for TlsWriter<W> {
     fn enable_direct_write(&mut self) {
         self.direct = true;
         self.suppress_close_notify.store(true, Ordering::Release);
+    }
+}
+
+impl crate::splice::SpliceSink for TlsWriter<OwnedWriteHalf> {
+    fn splice_sink(&self) -> Option<crate::splice::SpliceEnd<'_>> {
+        (self.direct && !self.close_notify_sent && self.pending_pos >= self.pending.len())
+            .then(|| crate::splice::SpliceEnd::new(self.inner.as_ref()))
     }
 }
 
