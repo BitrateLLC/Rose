@@ -50,18 +50,26 @@ pub fn encode_proxy_v2(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
     out
 }
 
-/// Classifies the first bytes of a connection: `Some(true)` once they carry the
-/// full PROXY v2 signature, `Some(false)` as soon as they cannot, and `None`
-/// while too few bytes have arrived to tell. No supported proxy protocol starts
-/// with `\r\n`, so ordinary clients are told apart by their first byte.
-pub fn proxy_v2_prefix(bytes: &[u8]) -> Option<bool> {
-    let n = bytes.len().min(V2_SIGNATURE.len());
-    if bytes[..n] != V2_SIGNATURE[..n] {
-        Some(false)
-    } else if n == V2_SIGNATURE.len() {
-        Some(true)
-    } else {
-        None
+/// Classifies the first bytes of a connection: `Some(true)` once they carry a
+/// PROXY protocol preamble (v1 `PROXY ` or the v2 signature), `Some(false)` as
+/// soon as they cannot, and `None` while too few bytes have arrived to tell. No
+/// supported proxy protocol starts with `\r\n` or `PROXY `, so ordinary clients
+/// are told apart within their first bytes.
+pub fn proxy_header_prefix(bytes: &[u8]) -> Option<bool> {
+    let check = |sig: &[u8]| {
+        let n = bytes.len().min(sig.len());
+        if bytes[..n] != sig[..n] {
+            Some(false)
+        } else if n == sig.len() {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    match (check(b"PROXY "), check(&V2_SIGNATURE)) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     }
 }
 
@@ -611,12 +619,15 @@ mod encode_tests {
     #[test]
     fn prefix_detection_needs_only_the_first_differing_byte() {
         let sig = encode_proxy_v2("1.2.3.4:1".parse().unwrap(), "5.6.7.8:2".parse().unwrap());
-        assert_eq!(proxy_v2_prefix(&sig), Some(true));
-        assert_eq!(proxy_v2_prefix(&sig[..5]), None);
-        assert_eq!(proxy_v2_prefix(&[]), None);
-        assert_eq!(proxy_v2_prefix(&[0x16, 0x03]), Some(false));
-        assert_eq!(proxy_v2_prefix(b"\r\n\r\nX"), Some(false));
-        assert_eq!(proxy_v2_prefix(b"PROXY TCP4"), Some(false));
+        assert_eq!(proxy_header_prefix(&sig), Some(true));
+        assert_eq!(proxy_header_prefix(&sig[..5]), None);
+        assert_eq!(proxy_header_prefix(&[]), None);
+        assert_eq!(proxy_header_prefix(b"PROXY TCP4 1.2.3.4"), Some(true));
+        assert_eq!(proxy_header_prefix(b"PROX"), None);
+        assert_eq!(proxy_header_prefix(&[0x16, 0x03]), Some(false));
+        assert_eq!(proxy_header_prefix(b"\r\n\r\nX"), Some(false));
+        assert_eq!(proxy_header_prefix(b"PROXZ"), Some(false));
+        assert_eq!(proxy_header_prefix(b"POST / HTTP/1.1"), Some(false));
     }
 }
 

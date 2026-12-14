@@ -36,7 +36,7 @@ pub use policy::{
 };
 pub use proxy_protocol::{
     encode_proxy_v2, extract_trusted_xff, extract_trusted_xff_multi,
-    extract_trusted_xff_with_proxies, is_trusted_proxy_ip, parse_trusted_proxies, proxy_v2_prefix,
+    extract_trusted_xff_with_proxies, is_trusted_proxy_ip, parse_trusted_proxies, proxy_header_prefix,
     read_proxy_protocol, PrefixedStream, ProxyHeader, TrustedProxyNet,
 };
 #[cfg(feature = "tls")]

@@ -684,7 +684,7 @@ async fn tcp_transport_parses_proxy_protocol_v1_and_v2() {
 }
 
 #[tokio::test]
-async fn tcp_transport_detects_optional_proxy_v2_from_trusted_relays() {
+async fn tcp_transport_detects_optional_proxy_headers_from_trusted_relays() {
     struct PeerEchoProtocol;
     impl StreamProtocol for PeerEchoProtocol {
         fn protocol_name(&self) -> &'static str {
@@ -734,6 +734,11 @@ async fn tcp_transport_detects_optional_proxy_v2_from_trusted_relays() {
     let inbound = ComposedInbound::new("pp-detect", Arc::new(transport), Arc::new(PeerEchoProtocol));
     let handle = Runtime::new().with_inbound(inbound).unwrap().start();
     assert_eq!(roundtrip(addr, &relayed(b"PONG")).await, "198.51.100.77:PONG");
+    // Third-party forwarders often send the text (v1) form.
+    assert_eq!(
+        roundtrip(addr, b"PROXY TCP4 203.0.113.5 127.0.0.1 54321 443\r\nPING").await,
+        "203.0.113.5:PING"
+    );
     // Direct client on the same port: served untouched, even when it starts with CR LF.
     assert_eq!(roundtrip(addr, b"PING").await, "127.0.0.1:PING");
     assert_eq!(roundtrip(addr, b"\r\nOK").await, "127.0.0.1:\r\nOK");
