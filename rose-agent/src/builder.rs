@@ -364,9 +364,11 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
             let kind = opt_str(tobj, "type", &format!("{path}.transport"))?
                 .unwrap_or("tcp")
                 .to_ascii_lowercase();
+            // Detecting a relay's PROXY header needs the composed TCP path too.
             let pp = if kind == "tcp" {
-                opt_bool(tobj, "accept_proxy_protocol", &format!("{path}.transport"))?
-                    .unwrap_or(false)
+                let tpath = format!("{path}.transport");
+                opt_bool(tobj, "accept_proxy_protocol", &tpath)?.unwrap_or(false)
+                    || opt_bool(tobj, "detect_proxy_protocol", &tpath)?.unwrap_or(false)
             } else {
                 false
             };
@@ -378,7 +380,7 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
         if tcp_accept_proxy_protocol {
             if users.iter().any(|u| u.flow == rose_vless::FLOW_VISION) {
                 return Err(Error::Config(format!(
-                    "{path}.transport.accept_proxy_protocol: PROXY protocol is not supported together with VLESS xtls-rprx-vision"
+                    "{path}.transport: PROXY protocol (accept_proxy_protocol / detect_proxy_protocol) is not supported together with VLESS xtls-rprx-vision"
                 )));
             }
             // Fall through to ComposedInbound(TcpTransport + VlessProtocol) so PROXY protocol works.
@@ -811,6 +813,8 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
                 if let Some(ht) = handshake_timeout {
                     cfg.handshake_timeout = Some(ht);
                 }
+                cfg.send_proxy_protocol =
+                    opt_bool(obj, "send_proxy_protocol", &path)?.unwrap_or(false);
                 let server = rose_dokodemo::DokodemoServer::new(cfg)
                     .map_err(|e| Error::Config(format!("{path}: {e}")))?;
                 if opt_bool(obj, "udp", &path)?.unwrap_or(false) {
@@ -961,6 +965,9 @@ fn build_transport(
             let mut tcp = TcpTransport::bind(listen);
             if let Some(pp) = opt_bool(obj, "accept_proxy_protocol", path)? {
                 tcp = tcp.with_accept_proxy_protocol(pp);
+            }
+            if let Some(detect) = opt_bool(obj, "detect_proxy_protocol", path)? {
+                tcp = tcp.with_detect_proxy_protocol(detect);
             }
             if let Some(tp_raw) = opt_string_vec(obj, "trusted_proxies", path)? {
                 let tp = rose_core::parse_trusted_proxies(&tp_raw)
@@ -1701,10 +1708,8 @@ fn is_loopback_listen(host: &str) -> bool {
 /// device limits and polluting online-IP reports). Kept as a warning (not an
 /// error) so existing CDN deployments keep working.
 fn warn_if_client_ip_trust_open(obj: &BTreeMap<String, JsonValue>, path: &str) {
-    let pp = opt_bool(obj, "accept_proxy_protocol", path)
-        .ok()
-        .flatten()
-        .unwrap_or(false);
+    let flag = |key| opt_bool(obj, key, path).ok().flatten().unwrap_or(false);
+    let pp = flag("accept_proxy_protocol") || flag("detect_proxy_protocol");
     let xff = opt_string_vec(obj, "trusted_x_forwarded_for", path)
         .ok()
         .flatten()

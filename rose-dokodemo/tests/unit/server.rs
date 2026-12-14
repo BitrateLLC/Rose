@@ -88,3 +88,37 @@ async fn dokodemo_forwards_udp_bidirectionally() {
     srv_task.abort();
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn dokodemo_announces_the_client_with_proxy_protocol_v2() {
+    // Target reads the PROXY header, then echoes the payload prefixed by the source it learned.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut conn, _) = target_listener.accept().await.unwrap();
+        let (hdr, leftover) = rose_core::read_proxy_protocol(&mut conn).await.unwrap();
+        assert!(leftover.is_empty());
+        let mut buf = [0u8; 5];
+        conn.read_exact(&mut buf).await.unwrap();
+        let reply = format!("{}|{}", hdr.source.unwrap(), String::from_utf8_lossy(&buf));
+        conn.write_all(reply.as_bytes()).await.unwrap();
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let mut cfg = ServerConfig::new(Endpoint::new("127.0.0.1", proxy_addr.port()))
+        .with_target(Address::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), target_addr.port());
+    cfg.send_proxy_protocol = true;
+    let server = DokodemoServer::new(cfg).unwrap();
+    let task = tokio::spawn(async move {
+        let _ = server.run_listener(listener).await;
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let client_addr = client.local_addr().unwrap();
+    client.write_all(b"hello").await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert_eq!(reply, format!("{client_addr}|hello"));
+    task.abort();
+}

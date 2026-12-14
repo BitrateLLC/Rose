@@ -7,7 +7,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
 
@@ -51,6 +51,9 @@ pub struct ServerConfig {
     pub max_udp_sessions: usize,
     /// Optional concurrent TCP connection cap for `run` / `run_listener`.
     pub max_connections: Option<usize>,
+    /// Prepends a PROXY protocol v2 header to every forwarded TCP connection so
+    /// the target learns the real client address (TCP only; UDP is forwarded as-is).
+    pub send_proxy_protocol: bool,
 }
 
 impl ServerConfig {
@@ -70,6 +73,7 @@ impl ServerConfig {
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             max_udp_sessions: DEFAULT_MAX_UDP_SESSIONS,
             max_connections: None,
+            send_proxy_protocol: false,
         }
     }
 
@@ -106,6 +110,7 @@ struct ServerState {
     udp_idle_timeout: Duration,
     max_udp_sessions: usize,
     limiter: Option<Arc<Semaphore>>,
+    send_proxy_protocol: bool,
 }
 
 /// Async Tokio Dokodemo-Door / Direct TCP & UDP forwarding inbound server.
@@ -174,6 +179,7 @@ impl DokodemoServer {
                 udp_idle_timeout: config.udp_idle_timeout,
                 max_udp_sessions: config.max_udp_sessions.max(1),
                 limiter,
+                send_proxy_protocol: config.send_proxy_protocol,
             }),
         })
     }
@@ -236,12 +242,12 @@ impl DokodemoServer {
             };
             let dest = self.resolve_destination(local, sni.as_deref())?;
             let (reader, writer) = tls_stream.split();
-            return self.forward_tcp(peer, dest, reader, writer).await;
+            return self.forward_tcp(peer, local, dest, reader, writer).await;
         }
 
         let dest = self.resolve_destination(local, None)?;
         let (reader, writer) = client.into_split();
-        self.forward_tcp(peer, dest, reader, writer).await
+        self.forward_tcp(peer, local, dest, reader, writer).await
     }
 
     /// Serves one TCP forwarding stream over an arbitrary async pair.
@@ -257,7 +263,7 @@ impl DokodemoServer {
         W: AsyncWrite + Unpin + Send,
     {
         let dest = self.resolve_destination(local, None)?;
-        self.forward_tcp(peer, dest, reader, writer).await
+        self.forward_tcp(peer, local, dest, reader, writer).await
     }
 
     fn resolve_destination(
@@ -294,6 +300,7 @@ impl DokodemoServer {
     async fn forward_tcp<R, W>(
         &self,
         peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
         destination: Destination,
         reader: R,
         writer: W,
@@ -306,7 +313,14 @@ impl DokodemoServer {
         let endpoint = destination.to_endpoint();
         let upstream = self.state.dialer.connect_tcp_metered(&ctx, &endpoint).await?;
         let _ = upstream.set_nodelay(true);
-        let (up_r, up_w) = upstream.into_split();
+        let (up_r, mut up_w) = upstream.into_split();
+        if self.state.send_proxy_protocol
+            && let Some(source) = peer
+        {
+            let local = local
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+            up_w.write_all(&rose_core::encode_proxy_v2(source, local)).await?;
+        }
         relay_tcp(reader, writer, up_r, up_w).await;
         Ok(())
     }

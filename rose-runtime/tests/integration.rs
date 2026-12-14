@@ -684,6 +684,75 @@ async fn tcp_transport_parses_proxy_protocol_v1_and_v2() {
 }
 
 #[tokio::test]
+async fn tcp_transport_detects_optional_proxy_v2_from_trusted_relays() {
+    struct PeerEchoProtocol;
+    impl StreamProtocol for PeerEchoProtocol {
+        fn protocol_name(&self) -> &'static str {
+            "peer-echo"
+        }
+        fn serve_stream<'a>(
+            &'a self,
+            mut stream: BoxedStream,
+            meta: StreamMeta,
+        ) -> BoxFuture<'a, rose_runtime::Result<()>> {
+            Box::pin(async move {
+                let mut payload = [0u8; 4];
+                stream.read_exact(&mut payload).await?;
+                let peer = meta.peer_addr.map(|p| p.ip().to_string()).unwrap_or_default();
+                let resp = format!("{peer}:{}", std::str::from_utf8(&payload).unwrap());
+                stream.write_all(resp.as_bytes()).await?;
+                stream.shutdown().await?;
+                Ok(())
+            })
+        }
+    }
+
+    async fn roundtrip(addr: std::net::SocketAddr, wire: &[u8]) -> String {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(wire).await.unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).await.unwrap();
+        r
+    }
+
+    let relayed = |payload: &[u8]| {
+        let mut wire = rose_core::encode_proxy_v2(
+            "198.51.100.77:44444".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        );
+        wire.extend_from_slice(payload);
+        wire
+    };
+
+    // Trusted relay: the header is consumed and its source becomes the peer.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let trusted = rose_core::parse_trusted_proxies(&["127.0.0.1/32".to_owned()]).unwrap();
+    let transport = TcpTransport::from_listener(listener)
+        .with_detect_proxy_protocol(true)
+        .with_trusted_proxies(trusted);
+    let inbound = ComposedInbound::new("pp-detect", Arc::new(transport), Arc::new(PeerEchoProtocol));
+    let handle = Runtime::new().with_inbound(inbound).unwrap().start();
+    assert_eq!(roundtrip(addr, &relayed(b"PONG")).await, "198.51.100.77:PONG");
+    // Direct client on the same port: served untouched, even when it starts with CR LF.
+    assert_eq!(roundtrip(addr, b"PING").await, "127.0.0.1:PING");
+    assert_eq!(roundtrip(addr, b"\r\nOK").await, "127.0.0.1:\r\nOK");
+    handle.shutdown().await.unwrap();
+
+    // Untrusted peer: the header is still stripped, but its source is ignored.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let elsewhere = rose_core::parse_trusted_proxies(&["203.0.113.0/24".to_owned()]).unwrap();
+    let transport = TcpTransport::from_listener(listener)
+        .with_detect_proxy_protocol(true)
+        .with_trusted_proxies(elsewhere);
+    let inbound = ComposedInbound::new("pp-detect-2", Arc::new(transport), Arc::new(PeerEchoProtocol));
+    let handle = Runtime::new().with_inbound(inbound).unwrap().start();
+    assert_eq!(roundtrip(addr, &relayed(b"PONG")).await, "127.0.0.1:PONG");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn all_of_rule_requires_every_matcher() {
     let ctx = SessionContext::default();
     let rule = AllOfRule::new()

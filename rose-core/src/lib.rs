@@ -35,9 +35,9 @@ pub use policy::{
     MeteredTcpStream, MeteredWriteHalf, SessionContext, TrafficHook,
 };
 pub use proxy_protocol::{
-    extract_trusted_xff, extract_trusted_xff_multi, extract_trusted_xff_with_proxies,
-    is_trusted_proxy_ip, parse_trusted_proxies, read_proxy_protocol, PrefixedStream, ProxyHeader,
-    TrustedProxyNet,
+    encode_proxy_v2, extract_trusted_xff, extract_trusted_xff_multi,
+    extract_trusted_xff_with_proxies, is_trusted_proxy_ip, parse_trusted_proxies, proxy_v2_prefix,
+    read_proxy_protocol, PrefixedStream, ProxyHeader, TrustedProxyNet,
 };
 #[cfg(feature = "tls")]
 pub use reality::{parse_short_id, RealityConfig};

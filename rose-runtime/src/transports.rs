@@ -5,12 +5,13 @@ use crate::{BoxedStream, Error, Result, ShutdownSignal, StreamMeta, StreamProtoc
 #[cfg(any(feature = "ws", feature = "httpupgrade", feature = "obfs", feature = "shadowtls"))]
 use crate::{StreamUpgrade, UpgradeOutcome};
 use rose_core::{
-    configure_tcp_stream, is_trusted_proxy_ip, read_proxy_protocol, BoxFuture, Endpoint,
-    TrustedProxyNet,
+    configure_tcp_stream, is_trusted_proxy_ip, proxy_v2_prefix, read_proxy_protocol,
+    with_optional_timeout, BoxFuture, Endpoint, TrustedProxyNet,
 };
 #[cfg(feature = "tls")]
-use rose_core::{with_optional_timeout, RealityConfig, TlsConfig};
+use rose_core::{RealityConfig, TlsConfig};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -127,6 +128,23 @@ enum TcpSecurity {
     Reality(Arc<RealityConfig>),
 }
 
+/// Peeks (without consuming) until the connection either starts with the PROXY v2
+/// signature or cannot. Real clients differ at the first byte; only a peer that
+/// trickles `\r\n…` slowly keeps this polling, bounded by the handshake timeout.
+async fn peek_proxy_v2(stream: &tokio::net::TcpStream) -> io::Result<bool> {
+    let mut buf = [0u8; 12];
+    loop {
+        let n = stream.peek(&mut buf).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some(found) = proxy_v2_prefix(&buf[..n]) {
+            return Ok(found);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Built-in TCP listener transport with optional PROXY protocol v1/v2 parsing,
 /// pure-Rust TLS 1.3 or REALITY termination, handshake timeout protection,
 /// transient accept error backoff, and connection limiting.
@@ -134,6 +152,7 @@ pub struct TcpTransport {
     source: TcpSource,
     max_connections: Option<usize>,
     accept_proxy_protocol: bool,
+    detect_proxy_protocol: bool,
     trusted_proxies: Vec<TrustedProxyNet>,
     handshake_timeout: Option<Duration>,
     #[cfg(feature = "tls")]
@@ -146,6 +165,7 @@ impl TcpTransport {
             source: TcpSource::Bind(listen),
             max_connections: Some(DEFAULT_MAX_CONNECTIONS),
             accept_proxy_protocol: false,
+            detect_proxy_protocol: false,
             trusted_proxies: Vec::new(),
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             #[cfg(feature = "tls")]
@@ -158,6 +178,7 @@ impl TcpTransport {
             source: TcpSource::Prebound(Mutex::new(Some(listener))),
             max_connections: Some(DEFAULT_MAX_CONNECTIONS),
             accept_proxy_protocol: false,
+            detect_proxy_protocol: false,
             trusted_proxies: Vec::new(),
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             #[cfg(feature = "tls")]
@@ -168,6 +189,17 @@ impl TcpTransport {
     /// Enables inbound HAProxy PROXY protocol v1/v2 parsing before TLS/protocol handshakes.
     pub fn with_accept_proxy_protocol(mut self, enabled: bool) -> Self {
         self.accept_proxy_protocol = enabled;
+        self
+    }
+
+    /// Accepts a PROXY protocol v2 header when the connection starts with one and
+    /// serves the connection as-is otherwise, so one listener can take both direct
+    /// clients and a forwarding relay (for example Rose's dokodemo with
+    /// `send_proxy_protocol`). The header is detected by peeking, never consumed
+    /// from a direct client. A header from a peer outside `trusted_proxies` is
+    /// stripped without changing the client address.
+    pub fn with_detect_proxy_protocol(mut self, enabled: bool) -> Self {
+        self.detect_proxy_protocol = enabled;
         self
     }
 
@@ -235,6 +267,7 @@ impl StreamTransport for TcpTransport {
             let limiter = self.max_connections.map(|n| Arc::new(Semaphore::new(n)));
             let transport_name = self.transport_name();
             let accept_proxy_protocol = self.accept_proxy_protocol;
+            let detect_proxy_protocol = self.detect_proxy_protocol;
             let trusted_proxies = Arc::new(self.trusted_proxies.clone());
             let handshake_timeout = self.handshake_timeout;
             #[cfg(feature = "tls")]
@@ -297,6 +330,26 @@ impl StreamTransport for TcpTransport {
                         };
                         if let Some(real_src) = hdr.source {
                             peer = real_src;
+                        }
+                    } else if detect_proxy_protocol {
+                        match with_optional_timeout(handshake_timeout, peek_proxy_v2(&stream)).await {
+                            Ok(true) => {
+                                let read_res = with_optional_timeout(
+                                    handshake_timeout,
+                                    read_proxy_protocol(&mut stream),
+                                )
+                                .await;
+                                let Ok((hdr, _)) = read_res else {
+                                    return;
+                                };
+                                if let Some(real_src) = hdr.source
+                                    && is_trusted_proxy_ip(&trusted_proxies, peer.ip())
+                                {
+                                    peer = SocketAddr::new(real_src.ip().to_canonical(), real_src.port());
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(_) => return,
                         }
                     }
 

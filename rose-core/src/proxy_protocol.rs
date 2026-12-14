@@ -20,6 +20,51 @@ pub struct ProxyHeader {
     pub destination: Option<SocketAddr>,
 }
 
+/// Encodes a PROXY protocol v2 `PROXY` header for a TCP connection from
+/// `source` to `destination`. Both addresses must share one family, so a mixed
+/// pair is sent as IPv6 with the IPv4 side mapped (`::ffff:a.b.c.d`).
+pub fn encode_proxy_v2(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 36);
+    out.extend_from_slice(&V2_SIGNATURE);
+    out.push(0x21); // version 2, PROXY command
+    match (source, destination) {
+        (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+            out.push(0x11); // AF_INET, STREAM
+            out.extend_from_slice(&12u16.to_be_bytes());
+            out.extend_from_slice(&s.ip().octets());
+            out.extend_from_slice(&d.ip().octets());
+        }
+        _ => {
+            let v6 = |a: SocketAddr| match a.ip() {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                IpAddr::V6(ip) => ip,
+            };
+            out.push(0x21); // AF_INET6, STREAM
+            out.extend_from_slice(&36u16.to_be_bytes());
+            out.extend_from_slice(&v6(source).octets());
+            out.extend_from_slice(&v6(destination).octets());
+        }
+    }
+    out.extend_from_slice(&source.port().to_be_bytes());
+    out.extend_from_slice(&destination.port().to_be_bytes());
+    out
+}
+
+/// Classifies the first bytes of a connection: `Some(true)` once they carry the
+/// full PROXY v2 signature, `Some(false)` as soon as they cannot, and `None`
+/// while too few bytes have arrived to tell. No supported proxy protocol starts
+/// with `\r\n`, so ordinary clients are told apart by their first byte.
+pub fn proxy_v2_prefix(bytes: &[u8]) -> Option<bool> {
+    let n = bytes.len().min(V2_SIGNATURE.len());
+    if bytes[..n] != V2_SIGNATURE[..n] {
+        Some(false)
+    } else if n == V2_SIGNATURE.len() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Reads and parses a PROXY protocol v1 or v2 header from `io`.
 ///
 /// Returns `(header, remaining_buffered_bytes)`. Fails with `InvalidData` if the
@@ -537,6 +582,42 @@ where
         &[],
         get_header,
     )
+}
+
+#[cfg(test)]
+mod encode_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn encoded_v2_headers_parse_back_exactly() {
+        let cases: [(SocketAddr, SocketAddr); 3] = [
+            ("203.0.113.7:51234".parse().unwrap(), "10.0.0.2:443".parse().unwrap()),
+            ("[2001:db8::7]:51234".parse().unwrap(), "[2001:db8::2]:443".parse().unwrap()),
+            ("203.0.113.7:51234".parse().unwrap(), "[2001:db8::2]:443".parse().unwrap()),
+        ];
+        for (src, dst) in cases {
+            let mut wire = encode_proxy_v2(src, dst);
+            wire.extend_from_slice(b"\x16\x03\x01payload");
+            let mut reader = &wire[..];
+            let (hdr, leftover) = read_proxy_protocol(&mut reader).await.unwrap();
+            assert!(leftover.is_empty(), "v2 parsing must not over-read");
+            assert_eq!(reader, b"\x16\x03\x01payload");
+            let canon = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+            assert_eq!(hdr.source.map(canon), Some(src));
+            assert_eq!(hdr.destination.map(canon), Some(dst));
+        }
+    }
+
+    #[test]
+    fn prefix_detection_needs_only_the_first_differing_byte() {
+        let sig = encode_proxy_v2("1.2.3.4:1".parse().unwrap(), "5.6.7.8:2".parse().unwrap());
+        assert_eq!(proxy_v2_prefix(&sig), Some(true));
+        assert_eq!(proxy_v2_prefix(&sig[..5]), None);
+        assert_eq!(proxy_v2_prefix(&[]), None);
+        assert_eq!(proxy_v2_prefix(&[0x16, 0x03]), Some(false));
+        assert_eq!(proxy_v2_prefix(b"\r\n\r\nX"), Some(false));
+        assert_eq!(proxy_v2_prefix(b"PROXY TCP4"), Some(false));
+    }
 }
 
 #[cfg(test)]
