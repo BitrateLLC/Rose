@@ -278,6 +278,19 @@ impl Drop for DeviceState {
     }
 }
 
+/// The peer whose AllowedIPs hold the longest prefix containing `ip`.
+fn route_peer(peers: &HashMap<[u8; 32], PeerRuntime>, ip: IpAddr) -> Option<[u8; 32]> {
+    let mut best: Option<([u8; 32], u8)> = None;
+    for (pk, pr) in peers {
+        for prefix in &pr.config.allowed_ips {
+            if prefix.contains(ip) && best.is_none_or(|(_, len)| prefix.prefix_len() > len) {
+                best = Some((*pk, prefix.prefix_len()));
+            }
+        }
+    }
+    best.map(|(pk, _)| pk)
+}
+
 struct DeviceInner {
     peers: HashMap<[u8; 32], PeerRuntime>,
     sessions: HashMap<u32, ActiveSession>,
@@ -340,17 +353,7 @@ impl WireGuardHandle {
 
         let (endpoint, peer_index, counter, mut send_key) = {
             let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut best_peer: Option<([u8; 32], u8)> = None;
-            for (pk, pr) in &inner.peers {
-                for prefix in &pr.config.allowed_ips {
-                    if prefix.contains(dst_ip)
-                        && best_peer.is_none_or(|(_, best_len)| prefix.prefix_len() > best_len)
-                    {
-                        best_peer = Some((*pk, prefix.prefix_len()));
-                    }
-                }
-            }
-            let (peer_pk, _) = best_peer.ok_or(Error::NoRoute)?;
+            let peer_pk = route_peer(&inner.peers, dst_ip).ok_or(Error::NoRoute)?;
             let (endpoint, local_idx) = {
                 let pr = inner.peers.get_mut(&peer_pk).ok_or(Error::NoRoute)?;
                 let endpoint = pr.endpoint.ok_or(Error::NoRoute)?;
@@ -736,8 +739,11 @@ impl WireGuardServer {
                                     if plain.is_empty() {
                                         None // valid keepalive / handshake confirmation packet
                                     } else if let Some((src_ip, real_len)) = parse_ip_packet_src_and_len(&plain) {
+                                        // Cryptokey routing: the source must route back to this
+                                        // very peer. Merely lying inside one of its AllowedIPs is
+                                        // not enough when another peer owns a longer prefix.
                                         inner.peers.get(&peer_pk).and_then(|pr| {
-                                            if pr.config.allowed_ips.iter().any(|p| p.contains(src_ip)) {
+                                            if route_peer(&inner.peers, src_ip) == Some(peer_pk) {
                                                 Some((
                                                     peer_pk,
                                                     PeerInfo {

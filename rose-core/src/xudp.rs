@@ -41,6 +41,10 @@ const MAX_UDP_SOCKETS: usize = 128;
 const MAX_GLOBAL_UDP_SOCKETS: usize = 4096;
 const MAX_ACTIVE_GLOBAL_IDS: usize = 1024;
 const GLOBAL_UDP_IDLE_TTL: Duration = Duration::from_secs(60);
+/// How often idle UDP sockets are looked for.
+const UDP_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// Cap on waiting for DNS answers still outstanding when the client half-closes.
+const CLIENT_EOF_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_FRAME_CAPACITY: usize = 256;
 const TCP_SUBSTREAM_CAPACITY: usize = 64;
 const TCP_SUBSTREAM_CHUNK_SIZE: usize = 8192;
@@ -259,7 +263,39 @@ type FlowKey = (Option<String>, [u8; GLOBAL_ID_LEN], bool);
 #[derive(Default)]
 pub struct XudpRegistry {
     next_conn_id: AtomicU64,
-    flows: Mutex<HashMap<FlowKey, SharedUdpFlow>>,
+    flows: Arc<Mutex<HashMap<FlowKey, SharedUdpFlow>>>,
+    /// Periodically frees expired and idle flows; started with the first flow.
+    sweeper: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for XudpRegistry {
+    fn drop(&mut self) {
+        if let Some(task) = self.sweeper.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            task.abort();
+        }
+    }
+}
+
+/// Time of the last datagram on a socket, in either direction.
+#[derive(Clone)]
+struct LastActive(Arc<Mutex<Instant>>);
+
+impl LastActive {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn touch(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn at(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at()) >= crate::udp::UDP_SESSION_IDLE_TIMEOUT
+    }
 }
 
 struct ActiveBinding {
@@ -271,7 +307,7 @@ struct ActiveBinding {
 struct SharedUdpFlow {
     socket: Arc<UdpSocket>,
     binding: Arc<Mutex<Option<ActiveBinding>>>,
-    last_active: Instant,
+    last_active: LastActive,
     expire_at: Option<Instant>,
     task: JoinHandle<()>,
 }
@@ -292,18 +328,38 @@ impl XudpRegistry {
     }
 
     fn reap_expired(map: &mut HashMap<FlowKey, SharedUdpFlow>, now: Instant) {
-        map.retain(|_, flow| flow.expire_at.is_none_or(|exp| now < exp));
+        map.retain(|_, flow| {
+            flow.expire_at.is_none_or(|exp| now < exp) && !flow.last_active.is_idle(now)
+        });
+    }
+
+    /// Starts the sweep task, so flows are freed even when no new XUDP traffic ever
+    /// arrives.
+    fn ensure_sweeper(&self) {
+        let mut sweeper = self.sweeper.lock().unwrap_or_else(|e| e.into_inner());
+        if sweeper.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let flows = Arc::clone(&self.flows);
+        *sweeper = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(UDP_SWEEP_INTERVAL).await;
+                Self::reap_expired(
+                    &mut flows.lock().unwrap_or_else(|e| e.into_inner()),
+                    Instant::now(),
+                );
+            }
+        }));
     }
 
     /// Points an existing flow at `(conn_id, session_id)`. Returns its socket.
     fn try_attach(
         map: &mut HashMap<FlowKey, SharedUdpFlow>,
         key: &FlowKey,
-        now: Instant,
         binding: ActiveBinding,
     ) -> Option<Arc<UdpSocket>> {
         let flow = map.get_mut(key)?;
-        flow.last_active = now;
+        flow.last_active.touch();
         flow.expire_at = None;
         *flow.binding.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
         Some(Arc::clone(&flow.socket))
@@ -329,7 +385,7 @@ impl XudpRegistry {
             let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             Self::reap_expired(&mut map, now);
-            if let Some(socket) = Self::try_attach(&mut map, &key, now, make_binding()) {
+            if let Some(socket) = Self::try_attach(&mut map, &key, make_binding()) {
                 return Some(socket);
             }
         }
@@ -343,7 +399,7 @@ impl XudpRegistry {
         // Another connection may have bound this GlobalID while we were binding: join its
         // flow (dropping our socket) instead of replacing it, which would orphan the
         // socket the other connection already sends from.
-        if let Some(socket) = Self::try_attach(&mut map, &key, now, make_binding()) {
+        if let Some(socket) = Self::try_attach(&mut map, &key, make_binding()) {
             return Some(socket);
         }
 
@@ -351,6 +407,8 @@ impl XudpRegistry {
         let binding = Arc::new(Mutex::new(Some(make_binding())));
         let rx_socket = Arc::clone(&socket);
         let rx_binding = Arc::clone(&binding);
+        let last_active = LastActive::new();
+        let rx_active = last_active.clone();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 1 << 16];
             loop {
@@ -364,6 +422,7 @@ impl XudpRegistry {
                                     .map(|b| (b.session_id, b.out_tx.clone()))
                             };
                             if let Some((sid, tx)) = target {
+                                rx_active.touch();
                                 let ev = OutboundEvent::UdpReply {
                                     session_id: sid,
                                     source: canonical_address(source),
@@ -382,7 +441,7 @@ impl XudpRegistry {
         if map.len() >= MAX_GLOBAL_UDP_SOCKETS
             && let Some(oldest_key) = map
                 .iter()
-                .min_by_key(|(_, f)| (f.expire_at.is_none(), f.last_active))
+                .min_by_key(|(_, f)| (f.expire_at.is_none(), f.last_active.at()))
                 .map(|(k, _)| k.clone())
         {
             map.remove(&oldest_key);
@@ -392,11 +451,13 @@ impl XudpRegistry {
             SharedUdpFlow {
                 socket: Arc::clone(&socket),
                 binding,
-                last_active: now,
+                last_active,
                 expire_at: None,
                 task,
             },
         );
+        drop(map);
+        self.ensure_sweeper();
         Some(socket)
     }
 
@@ -422,7 +483,6 @@ impl XudpRegistry {
                 }
             }
         }
-        // Also reap here so idle flows are freed even when no new GlobalID ever arrives.
         Self::reap_expired(&mut map, now);
     }
 
@@ -504,7 +564,7 @@ impl Drop for MuxSession {
 struct BoundLocalSocket {
     socket: Arc<UdpSocket>,
     active_session_id: Arc<std::sync::atomic::AtomicU16>,
-    last_active: Instant,
+    last_active: LastActive,
     task: JoinHandle<()>,
 }
 
@@ -945,6 +1005,9 @@ where
             let mut pending_resolves: Vec<PendingResolve<'_>> = Vec::new();
             let (done_tx, mut done_rx) = mpsc::unbounded_channel::<SubstreamDone>();
             let mut next_generation: u64 = 0;
+            // Sockets of idle sub-sessions are closed; a later datagram binds a new one.
+            let mut sweep = tokio::time::interval(UDP_SWEEP_INTERVAL);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mux_out = MuxOut {
                 tx: out_tx.clone(),
                 end_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_END_TASKS_PER_CONN)),
@@ -954,7 +1017,29 @@ where
                 let frame = tokio::select! {
                     maybe = frame_rx.recv() => match maybe {
                         Some(frame) => frame,
-                        None => break,
+                        None => {
+                            // A clean EOF is a half-close: the client sent everything
+                            // but may still read the replies.
+                            drain_after_client_eof(
+                                &mut sessions,
+                                &mut draining_tcp,
+                                &mut draining_connects,
+                                &mut pending_connects,
+                                &mut done_rx,
+                                UdpDrain {
+                                    context,
+                                    dialer,
+                                    registry: options.registry.as_deref(),
+                                    conn_id,
+                                    local_sockets: &mut local_sockets,
+                                    pending_resolves: &mut pending_resolves,
+                                },
+                                &mux_out,
+                                &done_tx,
+                            )
+                            .await;
+                            break;
+                        }
                     },
                     done = next_ready(&mut pending_connects), if !pending_connects.is_empty() => {
                         finish_tcp_connect(
@@ -965,6 +1050,11 @@ where
                             &mux_out,
                             &done_tx,
                         );
+                        continue;
+                    }
+                    _ = sweep.tick() => {
+                        let now = Instant::now();
+                        local_sockets.retain(|_, bound| !bound.last_active.is_idle(now));
                         continue;
                     }
                     Some((sid, generation)) = done_rx.recv() => {
@@ -1297,8 +1387,23 @@ where
         res
     };
 
+    let uplink_done = Notify::new();
     let download_fut = async {
-        while let Some(ev) = out_rx.recv().await {
+        let mut closing = false;
+        loop {
+            let ev = tokio::select! {
+                biased;
+                ev = out_rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                // The uplink is over: flush what is already queued, then stop.
+                () = uplink_done.notified(), if !closing => {
+                    closing = true;
+                    out_rx.close();
+                    continue;
+                }
+            };
             let frame = match ev {
                 OutboundEvent::UdpReply {
                     session_id,
@@ -1324,9 +1429,115 @@ where
         Ok::<(), Error>(())
     };
 
+    tokio::pin!(upload_fut);
+    tokio::pin!(download_fut);
     tokio::select! {
-        res = upload_fut => res,
-        res = download_fut => res,
+        res = &mut upload_fut => {
+            res?;
+            // The client finished sending; once it stops reading too, a failed write
+            // is just its close.
+            uplink_done.notify_one();
+            let _ = download_fut.await;
+            Ok(())
+        }
+        res = &mut download_fut => res,
+    }
+}
+
+/// The UDP side of a mux whose client half-closed.
+struct UdpDrain<'d, 'a> {
+    context: &'a SessionContext,
+    dialer: &'a dyn Dialer,
+    registry: Option<&'d XudpRegistry>,
+    conn_id: u64,
+    local_sockets: &'d mut HashMap<(LocalSocketKey, bool), BoundLocalSocket>,
+    pending_resolves: &'d mut Vec<PendingResolve<'a>>,
+}
+
+/// Ends every sub-stream after the client half-closed the Mux connection, the way an
+/// End frame would, and keeps the loop alive until the TCP targets have answered and
+/// closed: each one is cut after [`TCP_SUBSTREAM_HALF_CLOSE_IDLE_TIMEOUT`] of silence.
+/// Datagrams whose domain is still resolving are sent once it has, and UDP replies get
+/// [`crate::udp::UDP_DOWNLINK_GRACE`] to arrive after the last one.
+#[allow(clippy::too_many_arguments)]
+async fn drain_after_client_eof(
+    sessions: &mut HashMap<u16, MuxSession>,
+    draining_tcp: &mut DrainingTcp,
+    draining_connects: &mut HashMap<u64, u16>,
+    pending_connects: &mut Vec<PendingConnect<'_>>,
+    done_rx: &mut mpsc::UnboundedReceiver<SubstreamDone>,
+    udp: UdpDrain<'_, '_>,
+    out: &MuxOut,
+    done_tx: &mpsc::UnboundedSender<SubstreamDone>,
+) {
+    for (sid, session) in sessions.iter_mut() {
+        if let MuxSession::Tcp {
+            tx,
+            task,
+            generation,
+        } = session
+        {
+            tx.take();
+            match task.take() {
+                Some(handle) => draining_tcp.push((*sid, AbortOnDropHandle(handle))),
+                None => {
+                    draining_connects.insert(*generation, *sid);
+                }
+            }
+        }
+    }
+    sessions.retain(|_, session| !matches!(session, MuxSession::Tcp { .. }));
+
+    let has_udp = !udp.local_sockets.is_empty()
+        || sessions.values().any(|s| matches!(s, MuxSession::Udp { .. }));
+    let grace = tokio::time::sleep(crate::udp::UDP_DOWNLINK_GRACE);
+    let resolve_limit = tokio::time::sleep(CLIENT_EOF_RESOLVE_TIMEOUT);
+    tokio::pin!(grace, resolve_limit);
+    let mut grace_over = !has_udp;
+    loop {
+        draining_tcp.retain(|(_, h)| !h.0.is_finished());
+        if grace_over
+            && draining_tcp.is_empty()
+            && pending_connects.is_empty()
+            && udp.pending_resolves.is_empty()
+        {
+            return;
+        }
+        tokio::select! {
+            done = next_ready(udp.pending_resolves), if !udp.pending_resolves.is_empty() => {
+                // Sessions no longer change after EOF, so the datagram's is still live
+                // unless it had already ended or been replaced before.
+                let still_live = matches!(
+                    sessions.get(&done.session_id),
+                    Some(MuxSession::Udp { generation, .. }) if *generation == done.generation
+                );
+                if still_live && let Some(target) = done.target {
+                    send_xudp_to(
+                        udp.context,
+                        udp.dialer,
+                        if done.use_registry { udp.registry } else { None },
+                        udp.conn_id,
+                        udp.local_sockets,
+                        &out.tx,
+                        done.global_id,
+                        done.session_id,
+                        target,
+                        &done.payload,
+                    )
+                    .await;
+                    grace.as_mut().reset(Instant::now() + crate::udp::UDP_DOWNLINK_GRACE);
+                    grace_over = false;
+                }
+            }
+            () = &mut resolve_limit, if !udp.pending_resolves.is_empty() => {
+                udp.pending_resolves.clear();
+            }
+            done = next_ready(pending_connects), if !pending_connects.is_empty() => {
+                finish_tcp_connect(done, sessions, draining_tcp, draining_connects, out, done_tx);
+            }
+            Some(_) = done_rx.recv() => {}
+            () = &mut grace, if !grace_over => grace_over = true,
+        }
     }
 }
 
@@ -1354,7 +1565,7 @@ async fn dispatch_udp<'a>(
         }
         pending_resolves.push(Box::pin(async move {
             let target = match dialer.resolve_udp(context, &endpoint).await {
-                Ok(addresses) => addresses.into_iter().next().map(canonical_address),
+                Ok(addresses) => crate::udp::pick_routable(addresses),
                 Err(_) => None,
             };
             ResolveDone {
@@ -1371,7 +1582,7 @@ async fn dispatch_udp<'a>(
     let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
         return;
     };
-    let Some(target) = addresses.into_iter().next().map(canonical_address) else {
+    let Some(target) = crate::udp::pick_routable(addresses) else {
         return;
     };
     send_xudp_to(
@@ -1423,7 +1634,7 @@ async fn send_xudp_to(
     let map_key = (socket_key, is_v6);
 
     if let Some(bound) = local_sockets.get_mut(&map_key) {
-        bound.last_active = Instant::now();
+        bound.last_active.touch();
         bound.active_session_id.store(session_id, Ordering::Release);
         if let Ok(sent) = bound.socket.send_to(payload, target).await {
             crate::wait_udp_rate_limit(dialer.record_udp(context, sent as u64, 0)).await;
@@ -1438,7 +1649,7 @@ async fn send_xudp_to(
     if local_sockets.len() >= MAX_UDP_SOCKETS
         && let Some(oldest_key) = local_sockets
             .iter()
-            .min_by_key(|(_, entry)| entry.last_active)
+            .min_by_key(|(_, entry)| entry.last_active.at())
             .map(|(k, _)| k.clone())
         {
             local_sockets.remove(&oldest_key);
@@ -1448,12 +1659,15 @@ async fn send_xudp_to(
     let active_session_id = Arc::new(std::sync::atomic::AtomicU16::new(session_id));
     let rx_socket = Arc::clone(&socket);
     let rx_session_id = Arc::clone(&active_session_id);
+    let last_active = LastActive::new();
+    let rx_active = last_active.clone();
     let tx = out_tx.clone();
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 1 << 16];
         loop {
             match rx_socket.recv_from(&mut buf).await {
                 Ok((len, source)) => {
+                    rx_active.touch();
                     if len <= u16::MAX as usize {
                         let ev = OutboundEvent::UdpReply {
                             session_id: rx_session_id.load(Ordering::Acquire),
@@ -1479,7 +1693,7 @@ async fn send_xudp_to(
         BoundLocalSocket {
             socket,
             active_session_id,
-            last_active: Instant::now(),
+            last_active,
             task,
         },
     );

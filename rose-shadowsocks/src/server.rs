@@ -389,12 +389,8 @@ impl ShadowsocksServer {
                 peer,
                 user: accepted.user_name,
             };
-            let target = self
-                .state
-                .dialer
-                .connect_tcp_metered(&context, &accepted.destination.to_endpoint())
-                .await?;
-            relay_tcp(ss_reader, ss_writer, target).await
+            self.relay_stream(&context, &accepted.destination, ss_reader, ss_writer)
+                .await
         } else {
             self.serve_classic_tcp_stream(peer, reader, writer, Some(self.state.behavior_seed))
                 .await
@@ -434,12 +430,8 @@ impl ShadowsocksServer {
                 peer,
                 user: accepted.user_name,
             };
-            let target = self
-                .state
-                .dialer
-                .connect_tcp_metered(&context, &accepted.destination.to_endpoint())
-                .await?;
-            relay_tcp(ss_reader, ss_writer, target).await
+            self.relay_stream(&context, &accepted.destination, ss_reader, ss_writer)
+                .await
         } else {
             self.serve_classic_tcp_stream(peer, reader, writer, Some(self.state.behavior_seed))
                 .await
@@ -487,12 +479,37 @@ impl ShadowsocksServer {
             peer,
             user: accepted.user_name,
         };
+        self.relay_stream(&context, &accepted.destination, aead_reader, aead_writer)
+            .await
+    }
+
+    /// Connects an accepted stream to its destination, or serves it as sing-box
+    /// UDP-over-TCP (`udp_over_tcp: true`) when it asks for the UoT magic host.
+    async fn relay_stream<R, W>(
+        &self,
+        context: &SessionContext,
+        destination: &Destination,
+        reader: R,
+        writer: W,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        if let rose_core::Address::Domain(host) = &destination.address
+            && let Some(version) = rose_core::uot::version_for(host)
+        {
+            let writer = rose_core::uot::StreamPacketWriter(writer);
+            return Ok(
+                rose_core::uot::serve(version, reader, writer, context, &*self.state.dialer).await?,
+            );
+        }
         let target = self
             .state
             .dialer
-            .connect_tcp_metered(&context, &accepted.destination.to_endpoint())
+            .connect_tcp_metered(context, &destination.to_endpoint())
             .await?;
-        relay_tcp(aead_reader, aead_writer, target).await
+        relay_tcp(reader, writer, target).await
     }
 
     pub async fn run_udp(&self) -> Result<()> {

@@ -23,6 +23,7 @@ pub mod tcp;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod udp;
+pub mod uot;
 pub mod uuid;
 pub mod xudp;
 

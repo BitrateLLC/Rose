@@ -18,6 +18,7 @@ tls = [
     "dep:getrandom",
     "dep:hkdf",
     "dep:hmac",
+    "dep:ml-kem",
     "dep:p256",
     "dep:rand_core",
     "dep:rsa",
@@ -45,6 +46,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8", "pem"], optional = true }
 getrandom = { version = "0.4", optional = true }
 hkdf = { version = "0.12", optional = true }
 hmac = { version = "0.12", optional = true }
+ml-kem = { version = "0.3", default-features = false, features = ["zeroize"], optional = true }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"], optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"], optional = true }
 quinn-proto = { version = "0.11", default-features = false, optional = true }
@@ -60,3 +62,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

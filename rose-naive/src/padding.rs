@@ -76,18 +76,16 @@ impl<R: AsyncRead + Unpin> NaivePaddingReader<R> {
                 if self.pending_pos == self.pending_payload.len() {
                     self.pending_payload.clear();
                     self.pending_pos = 0;
-                    if self.discard_padding > 0 {
-                        let mut skip = [0u8; 256];
-                        let mut rem = self.discard_padding;
-                        self.discard_padding = 0;
-                        while rem > 0 {
-                            let take = rem.min(skip.len());
-                            self.inner.read_exact(&mut skip[..take]).await?;
-                            rem -= take;
-                        }
-                    }
                 }
+                // The frame's padding is skipped on the next read, so the payload is
+                // handed on without waiting for padding bytes still in flight.
                 return Ok(n);
+            }
+            if self.discard_padding > 0 {
+                let mut skip = [0u8; 256];
+                let take = self.discard_padding.min(skip.len());
+                self.inner.read_exact(&mut skip[..take]).await?;
+                self.discard_padding = 0;
             }
 
             if self.remaining_padded_frames == 0 {

@@ -1,7 +1,7 @@
 use crate::policy::with_optional_timeout;
 use crate::tcp::{configure_tcp_stream, relay_bidirectional_with_timeouts, RelayTimeouts};
 use crate::tls::{
-    build_client_hello_handshake_with_sigs, complete_tls13_server_handshake_with_mimic, decode_base64_url,
+    complete_tls13_server_handshake_with_mimic, decode_base64_url,
     encode_base64_url_nopad, read_client_hello, CipherSuite, HandshakeMimic, ParsedClientHello,
     ServerSigningKey, TlsStream, RECORD_APPLICATION_DATA, RECORD_CHANGE_CIPHER_SPEC,
     RECORD_HANDSHAKE,
@@ -327,9 +327,11 @@ pub async fn server_handshake_with_timeout(
 
     let remaining_budget = handshake_timeout.map(|t| t.saturating_sub(started.elapsed()));
     let mimic = if config.imitate_dest {
-        let probe_budget = match (remaining_budget, config.dest_connect_timeout) {
+        // The probe may use at most half of what is left, so a slow or unreachable
+        // `dest` costs the authenticated client its imitation, not its handshake.
+        let probe_budget = match (remaining_budget.map(|r| r / 2), config.dest_connect_timeout) {
             (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
+            (Some(a), None) => Some(a.min(DEFAULT_DEST_CONNECT_TIMEOUT)),
             (None, Some(b)) => Some(b),
             (None, None) => Some(DEFAULT_DEST_CONNECT_TIMEOUT),
         };
@@ -374,9 +376,12 @@ pub(crate) fn verify_client_hello(
     {
         return None;
     }
-    let client_x25519 = hello.x25519_key_share()?;
-    let mut client_pub_bytes = [0u8; 32];
-    client_pub_bytes.copy_from_slice(client_x25519);
+    // Like xtls/reality: the plain X25519 share, or the one inside X25519MLKEM768 when
+    // the client sent no plain share.
+    let client_pub_bytes: [u8; 32] = match hello.x25519_key_share() {
+        Some(key) => key.try_into().ok()?,
+        None => *hello.x25519_mlkem768_key_share()?.1,
+    };
 
     let server_secret = StaticSecret::from(config.private_key);
     let shared = server_secret.diffie_hellman(&X25519PublicKey::from(client_pub_bytes));
@@ -632,6 +637,8 @@ async fn probe_dest_handshake(
                     if body.len() >= 39 + sid_len + 2 {
                         let cs_id = u16::from_be_bytes([body[39 + sid_len], body[40 + sid_len]]);
                         mimic.forced_cipher_suite = CipherSuite::from_id(cs_id);
+                        mimic.preferred_group =
+                            body.get(42 + sid_len..).and_then(server_hello_group);
                         saw_server_hello = true;
                     }
                 }
@@ -660,6 +667,22 @@ async fn probe_dest_handshake(
     } else {
         None
     }
+}
+
+/// Reads the key_share group from a ServerHello, given the bytes after its
+/// compression method (the extension block).
+fn server_hello_group(extensions: &[u8]) -> Option<u16> {
+    let total = usize::from(u16::from_be_bytes(extensions.get(..2)?.try_into().ok()?));
+    let mut rest = extensions.get(2..2 + total)?;
+    while let [t0, t1, l0, l1, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*l0, *l1]));
+        let body = tail.get(..len)?;
+        if u16::from_be_bytes([*t0, *t1]) == crate::tls::EXT_KEY_SHARE {
+            return Some(u16::from_be_bytes(body.get(..2)?.try_into().ok()?));
+        }
+        rest = &tail[len..];
+    }
+    None
 }
 
 /// Idle gap after the last observed encrypted record: ~1.5x the connect RTT plus
@@ -703,18 +726,38 @@ pub fn build_reality_client_hello_for_test(
     timestamp: u32,
 ) -> (Vec<u8>, [u8; 32]) {
     let client_pub = X25519PublicKey::from(client_secret).to_bytes();
+    let shares = [(crate::tls::GROUP_X25519, client_pub.as_slice())];
+    build_reality_client_hello_with_shares(
+        server_pub,
+        client_secret,
+        sni,
+        short_id,
+        timestamp,
+        &shares,
+    )
+}
+
+/// [`build_reality_client_hello_for_test`] with explicit key shares.
+pub(crate) fn build_reality_client_hello_with_shares(
+    server_pub: &[u8; 32],
+    client_secret: &StaticSecret,
+    sni: &str,
+    short_id: [u8; 8],
+    timestamp: u32,
+    shares: &[(u16, &[u8])],
+) -> (Vec<u8>, [u8; 32]) {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).expect("random");
 
     let zero_sid = [0u8; 32];
     // Chrome / uTLS HelloChrome signature_algorithms: no Ed25519 (0x0807).
-    let mut ch = build_client_hello_handshake_with_sigs(
+    let mut ch = crate::tls::build_client_hello_with_shares(
         &random,
         &zero_sid,
         &[0x1301, 0x1303],
         sni,
         &["h2", "http/1.1"],
-        &client_pub,
+        shares,
         &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601],
     );
 

@@ -402,6 +402,24 @@ impl<D: Dialer + 'static> NaiveServer<D> {
             peer: Some(peer_addr),
             user: Some(username),
         };
+        // sing-box `udp_over_tcp` sends UDP as a CONNECT to a magic host.
+        let uot = match &dest.address {
+            rose_core::Address::Domain(host) => rose_core::uot::version_for(host),
+            _ => None,
+        };
+        if let Some(version) = uot {
+            let upgrade = hyper::upgrade::on(req);
+            let dialer = Arc::clone(&self.dialer);
+            tokio::spawn(async move {
+                let _hold_permit = permit;
+                if let Ok(upgraded) = upgrade.await {
+                    let io = TokioIo::new(upgraded);
+                    let (reader, writer) = tokio::io::split(io);
+                    relay_padded_uot(reader, writer, padding_enabled, version, ctx, &*dialer).await;
+                }
+            });
+            return connect_response(padding_enabled, padding_type_reply);
+        }
         let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
         let remote = match with_optional_timeout(
             self.dial_timeout,
@@ -429,21 +447,7 @@ impl<D: Dialer + 'static> NaiveServer<D> {
             }
         });
 
-        let mut resp = Response::builder().status(StatusCode::OK);
-        if padding_enabled {
-            let pad = generate_padding_header();
-            if let Ok(hv) = HeaderValue::from_str(&pad) {
-                resp = resp.header(HeaderName::from_static("padding"), hv);
-            }
-        }
-        if let Some(reply_type) = padding_type_reply {
-            resp = resp.header(
-                HeaderName::from_static("padding-type-reply"),
-                HeaderValue::from_static(reply_type),
-            );
-        }
-        resp.body(Full::new(Bytes::new()))
-            .expect("valid CONNECT response")
+        connect_response(padding_enabled, padding_type_reply)
     }
 
     fn masquerade_response(&self) -> Response<Full<Bytes>> {
@@ -471,6 +475,83 @@ impl<D: Dialer + 'static> NaiveServer<D> {
         builder
             .body(Full::new(body))
             .expect("valid masquerade response")
+    }
+}
+
+/// The `200` reply to an accepted CONNECT, with the negotiated padding headers.
+fn connect_response(
+    padding_enabled: bool,
+    padding_type_reply: Option<&'static str>,
+) -> Response<Full<Bytes>> {
+    let mut resp = Response::builder().status(StatusCode::OK);
+    if padding_enabled {
+        let pad = generate_padding_header();
+        if let Ok(hv) = HeaderValue::from_str(&pad) {
+            resp = resp.header(HeaderName::from_static("padding"), hv);
+        }
+    }
+    if let Some(reply_type) = padding_type_reply {
+        resp = resp.header(
+            HeaderName::from_static("padding-type-reply"),
+            HeaderValue::from_static(reply_type),
+        );
+    }
+    resp.body(Full::new(Bytes::new()))
+        .expect("valid CONNECT response")
+}
+
+/// Serves a UDP-over-TCP tunnel inside the (optionally padded) CONNECT stream.
+async fn relay_padded_uot<R, W>(
+    client_reader: R,
+    client_writer: W,
+    padding_enabled: bool,
+    version: rose_core::uot::Version,
+    ctx: SessionContext,
+    dialer: &dyn Dialer,
+) where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut padded_reader = NaivePaddingReader::new(client_reader, padding_enabled);
+    let padded_writer = NaivePaddingWriter::new(client_writer, padding_enabled);
+    // The UoT decoder wants a byte stream; feed it the unpadded bytes through a pipe.
+    let (mut pipe_w, pipe_r) = tokio::io::duplex(RELAY_BUF_SIZE * 4);
+    let pump = async move {
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        loop {
+            let n = padded_reader.read_chunk(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            pipe_w.write_all(&buf[..n]).await?;
+        }
+    };
+    let serve = rose_core::uot::serve(
+        version,
+        pipe_r,
+        PaddedPacketWriter(padded_writer),
+        &ctx,
+        dialer,
+    );
+    tokio::pin!(pump);
+    tokio::pin!(serve);
+    tokio::select! {
+        _ = &mut serve => {}
+        res = &mut pump => {
+            // The client finished sending; late replies still get their grace time.
+            if res.is_ok() {
+                let _ = serve.await;
+            }
+        }
+    }
+}
+
+/// Writes framed UDP-over-TCP replies through the padding layer.
+struct PaddedPacketWriter<W>(NaivePaddingWriter<W>);
+
+impl<W: AsyncWrite + Unpin + Send> rose_core::udp::PacketWriter for PaddedPacketWriter<W> {
+    async fn write_packet(&mut self, packet: &[u8]) -> rose_core::Result<()> {
+        Ok(self.0.write_chunk(packet).await?)
     }
 }
 
@@ -658,7 +739,8 @@ fn parse_authority(authority: &str) -> Result<Destination> {
         (h, p, false)
     };
     let port: u16 = port_str.parse().map_err(|_| Error::InvalidTarget)?;
-    if port == 0 || host.is_empty() {
+    // Port 0 is only meaningful for the UDP-over-TCP magic hosts (`...arpa:0`).
+    if (port == 0 && rose_core::uot::version_for(host).is_none()) || host.is_empty() {
         return Err(Error::InvalidTarget);
     }
     if is_bracketed_v6 {

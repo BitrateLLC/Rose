@@ -688,8 +688,14 @@ async fn relay_udp_associate<R: AsyncRead + Unpin>(
         Address::Ipv6(ip) if !ip.is_unspecified() => Some(IpAddr::V6(ip)),
         _ => None,
     };
-    let expected_dst_port = (expected_client.port != 0).then_some(expected_client.port);
-    let expected_ip = expected_dst_ip.or_else(|| peer.map(|a| canonical_address(a).ip()));
+    // A client behind NAT announces its private address and port, which never match
+    // what arrives here. The TCP peer's address is authoritative; DST.PORT is only
+    // trusted when DST.ADDR is that very address (no NAT in between).
+    let peer_ip = peer.map(|a| canonical_address(a).ip());
+    let announced_is_peer = expected_dst_ip.is_some() && expected_dst_ip == peer_ip;
+    let expected_dst_port = (expected_client.port != 0 && (announced_is_peer || peer_ip.is_none()))
+        .then_some(expected_client.port);
+    let expected_ip = peer_ip.or(expected_dst_ip);
 
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let shared = Arc::new(UdpRelayShared {
@@ -760,7 +766,26 @@ async fn relay_udp_associate<R: AsyncRead + Unpin>(
 
                 *shared.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 
-                // Non-blocking bounded async DNS + send (never stalls the UDP associate loop).
+                // IP destinations go out inline, in order and without the task budget
+                // (the dialer still applies its policy to literal IPs).
+                if matches!(dest.address, Address::Ipv4(_) | Address::Ipv6(_)) {
+                    let endpoint = dest.to_endpoint();
+                    let Ok(addresses) = dialer.resolve_udp(&ctx, &endpoint).await else {
+                        continue;
+                    };
+                    for address in addresses.into_iter().map(canonical_address) {
+                        let Some(sock) = shared.get_or_spawn_upstream(address.is_ipv6()) else {
+                            continue;
+                        };
+                        if let Ok(sent) = sock.send_to(payload, address).await {
+                            rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, sent as u64, 0)).await;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                // Domain destinations: bounded async DNS + send (never stalls the UDP associate loop).
                 let Ok(permit) = Arc::clone(&dispatch_sem).try_acquire_owned() else {
                     continue;
                 };

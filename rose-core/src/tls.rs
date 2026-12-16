@@ -6,6 +6,7 @@ use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey as _};
 use ed25519_dalek::Signer as Ed25519Signer;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
+use p256::elliptic_curve::zeroize::{Zeroize, Zeroizing};
 use p256::ecdsa::signature::RandomizedSigner;
 use rand_core::OsRng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -22,7 +23,7 @@ use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 #[cfg(test)]
 #[path = "../tests/unit/tls.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub const RECORD_CHANGE_CIPHER_SPEC: u8 = 0x14;
 pub const RECORD_ALERT: u8 = 0x15;
@@ -42,7 +43,7 @@ const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
-const EXT_KEY_SHARE: u16 = 0x0033;
+pub(crate) const EXT_KEY_SHARE: u16 = 0x0033;
 
 /// RFC 8446 §4.1.4 SHA-256("HelloRetryRequest") magic ServerHello.random.
 pub(crate) const HRR_RANDOM: [u8; 32] = [
@@ -61,6 +62,13 @@ const SERVER_CIPHER_PREFERENCE: [CipherSuite; 3] = [
 pub const TLS_VERSION_1_3: u16 = 0x0304;
 pub const GROUP_SECP256R1: u16 = 0x0017;
 pub const GROUP_X25519: u16 = 0x001d;
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+
+/// Encapsulation key and ciphertext sizes of ML-KEM-768 (FIPS 203). In an
+/// X25519MLKEM768 key share either one is followed by the 32-byte X25519 key.
+const MLKEM768_ENCAPSULATION_KEY_LEN: usize = 1184;
+#[cfg(test)]
+const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub(crate) const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
@@ -583,6 +591,21 @@ impl ParsedClientHello {
             .find(|(group, key)| *group == GROUP_X25519 && key.len() == 32)
             .map(|(_, key)| key.as_slice())
     }
+
+    /// Splits the X25519MLKEM768 share into its ML-KEM-768 encapsulation key and
+    /// X25519 public key.
+    pub fn x25519_mlkem768_key_share(&self) -> Option<(&[u8], &[u8; 32])> {
+        self.key_shares
+            .iter()
+            .find(|(group, key)| {
+                *group == GROUP_X25519_MLKEM768
+                    && key.len() == MLKEM768_ENCAPSULATION_KEY_LEN + 32
+            })
+            .and_then(|(_, key)| {
+                let (mlkem, x25519) = key.split_at(MLKEM768_ENCAPSULATION_KEY_LEN);
+                Some((mlkem, x25519.try_into().ok()?))
+            })
+    }
 }
 
 /// Asynchronously reads an initial TLS `ClientHello` from `stream`, preserving
@@ -840,6 +863,8 @@ fn parse_client_hello_handshake(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HandshakeMimic {
     pub forced_cipher_suite: Option<CipherSuite>,
+    /// Key exchange group `dest` picked for the same ClientHello.
+    pub preferred_group: Option<u16>,
     pub send_ccs: Option<bool>,
     pub encrypted_hs_record_lens: Vec<usize>,
 }
@@ -1031,7 +1056,10 @@ async fn complete_tls13_server_handshake_inner(
     let owned_ch2: Option<ParsedClientHello>;
     let client_hello: &ParsedClientHello;
     let (selected_group, server_pub_key, shared_secret) =
-        match negotiate_key_share(initial_client_hello) {
+        match negotiate_key_share(
+            initial_client_hello,
+            mimic.and_then(|m| m.preferred_group),
+        ) {
             Ok(Some(res)) => {
                 transcript.update(&initial_client_hello.handshake_bytes);
                 owned_ch2 = None;
@@ -1115,7 +1143,7 @@ async fn complete_tls13_server_handshake_inner(
             Ok(None) => {
                 let _ = write_plaintext_record(&mut stream, RECORD_ALERT, &[2, 40]).await;
                 return Err(Error::TlsHandshake(
-                    "client did not provide an X25519 or secp256r1 key_share".to_owned(),
+                    "client did not provide an X25519MLKEM768, X25519 or secp256r1 key_share".to_owned(),
                 ));
             }
             Err(err) => {
@@ -1416,6 +1444,20 @@ pub fn build_client_hello_handshake_with_sigs(
     x25519_pub: &[u8; 32],
     sigs: &[u16],
 ) -> Vec<u8> {
+    let shares = [(GROUP_X25519, x25519_pub.as_slice())];
+    build_client_hello_with_shares(random, session_id, cipher_suites, sni, alpn, &shares, sigs)
+}
+
+/// Like [`build_client_hello_handshake_with_sigs`] with explicit key shares.
+pub(crate) fn build_client_hello_with_shares(
+    random: &[u8; 32],
+    session_id: &[u8],
+    cipher_suites: &[u16],
+    sni: &str,
+    alpn: &[&str],
+    shares: &[(u16, &[u8])],
+    sigs: &[u16],
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
@@ -1461,11 +1503,14 @@ pub fn build_client_hello_handshake_with_sigs(
     exts.push(2);
     exts.extend_from_slice(&TLS_VERSION_1_3.to_be_bytes());
     exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
-    exts.extend_from_slice(&((2 + 4 + 32) as u16).to_be_bytes());
-    exts.extend_from_slice(&((4 + 32) as u16).to_be_bytes());
-    exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
-    exts.extend_from_slice(&32u16.to_be_bytes());
-    exts.extend_from_slice(x25519_pub);
+    let shares_len: usize = shares.iter().map(|(_, key)| 4 + key.len()).sum();
+    exts.extend_from_slice(&((2 + shares_len) as u16).to_be_bytes());
+    exts.extend_from_slice(&(shares_len as u16).to_be_bytes());
+    for (group, key) in shares {
+        exts.extend_from_slice(&group.to_be_bytes());
+        exts.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        exts.extend_from_slice(key);
+    }
 
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
@@ -1475,9 +1520,26 @@ pub fn build_client_hello_handshake_with_sigs(
 /// Runs a TLS 1.3 client handshake against a server (for cross-crate tests).
 #[doc(hidden)]
 pub async fn client_handshake_for_test(
-    mut stream: TcpStream,
+    stream: TcpStream,
     client_hello_handshake: &[u8],
     client_x25519_secret: &x25519_dalek::StaticSecret,
+    expected_ed25519_pub: Option<&[u8; 32]>,
+) -> Result<ClientHandshakeResult> {
+    let exchange = |group: u16, share: &[u8]| {
+        let server_pub: [u8; 32] = share.try_into().ok()?;
+        let shared = client_x25519_secret.diffie_hellman(&X25519PublicKey::from(server_pub));
+        (group == GROUP_X25519).then(|| shared.to_bytes().to_vec())
+    };
+    client_handshake_with_exchange(stream, client_hello_handshake, exchange, expected_ed25519_pub)
+        .await
+}
+
+/// [`client_handshake_for_test`] with the key exchange left to `exchange`, which turns
+/// the server's `(group, key share)` into the shared secret.
+pub(crate) async fn client_handshake_with_exchange(
+    mut stream: TcpStream,
+    client_hello_handshake: &[u8],
+    exchange: impl FnOnce(u16, &[u8]) -> Option<Vec<u8>>,
     expected_ed25519_pub: Option<&[u8; 32]>,
 ) -> Result<ClientHandshakeResult> {
     use ed25519_dalek::{Signature as Ed25519Sig, Verifier as Ed25519Verifier, VerifyingKey};
@@ -1505,21 +1567,20 @@ pub async fn client_handshake_for_test(
     let hash_alg = suite.hash_alg();
 
     let mut p = cs_off + 3 + 2;
-    let mut server_pub = None;
+    let mut server_share = None;
     while p + 4 <= sh_bytes.len() {
         let et = u16::from_be_bytes([sh_bytes[p], sh_bytes[p + 1]]);
         let el = u16::from_be_bytes([sh_bytes[p + 2], sh_bytes[p + 3]]) as usize;
         p += 4;
         if et == EXT_KEY_SHARE && el >= 36 {
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(&sh_bytes[p + 4..p + 36]);
-            server_pub = Some(pk);
+            let group = u16::from_be_bytes([sh_bytes[p], sh_bytes[p + 1]]);
+            server_share = Some((group, &sh_bytes[p + 4..p + el]));
         }
         p += el;
     }
-    let server_pub = server_pub
-        .ok_or_else(|| Error::TlsHandshake("missing ServerHello X25519 key_share".to_owned()))?;
-    let shared = client_x25519_secret.diffie_hellman(&X25519PublicKey::from(server_pub));
+    let shared = server_share
+        .and_then(|(group, share)| exchange(group, share))
+        .ok_or_else(|| Error::TlsHandshake("unusable ServerHello key_share".to_owned()))?;
 
     let mut transcript = Transcript::new(hash_alg);
     transcript.update(client_hello_handshake);
@@ -1530,7 +1591,7 @@ pub async fn client_handshake_for_test(
     let empty_hash = hash_alg.empty_hash();
     let early = hash_alg.hkdf_extract(&zeros, &zeros);
     let derived_early = hash_alg.derive_secret(&early, b"derived", &empty_hash);
-    let hs_secret = hash_alg.hkdf_extract(&derived_early, shared.as_bytes());
+    let hs_secret = hash_alg.hkdf_extract(&derived_early, &shared);
     let client_hs_secret = hash_alg.derive_secret(&hs_secret, b"c hs traffic", &sh_hash);
     let server_hs_secret = hash_alg.derive_secret(&hs_secret, b"s hs traffic", &sh_hash);
 
@@ -1689,7 +1750,10 @@ fn select_cipher_suite(
 }
 
 fn select_hrr_group(supported_groups: &[u16]) -> Option<u16> {
-    [GROUP_X25519, GROUP_SECP256R1].iter().find(|&&preferred| supported_groups.contains(&preferred)).copied()
+    [GROUP_X25519, GROUP_SECP256R1, GROUP_X25519_MLKEM768]
+        .iter()
+        .find(|&&preferred| supported_groups.contains(&preferred))
+        .copied()
 }
 
 fn build_hello_retry_request(session_id: &[u8], cipher_suite: u16, selected_group: u16) -> Vec<u8> {
@@ -1760,13 +1824,34 @@ fn emit_mimic_handshake_records(
 }
 
 /// `(group, server_key_share, shared_secret)` of a negotiated key exchange.
-type NegotiatedKeyShare = (u16, Vec<u8>, Vec<u8>);
+type NegotiatedKeyShare = (u16, Vec<u8>, Zeroizing<Vec<u8>>);
 
-fn negotiate_key_share(client_hello: &ParsedClientHello) -> Result<Option<NegotiatedKeyShare>> {
-    if let Some(res) = negotiate_key_share_for_group(client_hello, GROUP_X25519)? {
-        return Ok(Some(res));
+/// Picks `preferred` when the client sent a share for it, otherwise the first of the
+/// server's own order (hybrid post-quantum first, like Go, BoringSSL and OpenSSL).
+fn negotiate_key_share(
+    client_hello: &ParsedClientHello,
+    preferred: Option<u16>,
+) -> Result<Option<NegotiatedKeyShare>> {
+    let order = [GROUP_X25519_MLKEM768, GROUP_X25519, GROUP_SECP256R1];
+    for group in preferred.into_iter().chain(order) {
+        if let Some(res) = negotiate_key_share_for_group(client_hello, group)? {
+            return Ok(Some(res));
+        }
     }
-    negotiate_key_share_for_group(client_hello, GROUP_SECP256R1)
+    Ok(None)
+}
+
+/// Ephemeral X25519 exchange: `(server public key, shared secret)`.
+fn x25519_exchange(peer_pub: &[u8; 32]) -> Result<([u8; 32], Zeroizing<[u8; 32]>)> {
+    let secret = EphemeralSecret::random_from_rng(OsRng);
+    let server_pub = X25519PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&X25519PublicKey::from(*peer_pub));
+    if !shared.was_contributory() {
+        return Err(Error::TlsHandshake(
+            "non-contributory X25519 key_share rejected".to_owned(),
+        ));
+    }
+    Ok((server_pub, Zeroizing::new(shared.to_bytes())))
 }
 
 fn negotiate_key_share_for_group(
@@ -1779,15 +1864,32 @@ fn negotiate_key_share_for_group(
         };
         let mut peer_bytes = [0u8; 32];
         peer_bytes.copy_from_slice(peer_pub);
-        let secret = EphemeralSecret::random_from_rng(OsRng);
-        let server_pub = X25519PublicKey::from(&secret).to_bytes().to_vec();
-        let shared = secret.diffie_hellman(&X25519PublicKey::from(peer_bytes));
-        if !shared.was_contributory() {
-            return Err(Error::TlsHandshake(
-                "non-contributory X25519 key_share rejected".to_owned(),
-            ));
-        }
-        return Ok(Some((GROUP_X25519, server_pub, shared.to_bytes().to_vec())));
+        let (server_pub, shared) = x25519_exchange(&peer_bytes)?;
+        return Ok(Some((GROUP_X25519, server_pub.to_vec(), Zeroizing::new(shared.to_vec()))));
+    }
+
+    if group == GROUP_X25519_MLKEM768 {
+        let Some((mlkem_pub, peer_pub)) = client_hello.x25519_mlkem768_key_share() else {
+            return Ok(None);
+        };
+        let invalid = || Error::TlsHandshake("invalid X25519MLKEM768 key_share".to_owned());
+        let key = mlkem_pub.try_into().map_err(|_| invalid())?;
+        let encapsulation_key =
+            ml_kem::EncapsulationKey768::new(&key).map_err(|_| invalid())?;
+        let mut seed = ml_kem::B32::default();
+        getrandom::fill(&mut seed)
+            .map_err(|_| Error::TlsHandshake("random generation failed".to_owned()))?;
+        let (ciphertext, mut mlkem_shared) = encapsulation_key.encapsulate_deterministic(&seed);
+        seed.as_mut_slice().zeroize();
+        let (server_pub, x25519_shared) = x25519_exchange(peer_pub)?;
+        // ML-KEM comes first in both the share and the secret (draft-ietf-tls-ecdhe-mlkem).
+        let shared = Zeroizing::new([mlkem_shared.as_slice(), x25519_shared.as_slice()].concat());
+        mlkem_shared.as_mut_slice().zeroize();
+        return Ok(Some((
+            GROUP_X25519_MLKEM768,
+            [ciphertext.as_slice(), &server_pub].concat(),
+            shared,
+        )));
     }
 
     if group == GROUP_SECP256R1 {
@@ -1804,10 +1906,12 @@ fn negotiate_key_share_for_group(
         let server_pub = p256::EncodedPoint::from(secret.public_key())
             .as_bytes()
             .to_vec();
-        let shared = secret
-            .diffie_hellman(&peer_key)
-            .raw_secret_bytes()
-            .to_vec();
+        let shared = Zeroizing::new(
+            secret
+                .diffie_hellman(&peer_key)
+                .raw_secret_bytes()
+                .to_vec(),
+        );
         return Ok(Some((GROUP_SECP256R1, server_pub, shared)));
     }
 

@@ -250,8 +250,23 @@ pub struct XhttpServer {
 }
 
 impl XhttpServer {
-    pub fn new(config: ServerConfig) -> Result<Self> {
+    #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+    pub fn new(mut config: ServerConfig) -> Result<Self> {
         config.validate()?;
+        // Connections are served by HTTP version sniffing, so offer both by default;
+        // without ALPN, clients fall back to HTTP/1.1 and lose stream-up/stream-one.
+        #[cfg(feature = "tls")]
+        if let Some(tls) = config.tls.as_mut()
+            && tls.alpn.is_empty()
+        {
+            tls.alpn = vec!["h2".into(), "http/1.1".into()];
+        }
+        #[cfg(feature = "tls")]
+        if let Some(reality) = config.reality.as_mut()
+            && reality.alpn.is_empty()
+        {
+            reality.alpn = vec!["h2".into(), "http/1.1".into()];
+        }
         let normalized_path = config.normalized_path();
         let trusted_proxies = config
             .trusted_proxies
@@ -642,46 +657,50 @@ where
             let queue_for_drop = session.upload_queue.clone();
 
             tokio::spawn(async move {
-                let mut next_tick = if enable_keepalive {
-                    let secs = keepalive_range.rand().max(1) as u64;
-                    Some(Box::pin(tokio::time::sleep(Duration::from_secs(secs))))
-                } else {
-                    None
-                };
-
-                loop {
-                    tokio::select! {
-                        frame = body.frame() => {
-                            match frame {
-                                Some(Ok(frame)) => {
-                                    if let Ok(data) = frame.into_data()
-                                        && !data.is_empty() && stream_writer.push(Ok(data)).await.is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Some(Err(error)) => {
-                                    let _ = stream_writer.push(Err(io::Error::other(error.to_string()))).await;
-                                    break;
-                                }
-                                None => break,
-                            }
-                        }
-                        _ = async { next_tick.as_mut().expect("keepalive armed").await }, if next_tick.is_some() => {
-                            let pad_len = padding_range.rand().max(0) as usize;
-                            if pad_len > 0 {
-                                let pad = vec![b'X'; pad_len];
-                                if resp_tx.write_all(&pad).await.is_err() {
-                                    break;
-                                }
-                            }
-                            let secs = keepalive_range.rand().max(1) as u64;
-                            next_tick = Some(Box::pin(tokio::time::sleep(Duration::from_secs(secs))));
-                        }
-                        _ = stream_writer.wait_closed() => {
+                // The upload and the keep-alive padding run side by side, as in Xray-core:
+                // a client that is slow to read the response must not stall the upload,
+                // and a slow upload target must not stop the keep-alive.
+                let upload = async {
+                    loop {
+                        let frame = tokio::select! {
+                            frame = body.frame() => frame,
+                            () = stream_writer.wait_closed() => break,
+                        };
+                        let chunk = match frame {
+                            Some(Ok(frame)) => match frame.into_data() {
+                                Ok(data) if !data.is_empty() => Ok(data),
+                                _ => continue,
+                            },
+                            Some(Err(error)) => Err(io::Error::other(error.to_string())),
+                            None => break,
+                        };
+                        let failed = chunk.is_err();
+                        let pushed = tokio::select! {
+                            res = stream_writer.push(chunk) => res.is_ok(),
+                            () = stream_writer.wait_closed() => false,
+                        };
+                        if failed || !pushed {
                             break;
                         }
                     }
+                };
+                let keepalive = async {
+                    if !enable_keepalive {
+                        return std::future::pending::<()>().await;
+                    }
+                    loop {
+                        let secs = keepalive_range.rand().max(1) as u64;
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                        let pad_len = padding_range.rand().max(0) as usize;
+                        if pad_len > 0 && resp_tx.write_all(&vec![b'X'; pad_len]).await.is_err() {
+                            // The response is gone; keep uploading until the body ends.
+                            return std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = upload => {}
+                    () = keepalive => {}
                 }
                 let _ = resp_tx.shutdown().await;
             });

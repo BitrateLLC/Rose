@@ -97,3 +97,22 @@ async fn roundtrips_socks5_destinations() {
         Err(Error::InvalidDomain)
     ));
 }
+
+#[test]
+fn numeric_hosts_resolve_like_getaddrinfo() {
+    let v4 = |s: &str| numeric_host_ip(s).map(|ip| ip.to_string());
+    assert_eq!(v4("127.0.0.1").as_deref(), Some("127.0.0.1"));
+    assert_eq!(v4("127.1").as_deref(), Some("127.0.0.1"));
+    assert_eq!(v4("2130706433").as_deref(), Some("127.0.0.1"));
+    assert_eq!(v4("0x7f000001").as_deref(), Some("127.0.0.1"));
+    assert_eq!(v4("0177.0.0.1").as_deref(), Some("127.0.0.1"));
+    assert_eq!(v4("0x7f.1").as_deref(), Some("127.0.0.1"));
+    assert_eq!(v4("10.1.2").as_deref(), Some("10.1.0.2"));
+    assert_eq!(v4("[::1]").as_deref(), Some("::1"));
+    assert_eq!(v4("::1%lo").as_deref(), Some("::1"));
+    assert_eq!(v4("fe80::1%eth0").as_deref(), Some("fe80::1"));
+
+    for name in ["example.com", "1.2.3.4.5", "256.0.0.1", "08.0.0.1", "1..2", "", "1.2.3.", "::1%", "4294967296"] {
+        assert_eq!(numeric_host_ip(name), None, "{name}");
+    }
+}

@@ -620,6 +620,47 @@ async fn router_dialer_dns_aware_acl_blocks_localhost_bypass() {
 }
 
 #[tokio::test]
+async fn as_is_routing_sees_numeric_hosts_as_their_ip() {
+    use rose_runtime::DomainStrategy;
+    let ctx = SessionContext::default();
+    let router = RouterDialer::default()
+        .with_domain_strategy(DomainStrategy::AsIs)
+        .reject(CidrRule::parse("127.0.0.0/8").unwrap())
+        .reject(CidrRule::parse("::1/128").unwrap());
+    // getaddrinfo reads all of these as loopback addresses.
+    for host in ["127.1", "2130706433", "0x7f000001", "0177.0.0.1", "::1%lo"] {
+        let endpoint = Endpoint::new(host, 9);
+        assert!(
+            matches!(
+                router.connect_tcp(&ctx, &endpoint).await,
+                Err(rose_core::Error::PolicyDenied(_))
+            ),
+            "{host}"
+        );
+        assert!(
+            matches!(
+                router.resolve_udp(&ctx, &endpoint).await,
+                Err(rose_core::Error::PolicyDenied(_))
+            ),
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_port_rule_does_not_reach_a_rejected_literal_ip() {
+    let ctx = SessionContext::default();
+    let direct: Arc<dyn Dialer> = Arc::new(DefaultDialer::new(None));
+    let router = RouterDialer::new(Arc::clone(&direct))
+        .route(PortRule::exact(9), direct)
+        .reject(CidrRule::parse("127.0.0.0/8").unwrap());
+    assert!(matches!(
+        router.connect_tcp(&ctx, &Endpoint::new("127.0.0.1", 9)).await,
+        Err(rose_core::Error::PolicyDenied(_))
+    ));
+}
+
+#[tokio::test]
 async fn tcp_transport_parses_proxy_protocol_v1_and_v2() {
     struct PeerEchoProtocol;
     impl StreamProtocol for PeerEchoProtocol {

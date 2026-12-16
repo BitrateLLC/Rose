@@ -122,3 +122,37 @@ fn replay_window_prevents_wraparound_replay_at_2049() {
     // Counter 1 is outside 2048-bit window (2049 - 1 = 2048 >= 2048) and MUST be rejected.
     assert!(!win.check(1));
 }
+
+#[test]
+fn route_peer_prefers_the_longest_allowed_ips_prefix() {
+    let peer = |key: u8, prefixes: &[(&str, u8)]| {
+        let allowed = prefixes
+            .iter()
+            .map(|(ip, len)| IpPrefix::new(ip.parse().unwrap(), *len).unwrap())
+            .collect();
+        (
+            [key; 32],
+            PeerRuntime {
+                config: PeerConfig::new(format!("p{key}"), [key; 32], allowed),
+                precomputed_dh_ss: [0; 32],
+                last_timestamp: None,
+                endpoint: None,
+                current_index: None,
+                previous_index: None,
+                next_index: None,
+                needs_keepalive_since: None,
+            },
+        )
+    };
+    let peers: HashMap<[u8; 32], PeerRuntime> = [
+        peer(1, &[("10.0.0.0", 24)]),
+        peer(2, &[("10.0.0.2", 32)]),
+    ]
+    .into_iter()
+    .collect();
+    let route = |ip: &str| route_peer(&peers, ip.parse().unwrap());
+    // Peer 1 may not send as 10.0.0.2: that address routes to peer 2.
+    assert_eq!(route("10.0.0.2"), Some([2; 32]));
+    assert_eq!(route("10.0.0.3"), Some([1; 32]));
+    assert_eq!(route("10.0.1.1"), None);
+}

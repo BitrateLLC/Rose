@@ -121,3 +121,25 @@ async fn response_authenticated_length_is_keyed_by_request_body_key() {
         assert_eq!(wire.len(), body_end + eof_len_block.len() + 16, "{sec:?}: EOF tag missing");
     }
 }
+
+#[test]
+fn aead_body_is_chunked_without_the_chunk_stream_option() {
+    assert!(body_is_chunked(Security::Aes128Gcm, 0));
+    assert!(body_is_chunked(Security::ChaCha20Poly1305, 0));
+    assert!(!body_is_chunked(Security::None, 0));
+    assert!(body_is_chunked(Security::None, OPTION_CHUNK_STREAM));
+    assert!(!body_is_chunked(Security::Zero, OPTION_CHUNK_STREAM));
+}
+
+#[test]
+fn global_padding_without_a_shake_stream_is_rejected() {
+    let key = [0u8; 16];
+    assert!(ChunkReader::new(
+        tokio::io::empty(),
+        Security::Aes128Gcm,
+        OPTION_CHUNK_STREAM | OPTION_GLOBAL_PADDING,
+        &key,
+        [0u8; 16],
+    )
+    .is_err());
+}

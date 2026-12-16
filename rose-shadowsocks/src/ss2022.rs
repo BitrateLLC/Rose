@@ -297,6 +297,44 @@ impl<W: AsyncWrite + Unpin> Ss2022StreamWriter<W> {
         }
     }
 
+    /// Queues the server salt, the fixed response header and the sealed first payload,
+    /// and switches to the session cipher for the chunks that follow.
+    fn queue_response_header(&mut self, first_payload: &[u8]) -> io::Result<()> {
+        let mut server_salt = vec![0u8; self.method.salt_len()];
+        getrandom::fill(&mut server_salt)
+            .map_err(|_| io::Error::other("random generation failed"))?;
+        let subkey =
+            derive_ss2022_session_subkey(&self.session_psk, &server_salt, self.method.key_len());
+        let cipher = AeadCipher::new(self.method, &subkey)
+            .map_err(|_| io::Error::other("SS-2022 cipher init failed"))?;
+
+        // Fixed response header: type(1) + timestamp(8) + client_salt + initial_len(2)
+        let mut fixed = Vec::with_capacity(1 + 8 + self.client_salt.len() + 2 + AEAD_TAG_LEN);
+        fixed.push(HEADER_TYPE_SERVER);
+        fixed.extend_from_slice(&now_unix_secs().to_be_bytes());
+        fixed.extend_from_slice(&self.client_salt);
+        fixed.extend_from_slice(&(first_payload.len() as u16).to_be_bytes());
+        cipher
+            .encrypt_in_place(&self.nonce, &mut fixed)
+            .map_err(|_| io::Error::other("SS-2022 response header encrypt failed"))?;
+        increment_nonce_le(&mut self.nonce);
+
+        self.pending.extend_from_slice(&server_salt);
+        self.pending.extend_from_slice(&fixed);
+        // A zero-length payload has no chunk of its own: Xray-core and sing-box go
+        // straight on to the next length chunk, so a lone tag here would be read as one.
+        if !first_payload.is_empty() {
+            let mut sealed_payload = first_payload.to_vec();
+            cipher
+                .encrypt_in_place(&self.nonce, &mut sealed_payload)
+                .map_err(|_| io::Error::other("SS-2022 initial payload encrypt failed"))?;
+            increment_nonce_le(&mut self.nonce);
+            self.pending.extend_from_slice(&sealed_payload);
+        }
+        self.cipher = Some(cipher);
+        Ok(())
+    }
+
     fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.pending_pos < self.pending.len() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_pos..]) {
@@ -346,35 +384,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
             this.pending.extend_from_slice(&len_buf);
             this.pending.extend_from_slice(&body_buf);
         } else {
-            let mut server_salt = vec![0u8; this.method.salt_len()];
-            getrandom::fill(&mut server_salt)
-                .map_err(|_| io::Error::other("random generation failed"))?;
-            let subkey =
-                derive_ss2022_session_subkey(&this.session_psk, &server_salt, this.method.key_len());
-            let cipher = AeadCipher::new(this.method, &subkey)
-                .map_err(|_| io::Error::other("SS-2022 cipher init failed"))?;
-
-            // Fixed response header: type(1) + timestamp(8) + client_salt + initial_len(2)
-            let mut fixed = Vec::with_capacity(1 + 8 + this.client_salt.len() + 2 + AEAD_TAG_LEN);
-            fixed.push(HEADER_TYPE_SERVER);
-            fixed.extend_from_slice(&now_unix_secs().to_be_bytes());
-            fixed.extend_from_slice(&this.client_salt);
-            fixed.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-            cipher
-                .encrypt_in_place(&this.nonce, &mut fixed)
-                .map_err(|_| io::Error::other("SS-2022 response header encrypt failed"))?;
-            increment_nonce_le(&mut this.nonce);
-
-            let mut first_payload = chunk.to_vec();
-            cipher
-                .encrypt_in_place(&this.nonce, &mut first_payload)
-                .map_err(|_| io::Error::other("SS-2022 initial payload encrypt failed"))?;
-            increment_nonce_le(&mut this.nonce);
-
-            this.pending.extend_from_slice(&server_salt);
-            this.pending.extend_from_slice(&fixed);
-            this.pending.extend_from_slice(&first_payload);
-            this.cipher = Some(cipher);
+            this.queue_response_header(chunk)?;
         }
 
         let _ = this.poll_drain_pending(cx)?;
@@ -391,6 +401,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // A target that closed without sending anything still owes the client its
+        // response header (with an empty initial payload), as Xray-core sends on Close.
+        if this.cipher.is_none() {
+            this.queue_response_header(&[])?;
+        }
         if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
@@ -617,3 +632,7 @@ impl Ss2022UdpSessionState {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/ss2022.rs"]
+mod tests;

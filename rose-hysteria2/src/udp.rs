@@ -611,7 +611,11 @@ impl UdpState {
                 last_active_ms.store(state.elapsed_ms(), Ordering::Relaxed);
                 rose_core::wait_udp_rate_limit(dialer.record_udp(&ctx, 0, n as u64)).await;
                 let addr_str = normalize_addr(src_addr).to_string();
-                let packet_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+                // Official clients treat packet id 0 as "no packet yet"; skip it on wrap.
+                let mut packet_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+                if packet_id == 0 {
+                    packet_id = state.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+                }
                 state.send_fragmented_reply(&conn, session_id, packet_id, &addr_str, &buf[..n]);
             }
             state.remove_session_if_gen(session_id, generation);

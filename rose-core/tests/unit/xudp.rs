@@ -448,3 +448,105 @@ async fn keep_after_target_close_does_not_send_second_end() {
     }
     relay.abort();
 }
+
+/// Resolves every name to loopback, but slower than the UDP grace period.
+struct SlowDnsDialer;
+
+impl Dialer for SlowDnsDialer {
+    fn connect_tcp<'a>(
+        &'a self,
+        _context: &'a SessionContext,
+        _destination: &'a crate::Endpoint,
+    ) -> crate::BoxFuture<'a, crate::Result<tokio::net::TcpStream>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn resolve_udp<'a>(
+        &'a self,
+        _context: &'a SessionContext,
+        destination: &'a crate::Endpoint,
+    ) -> crate::BoxFuture<'a, crate::Result<Vec<SocketAddr>>> {
+        Box::pin(async move {
+            tokio::time::sleep(crate::udp::UDP_DOWNLINK_GRACE + Duration::from_millis(300)).await;
+            Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, destination.port))])
+        })
+    }
+}
+
+/// Sends `frame`, half-closes, and collects everything the relay still answers.
+async fn frames_after_half_close(dialer: impl Dialer + 'static, frame: Frame) -> Vec<Frame> {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    tokio::spawn(async move {
+        let ctx = SessionContext::default();
+        relay_mux(&ctx, &dialer, server_r, server_w, MuxOptions::default()).await
+    });
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    write_frame(&mut client_w, &frame).await.unwrap();
+    client_w.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut frames = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut client_r).await {
+            frames.push(frame);
+        }
+        frames
+    })
+    .await
+    .expect("the relay never ended")
+}
+
+/// A datagram still waiting for DNS when the client half-closes is sent, not dropped.
+#[tokio::test]
+async fn half_close_keeps_datagrams_waiting_for_dns() {
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (n, from) = echo.recv_from(&mut buf).await.unwrap();
+        echo.send_to(&buf[..n], from).await.unwrap();
+    });
+    let mut frame = udp_new(1, [0; GLOBAL_ID_LEN], port, b"query");
+    frame.destination = Some(Destination::domain("slow.example", port));
+
+    let frames = frames_after_half_close(SlowDnsDialer, frame).await;
+    assert!(frames.iter().any(|f| f.payload == b"query"), "{frames:?}");
+}
+
+/// A target that answers only once it has seen the end of the upload still gets its
+/// reply through.
+#[tokio::test]
+async fn half_close_waits_for_the_tcp_reply() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        sock.read_to_end(&mut request).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sock.write_all(&request).await.unwrap();
+    });
+
+    let dialer = crate::DefaultDialer::new(None);
+    let frames = frames_after_half_close(dialer, tcp_new(1, port, b"upload")).await;
+    assert!(frames.iter().any(|f| f.payload == b"upload"), "{frames:?}");
+    assert_eq!(frames.last().map(|f| f.status), Some(SessionStatus::End));
+}
+
+/// Released and idle flows are freed by the sweep task, with no further XUDP traffic.
+#[tokio::test(start_paused = true)]
+async fn registry_frees_flows_without_new_traffic() {
+    let registry = XudpRegistry::new();
+    let (out_tx, _out_rx) = mpsc::channel(1);
+    let (released, idle) = ([1u8; GLOBAL_ID_LEN], [2u8; GLOBAL_ID_LEN]);
+    for gid in [released, idle] {
+        registry.get_or_bind(None, gid, false, 1, 1, &out_tx).await.unwrap();
+    }
+    registry.release_binding(&None, released, 1, None);
+
+    tokio::time::sleep(GLOBAL_UDP_IDLE_TTL + UDP_SWEEP_INTERVAL * 2).await;
+    assert_eq!(binding_active(&registry, released), None, "released flow still open");
+    assert_eq!(binding_active(&registry, idle), Some(true));
+
+    tokio::time::sleep(crate::udp::UDP_SESSION_IDLE_TIMEOUT).await;
+    assert_eq!(binding_active(&registry, idle), None, "idle flow still open");
+}

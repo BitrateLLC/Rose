@@ -293,3 +293,89 @@ async fn large_data_frame_yields_partial_capsules_without_waiting_for_chunk() {
     assert_eq!(got, capsule);
     assert_eq!(data_left, 65_536 - 20);
 }
+
+/// RFC 9114 §4.1.2 / RFC 9297 §3.3: malformed requests are reset with H3_MESSAGE_ERROR,
+/// never ended with a clean FIN, whichever way they are malformed.
+#[tokio::test]
+async fn malformed_requests_are_reset() {
+    let ed_key = ed25519_dalek::SigningKey::from_bytes(&[0xa5; 32]);
+    let tls = TlsConfig {
+        certificate_chain: vec![rose_core::tls::build_test_ed25519_cert(&ed_key)],
+        signing_key: crate::ServerSigningKey::Ed25519(ed_key),
+        alpn: vec!["h3".into()],
+        server_names: vec!["localhost".into()],
+    };
+    let cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), tls)
+        .with_users(vec![MasqueUser::new("bob", "masquepass")]);
+    let server = MasqueServer::new(cfg).unwrap();
+    let (endpoint, local_addr) = server.bind_endpoint().unwrap();
+    tokio::spawn(async move {
+        let _ = server.run_endpoint(endpoint).await;
+    });
+
+    let cli_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_sock.set_nonblocking(true).unwrap();
+    let mut cli_ep = quinn::Endpoint::new(
+        quic::build_endpoint_config(),
+        None,
+        cli_sock,
+        quinn::default_runtime().unwrap(),
+    )
+    .unwrap();
+    cli_ep.set_default_client_config(
+        quic::build_insecure_client_config_for_test(&["h3"], quinn::TransportConfig::default())
+            .unwrap(),
+    );
+    let conn = cli_ep.connect(local_addr, "localhost").unwrap().await.unwrap();
+    let mut ctrl = conn.open_uni().await.unwrap();
+    ctrl.write_all(&encode_server_settings_stream()).await.unwrap();
+
+    let auth = format!("Basic {}", Base64::encode_string(b"bob:masquepass"));
+    let connect_udp = encode_request_headers(&[
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":authority", "localhost"),
+        (":path", "/.well-known/masque/udp/127.0.0.1/9/"),
+        ("capsule-protocol", "?1"),
+        ("proxy-authorization", &auth),
+    ]);
+    // A DATAGRAM capsule (type 0) announcing 10 bytes of which only 3 arrive.
+    let half_capsule = encode_h3_frame(FRAME_DATA, &[0x00, 0x0a, 0x00, b'h', b'i']).unwrap();
+    // An ADDRESS_REQUEST capsule (type 2) without the address it must carry. The client
+    // then stays silent with the stream open, and must still be told to stop sending.
+    let bad_capsule = encode_h3_frame(FRAME_DATA, &[0x02, 0x00]).unwrap();
+    let bad_qpack = encode_h3_frame(FRAME_HEADERS, &[0xff, 0xff, 0xff]).unwrap();
+    let cases = [
+        ("undecodable headers", bad_qpack, false, H3_MESSAGE_ERROR),
+        ("invalid capsule", [&connect_udp[..], &bad_capsule].concat(), false, H3_MESSAGE_ERROR),
+        ("end inside the headers", vec![0x01, 0x20, 0x00], true, H3_REQUEST_INCOMPLETE),
+        ("end inside a capsule", [&connect_udp[..], &half_capsule].concat(), true, H3_MESSAGE_ERROR),
+        ("end inside a frame", [&connect_udp[..], &[0x00, 0x20, 0x00]].concat(), true, H3_MESSAGE_ERROR),
+        ("end inside a frame type", [&connect_udp[..], &[0x40]].concat(), true, H3_MESSAGE_ERROR),
+    ];
+    for (name, request, finish, code) in cases {
+        let code = quinn::VarInt::from_u32(code);
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&request).await.unwrap();
+        if finish {
+            send.finish().unwrap();
+        }
+        let response = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(4096))
+            .await
+            .expect(name);
+        assert!(
+            matches!(
+                &response,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(got))) if *got == code
+            ),
+            "{name}: {response:?}"
+        );
+        if !finish {
+            let stopped = tokio::time::timeout(Duration::from_secs(5), send.stopped())
+                .await
+                .expect(name);
+            assert_eq!(stopped.unwrap(), Some(code), "{name}");
+        }
+    }
+}

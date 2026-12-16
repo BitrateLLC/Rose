@@ -7,7 +7,8 @@ use crate::protocol::{
 use crate::{Error, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use rose_core::address::read_socks5_destination;
-use rose_core::{with_optional_timeout, Dialer, Endpoint, SessionContext};
+use rose_core::udp::PacketWriter;
+use rose_core::{with_optional_timeout, Address, Dialer, Endpoint, SessionContext};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -20,7 +21,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch, Notify};
 
 const STREAM_CHANNEL_CAPACITY: usize = 128;
-const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a stream's full queue may hold up the session without the destination taking
+/// a single frame. AnyTLS has no per-stream flow control and sing-anytls blocks without
+/// limit; its clients run one stream at a time per session, so waiting delays nobody else
+/// until a client closes the stalled stream and reuses the session.
+pub(crate) const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTBOUND_DATA_CAPACITY: usize = 256;
 const OUTBOUND_CTRL_CAPACITY: usize = 128;
 const DOWNLOAD_CHUNK_SIZE: usize = 16 * 1024;
@@ -35,6 +40,8 @@ pub(crate) struct SessionConfig<D> {
     pub padding_scheme: PaddingScheme,
     pub dial_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
+    /// See [`STREAM_STALL_TIMEOUT`].
+    pub stall_timeout: Duration,
     pub max_streams: usize,
 }
 
@@ -400,10 +407,9 @@ where
                 });
             }
             CMD_PSH => {
-                // Fast-path non-blocking send; on channel full, apply bounded backpressure
-                // so slow destinations never trigger silent truncation + clean EOF. If the
-                // destination remains wedged past the backpressure timeout, explicitly abort
-                // the stream instead of sending a clean TCP FIN.
+                // Fast-path non-blocking send; on channel full, stop reading so a slow
+                // destination slows the client down. If it takes nothing at all for the
+                // stall timeout, abort the stream instead of sending a clean TCP FIN.
                 if let Some(entry) = streams.get_mut(&frame.stream_id)
                     && let Some(tx) = entry.tx.clone()
                 {
@@ -413,14 +419,10 @@ where
                             entry.tx = None;
                         }
                         Err(mpsc::error::TrySendError::Full(data)) => {
-                            let bp_timeout = config
-                                .dial_timeout
-                                .unwrap_or(STREAM_BACKPRESSURE_TIMEOUT)
-                                .min(STREAM_BACKPRESSURE_TIMEOUT);
                             let wait_res = tokio::select! {
                                 biased;
                                 _ = ctrl_tx.closed() => break,
-                                res = tokio::time::timeout(bp_timeout, tx.send(data)) => res,
+                                res = tokio::time::timeout(config.stall_timeout, tx.send(data)) => res,
                             };
                             match wait_res {
                                 Ok(Ok(())) => {}
@@ -525,6 +527,33 @@ async fn handle_stream<D: Dialer>(
         peer: Some(peer_addr),
         user: user_name,
     };
+    // AnyTLS has no UDP of its own: sing-box, mihomo and anytls-go clients send UDP
+    // as UDP-over-TCP streams to a magic host.
+    if let Address::Domain(host) = &dest.address
+        && let Some(version) = rose_core::uot::version_for(host)
+    {
+        if send_synack
+            && ctrl_tx
+                .send(Frame::new(CMD_SYNACK, stream_id, Bytes::new()))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        let writer = FramePacketWriter {
+            stream_id,
+            data_tx: data_tx.clone(),
+        };
+        tokio::select! {
+            _ = rose_core::uot::serve(version, stream_reader, writer, &ctx, &*dialer) => {}
+            () = stop.notified() => {}
+            _ = closed_rx.changed() => return,
+        }
+        let _ = data_tx
+            .send(Frame::new(CMD_FIN, stream_id, Bytes::new()))
+            .await;
+        return;
+    }
     let endpoint = Endpoint::new(dest.address.to_string(), dest.port);
     let remote = tokio::select! {
         res = with_optional_timeout(dial_timeout, dialer.connect_tcp_metered(&ctx, &endpoint)) => match res {
@@ -624,6 +653,24 @@ async fn handle_stream<D: Dialer>(
     }
 }
 
+/// Sends framed UDP-over-TCP replies to the client as stream data.
+struct FramePacketWriter {
+    stream_id: u32,
+    data_tx: mpsc::Sender<Frame>,
+}
+
+impl PacketWriter for FramePacketWriter {
+    async fn write_packet(&mut self, packet: &[u8]) -> rose_core::Result<()> {
+        for chunk in packet.chunks(DOWNLOAD_CHUNK_SIZE) {
+            self.data_tx
+                .send(Frame::new(CMD_PSH, self.stream_id, Bytes::copy_from_slice(chunk)))
+                .await
+                .map_err(|_| rose_core::Error::Io(io::Error::from(io::ErrorKind::BrokenPipe)))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod idle_tests {
     use super::*;
@@ -653,6 +700,7 @@ mod idle_tests {
             padding_scheme: PaddingScheme::default(),
             dial_timeout: Some(Duration::from_secs(2)),
             idle_timeout: Some(Duration::from_millis(300)),
+            stall_timeout: Duration::from_secs(1),
             max_streams: 8,
         };
         let session = tokio::spawn(run_session(server_r, server_w, config));
@@ -704,6 +752,7 @@ mod idle_tests {
             padding_scheme: PaddingScheme::default(),
             dial_timeout: None,
             idle_timeout: Some(Duration::from_millis(200)),
+            stall_timeout: Duration::from_secs(1),
             max_streams: 8,
         };
         let res = tokio::time::timeout(
@@ -739,6 +788,7 @@ mod idle_tests {
             padding_scheme: PaddingScheme::default(),
             dial_timeout: Some(Duration::from_secs(30)),
             idle_timeout: None,
+            stall_timeout: Duration::from_secs(1),
             max_streams: 8,
         };
         let _session = tokio::spawn(run_session(server_r, server_w, config));
@@ -765,6 +815,57 @@ mod idle_tests {
         assert_eq!(got_fin, Ok(true), "client never learned the stream was aborted");
     }
 
+    /// A destination that pauses for longer than the old two-second limit slows the upload
+    /// down; it must not cost the client its stream.
+    #[tokio::test]
+    async fn paused_destination_keeps_its_stream() {
+        const FRAMES: usize = 400;
+        const CHUNK: usize = 60 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0;
+            while total < FRAMES * CHUNK {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
+            }
+            total
+        });
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server);
+        let config = SessionConfig {
+            dialer: Arc::new(DefaultDialer::new(None)),
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            user_name: None,
+            padding_scheme: PaddingScheme::default(),
+            dial_timeout: Some(Duration::from_secs(5)),
+            idle_timeout: None,
+            stall_timeout: STREAM_STALL_TIMEOUT,
+            max_streams: 8,
+        };
+        let _session = tokio::spawn(run_session(server_r, server_w, config));
+        let (_client_r, mut client_w) = tokio::io::split(client);
+
+        let mut addr = vec![0x01, 127, 0, 0, 1];
+        addr.extend_from_slice(&port.to_be_bytes());
+        let mut wire = BytesMut::new();
+        encode_frame_into(&Frame::new(CMD_SYN, 1, Bytes::from(addr)), &mut wire).unwrap();
+        let chunk = Bytes::from(vec![0u8; CHUNK]);
+        for _ in 0..FRAMES {
+            encode_frame_into(&Frame::new(CMD_PSH, 1, chunk.clone()), &mut wire).unwrap();
+        }
+        client_w.write_all(&wire).await.unwrap();
+
+        let total = tokio::time::timeout(Duration::from_secs(30), target).await.unwrap();
+        assert_eq!(total.unwrap(), FRAMES * CHUNK);
+    }
+
     /// Client CMD_FIN is a full close (sing-anytls `closeLocally`): the server must stop
     /// relaying the destination's data for that stream.
     #[tokio::test]
@@ -787,6 +888,7 @@ mod idle_tests {
             padding_scheme: PaddingScheme::default(),
             dial_timeout: Some(Duration::from_secs(2)),
             idle_timeout: None,
+            stall_timeout: Duration::from_secs(1),
             max_streams: 8,
         };
         let _session = tokio::spawn(run_session(server_r, server_w, config));

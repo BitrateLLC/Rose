@@ -102,6 +102,9 @@ where
         let mut srtt: u64 = 0;
         let mut rtt_var: u64 = 0;
         let mut rto: u32 = 100;
+        // When our own RTT samples last set `rto`; the peer's value only counts after 3s
+        // without one, as in Xray-core.
+        let mut rto_sampled_at: Option<Instant> = None;
         let min_rto: u64 = (params.tti.as_millis() as u64).clamp(20, MAX_RTT_SAMPLE_MS);
 
         // Receiving state (decoupled from app_in_tx via ready_queue so the event loop NEVER deadlocks)
@@ -173,11 +176,14 @@ where
                 drop(app_in_tx);
                 break;
             }
-            // Deferred OPT_CLOSE: only notify peer after all queued outbound Data has been ACKed
+            // Deferred close: only notify peer after all queued outbound Data has been ACKed.
+            // Xray-core has no half-close: OPT_CLOSE alone parks it in StatePeerClosed,
+            // where its reader never sees EOF, so send Terminate as Xray does once its
+            // own send queue is empty.
             if local_closed && !close_sent && snd_queue.is_empty() {
                 close_sent = true;
                 pkt_buf.clear();
-                Segment::Ping {
+                Segment::Terminate {
                     conv,
                     opt: OPT_CLOSE,
                     sending_next: snd_una,
@@ -277,13 +283,19 @@ where
                                     max_rcv_bytes,
                                 );
                                 let offset = number.wrapping_sub(rcv_nxt);
-                                if offset < cur_wnd {
+                                // Out-of-order segments can fill the byte budget while
+                                // nothing is ready for the application to free it. The
+                                // missing head segment is then always taken (at most one
+                                // segment over budget), or the stream would stall for good.
+                                let unblocks_head = offset == 0 && ready_queue.is_empty();
+                                if offset < cur_wnd || unblocks_head {
                                     let accepted = match rcv_buf.entry(number) {
                                         std::collections::btree_map::Entry::Occupied(_) => true,
                                         std::collections::btree_map::Entry::Vacant(slot) => {
                                             // Only store after the byte-budget check.
-                                            if rcv_buffered_bytes.saturating_add(payload.len())
-                                                <= max_rcv_bytes
+                                            if unblocks_head
+                                                || rcv_buffered_bytes.saturating_add(payload.len())
+                                                    <= max_rcv_bytes
                                             {
                                                 rcv_buffered_bytes += payload.len();
                                                 slot.insert(payload);
@@ -348,6 +360,7 @@ where
                                         }
                                         let base = srtt + (4 * rtt_var).max(min_rto);
                                         rto = ((base.clamp(min_rto, MAX_RTT_SAMPLE_MS) * 5) / 4) as u32;
+                                        rto_sampled_at = Some(Instant::now());
                                     }
                                 }
                                 clear_acked_below(&mut snd_queue, receiving_next);
@@ -389,7 +402,11 @@ where
                                 }
                                 clear_acked_below(&mut snd_queue, receiving_next);
                                 snd_una = snd_queue.front().map_or(snd_nxt, |s| s.number);
-                                if peer_rto > 0 && (peer_rto as u64) < MAX_RTT_SAMPLE_MS {
+                                if peer_rto > 0
+                                    && (peer_rto as u64) < MAX_RTT_SAMPLE_MS
+                                    && rto_sampled_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                                {
                                     rto = peer_rto.max(min_rto as u32);
                                 }
                                 // Reply with current receive window ACK so Zero-Window Probes always recover!
@@ -640,19 +657,28 @@ where
 
                     if now.saturating_duration_since(last_ping) >= Duration::from_secs(5) {
                         last_ping = now;
-                        let opt_close = local_closed && snd_queue.is_empty();
-                        if opt_close {
-                            close_sent = true;
-                        }
                         pkt_buf.clear();
-                        Segment::Ping {
-                            conv,
-                            opt: if opt_close { OPT_CLOSE } else { 0 },
-                            sending_next: snd_una,
-                            receiving_next: rcv_nxt,
-                            peer_rto: rto,
+                        if local_closed && snd_queue.is_empty() {
+                            // Repeat Terminate in case the first one was lost.
+                            close_sent = true;
+                            Segment::Terminate {
+                                conv,
+                                opt: OPT_CLOSE,
+                                sending_next: snd_una,
+                                receiving_next: rcv_nxt,
+                                peer_rto: rto,
+                            }
+                            .encode(&mut pkt_buf);
+                        } else {
+                            Segment::Ping {
+                                conv,
+                                opt: 0,
+                                sending_next: snd_una,
+                                receiving_next: rcv_nxt,
+                                peer_rto: rto,
+                            }
+                            .encode(&mut pkt_buf);
                         }
-                        .encode(&mut pkt_buf);
                         send_packet(peer, pkt_buf.clone()).await;
                     }
                 }

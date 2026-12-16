@@ -147,6 +147,18 @@ impl LengthAead {
     }
 }
 
+/// Whether the body is framed as chunks. AEAD security always is: Xray-core reads
+/// AES-128-GCM and ChaCha20-Poly1305 bodies as authenticated chunks whether or not
+/// the deprecated ChunkStream option is set, and a body that claims AEAD must never
+/// be relayed as plaintext. `none` follows the option; `zero` is never chunked.
+fn body_is_chunked(security: Security, options: u8) -> bool {
+    match security {
+        Security::Aes128Gcm | Security::ChaCha20Poly1305 => true,
+        Security::None => (options & OPTION_CHUNK_STREAM) != 0,
+        Security::Zero => false,
+    }
+}
+
 impl SizeCodec {
     /// `length_key` / `length_iv` key the authenticated-length AEAD. Per Xray-core both
     /// directions derive it from the REQUEST body key/IV; `shake_iv` (masking / padding)
@@ -162,6 +174,14 @@ impl SizeCodec {
         // Xray uses a plain ChunkStream (no padding) for `none`; clients never pair
         // GlobalPadding with it, and honoring it would desynchronize the SHAKE stream.
         let global_padding = is_aead && (options & OPTION_GLOBAL_PADDING) != 0;
+        // Padding lengths come from a SHAKE stream. With neither masking nor an
+        // authenticated length there is none, and ignoring the padding would desync
+        // the stream; reject it as Xray-core does.
+        if global_padding
+            && (options & (OPTION_CHUNK_MASKING | OPTION_AUTHENTICATED_LENGTH)) == 0
+        {
+            return Err(Error::InvalidHeader);
+        }
 
         if is_aead && (options & OPTION_AUTHENTICATED_LENGTH) != 0 {
             let auth_len_key = kdf16(length_key, &[KDF_SALT_AUTH_LEN]);
@@ -331,7 +351,7 @@ impl<R: AsyncRead + Unpin> ChunkReader<R> {
         length_key: &[u8; 16],
         length_iv: [u8; 16],
     ) -> Result<Self> {
-        let chunked = security != Security::Zero && (options & OPTION_CHUNK_STREAM) != 0;
+        let chunked = body_is_chunked(security, options);
         let size_codec = if chunked {
             SizeCodec::new(security, options, length_key, length_iv, body_iv)?
         } else {
@@ -604,7 +624,7 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         resp_iv: [u8; 16],
         (req_key, req_iv): (&[u8; 16], [u8; 16]),
     ) -> Result<Self> {
-        let chunked = security != Security::Zero && (options & OPTION_CHUNK_STREAM) != 0;
+        let chunked = body_is_chunked(security, options);
         let size_codec = if chunked {
             SizeCodec::new(security, options, req_key, req_iv, resp_iv)?
         } else {

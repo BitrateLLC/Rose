@@ -546,3 +546,16 @@ async fn hysteria2_cold_start_domain_burst_coalesces_single_flight() {
     echo_task.abort();
     srv_task.abort();
 }
+
+#[test]
+fn brutal_follows_the_client_rate_up_to_the_server_limit() {
+    const MBPS: u64 = 125_000;
+    // The client did not state its bandwidth: BBR.
+    assert_eq!(brutal_send_bps(0, 0), None);
+    assert_eq!(brutal_send_bps(100 * MBPS, 0), None);
+    assert_eq!(brutal_send_bps(0, 50 * MBPS), Some(50 * MBPS));
+    assert_eq!(brutal_send_bps(100 * MBPS, 50 * MBPS), Some(50 * MBPS));
+    assert_eq!(brutal_send_bps(20 * MBPS, 50 * MBPS), Some(20 * MBPS));
+    // An absurd announcement still paces at a sane rate.
+    assert_eq!(brutal_send_bps(0, u64::MAX), Some(rose_core::quic::MAX_BRUTAL_BPS));
+}

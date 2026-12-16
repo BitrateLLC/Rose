@@ -70,8 +70,43 @@ pub async fn relay<R, W>(
     max_packet: usize,
     context: &SessionContext,
     dialer: &dyn Dialer,
+    reader: R,
+    writer: W,
+) -> Result<()>
+where
+    R: PacketReader,
+    W: PacketWriter,
+{
+    relay_with(
+        max_packet,
+        context,
+        dialer,
+        reader,
+        writer,
+        decode_packet_endpoint,
+        encode_packet,
+    )
+    .await
+}
+
+fn decode_packet_endpoint(datagram: &[u8]) -> Result<(Endpoint, &[u8])> {
+    decode_packet(datagram).map(|(address, payload)| (Endpoint::from(address), payload))
+}
+
+/// Splits one framed datagram into its destination and payload.
+pub(crate) type DecodeDatagram = fn(&[u8]) -> Result<(Endpoint, &[u8])>;
+/// Frames one reply from `source` into `out`.
+pub(crate) type EncodeDatagram = fn(SocketAddr, &[u8], &mut Vec<u8>);
+
+/// [`relay`] for any datagram framing that carries a destination per packet.
+pub(crate) async fn relay_with<R, W>(
+    max_packet: usize,
+    context: &SessionContext,
+    dialer: &dyn Dialer,
     mut reader: R,
     mut writer: W,
+    decode: DecodeDatagram,
+    encode: EncodeDatagram,
 ) -> Result<()>
 where
     R: PacketReader,
@@ -91,9 +126,8 @@ where
             if datagram.len() > max_packet {
                 return Err(Error::PayloadTooLarge(datagram.len()));
             }
-            let (destination, payload) = decode_packet(&datagram)?;
+            let (endpoint, payload) = decode(&datagram)?;
             timer.touch();
-            let endpoint = Endpoint::from(destination);
             // Policy or resolution failures drop only this datagram.
             let Ok(addresses) = dialer.resolve_udp(context, &endpoint).await else {
                 continue;
@@ -164,14 +198,14 @@ where
                         timer.touch();
                         crate::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
-                    handle_recv(res, &v4_buf, max_packet, &mut encoded, &mut writer).await?;
+                    handle_recv(res, &v4_buf, max_packet, encode, &mut encoded, &mut writer).await?;
                 }
                 res = async { v6.as_ref().expect("v6 socket bound").recv_from(&mut v6_buf).await }, if v6.is_some() => {
                     if let Ok((len, _)) = &res {
                         timer.touch();
                         crate::wait_udp_rate_limit(dialer.record_udp(context, 0, *len as u64)).await;
                     }
-                    handle_recv(res, &v6_buf, max_packet, &mut encoded, &mut writer).await?;
+                    handle_recv(res, &v6_buf, max_packet, encode, &mut encoded, &mut writer).await?;
                 }
                 else => return Ok(()),
             }
@@ -189,6 +223,7 @@ async fn handle_recv<W: PacketWriter>(
     result: io::Result<(usize, SocketAddr)>,
     datagram: &[u8],
     max_packet: usize,
+    encode: EncodeDatagram,
     encoded: &mut Vec<u8>,
     writer: &mut W,
 ) -> Result<()> {
@@ -198,7 +233,7 @@ async fn handle_recv<W: PacketWriter>(
         Err(err) => return Err(Error::Io(err)),
     };
     encoded.clear();
-    encode_packet(source, &datagram[..len], encoded);
+    encode(source, &datagram[..len], encoded);
     if encoded.len() <= max_packet {
         writer.write_packet(encoded).await?;
     }

@@ -113,6 +113,71 @@ pub fn strip_ip_brackets(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// Returns the address a host string stands for when the system resolver would
+/// take it as a numeric literal rather than a name to look up.
+///
+/// Besides standard IP literals (bracketed or not) this covers what glibc's
+/// `getaddrinfo` also accepts: the legacy `inet_aton` IPv4 forms (`127.1`,
+/// `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`) and IPv6 with a zone (`fe80::1%eth0`).
+/// Routing must see these as the IP they connect to, or IP rules would miss them.
+pub fn numeric_host_ip(host: &str) -> Option<IpAddr> {
+    let host = strip_ip_brackets(host.trim());
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Some((addr, zone)) = host.split_once('%')
+        && !zone.is_empty()
+        && let Ok(v6) = addr.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6));
+    }
+    parse_inet_aton(host).map(IpAddr::V4)
+}
+
+/// `inet_aton`: one to four dot-separated parts, each decimal, octal (leading `0`)
+/// or hex (`0x`); the last part fills all remaining bytes.
+fn parse_inet_aton(host: &str) -> Option<Ipv4Addr> {
+    let mut parts = [0u32; 4];
+    let mut count = 0;
+    for part in host.split('.') {
+        if count == 4 {
+            return None;
+        }
+        let (digits, radix) = if let Some(hex) = part
+            .strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+        {
+            (hex, 16)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (&part[1..], 8)
+        } else {
+            (part, 10)
+        };
+        if part.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+            return None;
+        }
+        // "0x" alone is zero in glibc.
+        parts[count] = if digits.is_empty() {
+            0
+        } else {
+            u32::from_str_radix(digits, radix).ok()?
+        };
+        count += 1;
+    }
+    let value = match count {
+        1 => parts[0],
+        2 if parts[0] <= 0xff && parts[1] <= 0xff_ffff => (parts[0] << 24) | parts[1],
+        3 if parts[0] <= 0xff && parts[1] <= 0xff && parts[2] <= 0xffff => {
+            (parts[0] << 24) | (parts[1] << 16) | parts[2]
+        }
+        4 if parts.iter().all(|&p| p <= 0xff) => {
+            (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(value))
+}
+
 /// An Xray/V2Ray destination consisting of an [`Address`] and a port.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Destination {

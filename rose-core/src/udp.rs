@@ -123,6 +123,59 @@ pub trait PacketWriter: Send {
 }
 
 /// Canonicalizes IPv4-mapped IPv6 addresses to IPv4.
+/// Picks the first resolved address of a family this host can route, falling back to
+/// the first one. On a single-stack server the resolver may list the other family
+/// first, and datagrams sent there would fail with ENETUNREACH.
+pub fn pick_routable(addresses: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    let mut first = None;
+    for address in addresses.into_iter().map(canonical_address) {
+        if family_routable(address.is_ipv6()) {
+            return Some(address);
+        }
+        first.get_or_insert(address);
+    }
+    first
+}
+
+/// How long a [`family_routable`] answer is reused. Routes come and go (DHCPv6, router
+/// advertisements, VPNs), often only after this process started.
+const FAMILY_ROUTE_TTL: Duration = Duration::from_secs(30);
+
+/// Whether this host currently has a route for the address family: a UDP `connect` only
+/// looks up the route and sends nothing.
+fn family_routable(ipv6: bool) -> bool {
+    static V4: RouteCache = RouteCache::new();
+    static V6: RouteCache = RouteCache::new();
+    let probe = |bind: &str, target: &str| {
+        std::net::UdpSocket::bind(bind).and_then(|s| s.connect(target)).is_ok()
+    };
+    let now = std::time::Instant::now();
+    if ipv6 {
+        V6.get(now, || probe("[::]:0", "[2001:4860:4860::8888]:53"))
+    } else {
+        V4.get(now, || probe("0.0.0.0:0", "8.8.8.8:53"))
+    }
+}
+
+/// A probe result reused for [`FAMILY_ROUTE_TTL`].
+struct RouteCache(std::sync::Mutex<Option<(std::time::Instant, bool)>>);
+
+impl RouteCache {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn get(&self, now: std::time::Instant, probe: impl FnOnce() -> bool) -> bool {
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *cached {
+            Some((at, routable)) if now.saturating_duration_since(at) < FAMILY_ROUTE_TTL => {
+                routable
+            }
+            _ => cached.insert((now, probe())).1,
+        }
+    }
+}
+
 pub fn canonical_address(address: SocketAddr) -> SocketAddr {
     if let SocketAddr::V6(v6) = address
         && let Some(ip) = v6.ip().to_ipv4_mapped()
@@ -148,17 +201,33 @@ where
 {
     let endpoint = destination.to_endpoint();
     let addresses = dialer.resolve_udp(context, &endpoint).await?;
-    let target = canonical_address(
-        *addresses
-            .first()
-            .ok_or_else(|| Error::InvalidEndpoint(destination.to_string()))?,
-    );
-    let bind = match target.ip() {
-        IpAddr::V4(_) => "0.0.0.0:0",
-        IpAddr::V6(_) => "[::]:0",
+    // Take the first address this host can route to: on a single-stack server the
+    // resolver may list the other family first, and connecting fails with ENETUNREACH.
+    let mut socket = None;
+    let mut last_err = None;
+    for target in addresses.into_iter().map(canonical_address) {
+        let bind = match target.ip() {
+            IpAddr::V4(_) => "0.0.0.0:0",
+            IpAddr::V6(_) => "[::]:0",
+        };
+        let attempt = async {
+            let sock = UdpSocket::bind(bind).await?;
+            sock.connect(target).await?;
+            Ok::<_, io::Error>(sock)
+        };
+        match attempt.await {
+            Ok(sock) => {
+                socket = Some(sock);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let socket = match (socket, last_err) {
+        (Some(sock), _) => sock,
+        (None, Some(err)) => return Err(err.into()),
+        (None, None) => return Err(Error::InvalidEndpoint(destination.to_string())),
     };
-    let socket = UdpSocket::bind(bind).await?;
-    socket.connect(target).await?;
 
     let timer = UdpSessionTimer::default();
     let upload_fut = async {
@@ -213,4 +282,19 @@ pub(crate) fn is_ignorable_udp_error(err: &io::Error) -> bool {
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::Interrupted
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A family that gains a route after startup becomes usable without a restart.
+    #[test]
+    fn route_probe_is_repeated_after_its_ttl() {
+        let cache = RouteCache::new();
+        let start = std::time::Instant::now();
+        assert!(!cache.get(start, || false));
+        assert!(!cache.get(start + FAMILY_ROUTE_TTL / 2, || panic!("cached answer expected")));
+        assert!(cache.get(start + FAMILY_ROUTE_TTL, || true));
+    }
 }

@@ -1,6 +1,6 @@
 use crate::padding::PaddingScheme;
 use crate::protocol::{constant_time_eq, hash_password, read_auth_hash, read_auth_padding0};
-use crate::session::{run_session, SessionConfig};
+use crate::session::{run_session, SessionConfig, STREAM_STALL_TIMEOUT};
 use crate::{Error, Result};
 use rose_core::reality::{
     server_handshake_with_timeout as reality_handshake_with_timeout, HandshakeOutcome,
@@ -339,6 +339,7 @@ impl<D: Dialer + 'static> AnyTlsServer<D> {
             padding_scheme: self.padding_scheme.clone(),
             dial_timeout: self.dial_timeout,
             idle_timeout: self.session_idle_timeout,
+            stall_timeout: STREAM_STALL_TIMEOUT,
             max_streams: self.max_streams_per_session,
         };
 

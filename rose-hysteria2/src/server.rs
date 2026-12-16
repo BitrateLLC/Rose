@@ -96,7 +96,8 @@ pub struct ServerConfig {
     pub tls: TlsConfig,
     pub salamander_password: Option<String>,
     pub masquerade: MasqueradeConfig,
-    /// Server max transmit bandwidth in bytes/sec (`0` = use BBR/`auto` congestion control).
+    /// Server max transmit bandwidth in bytes/sec (`0` = no limit of its own: Brutal then
+    /// runs at the rate the client asks for, see [`Self::ignore_client_bandwidth`]).
     pub send_bps: u64,
     /// Advertised `Hysteria-CC-RX` receive bandwidth in bytes/sec (`0` = unlimited).
     pub recv_bps: u64,
@@ -271,6 +272,9 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        // Every TCP relay is a stream; quinn's default of 100 caps a client at 100
+        // connections at once. The official server allows 1024.
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024));
         if let Some(handle) = brutal {
             transport.congestion_controller_factory(Arc::new(BrutalControllerFactory::new(
                 handle,
@@ -582,18 +586,11 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
                 {
                     let _ = auth_tx.send(Some(user_name));
                     let udp_val = if self.udp_enabled { "true" } else { "false" };
-                    const MIN_BRUTAL_BPS: u64 = 65_536;
-                    // Only engage Brutal when the server explicitly configured a send
-                    // bandwidth cap (`send_bps > 0`). When `send_bps == 0`, keep BBR/auto
-                    // so a client sending `Hysteria-CC-RX: u64::MAX` cannot disable QUIC CC.
-                    if !self.ignore_client_bandwidth && client_cc_rx > 0 && self.send_bps > 0 {
-                        let negotiated_send = self
-                            .send_bps
-                            .min(client_cc_rx)
-                            .clamp(MIN_BRUTAL_BPS, rose_core::quic::MAX_BRUTAL_BPS);
-                        if let Some(handle) = &brutal {
-                            handle.set_bps(negotiated_send);
-                        }
+                    if !self.ignore_client_bandwidth
+                        && let Some(bps) = brutal_send_bps(self.send_bps, client_cc_rx)
+                        && let Some(handle) = &brutal
+                    {
+                        handle.set_bps(bps);
                     }
                     // Official server (`AuthResponseToHeader`): "auto" only when it ignores
                     // the client's bandwidth, otherwise its MaxRx (`0` = unlimited), which the
@@ -692,6 +689,22 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
         }
         matched
     }
+}
+
+/// Brutal sending rate for a client that announced `client_rx` in `Hysteria-CC-RX`, or
+/// `None` to stay on BBR. Like the official server, sing-box and Xray-core, the client's
+/// rate is used as is when the server has no limit (`server_tx == 0`).
+fn brutal_send_bps(server_tx: u64, client_rx: u64) -> Option<u64> {
+    const MIN_BRUTAL_BPS: u64 = 65_536;
+    if client_rx == 0 {
+        return None;
+    }
+    let limit = if server_tx == 0 { u64::MAX } else { server_tx };
+    Some(
+        client_rx
+            .min(limit)
+            .clamp(MIN_BRUTAL_BPS, rose_core::quic::MAX_BRUTAL_BPS),
+    )
 }
 
 #[cfg(test)]

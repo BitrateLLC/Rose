@@ -154,6 +154,9 @@ impl<D: Dialer> Clone for TuicServer<D> {
     }
 }
 
+/// Concurrent streams of each direction a client may open on one connection.
+const MAX_CONCURRENT_STREAMS: u32 = 4096;
+
 impl TuicServer<DefaultDialer> {
     pub fn new(config: ServerConfig) -> Result<Self> {
         let dial_timeout = config.dial_timeout;
@@ -194,9 +197,20 @@ impl<D: Dialer + 'static> TuicServer<D> {
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         apply_congestion_control(&mut transport, self.congestion_control);
-        if let Ok(idle) = self.max_idle_timeout.try_into() {
+        // quinn treats a zero idle timeout as "never time out"; use the default instead.
+        let max_idle = if self.max_idle_timeout.is_zero() {
+            DEFAULT_MAX_IDLE_TIMEOUT
+        } else {
+            self.max_idle_timeout
+        };
+        if let Ok(idle) = max_idle.try_into() {
             transport.max_idle_timeout(Some(idle));
         }
+        // Every TCP relay is a bidirectional stream, and in `quic` UDP relay mode every
+        // datagram is its own unidirectional stream: quinn's default of 100 each stalls
+        // busy clients (sing-box allows practically unlimited streams).
+        transport.max_concurrent_bidi_streams(MAX_CONCURRENT_STREAMS.into());
+        transport.max_concurrent_uni_streams(MAX_CONCURRENT_STREAMS.into());
 
         let alpn_refs: Vec<&str> = if self.tls.alpn.is_empty() {
             vec!["h3"]

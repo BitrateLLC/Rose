@@ -1,6 +1,5 @@
 use crate::stream::{compute_ws_accept, decode_early_data, WsStream};
 use crate::{Error, Result};
-use bytes::Bytes;
 #[cfg(feature = "tls")]
 use rose_core::reality::{
     server_handshake_with_timeout as reality_handshake_with_timeout, HandshakeOutcome,
@@ -49,6 +48,10 @@ pub struct ServerConfig {
     pub trusted_x_forwarded_for: Vec<String>,
     /// Optional trusted reverse-proxy CIDRs allowed to supply forwarding headers.
     pub trusted_proxies: Vec<TrustedProxyNet>,
+    /// Accept early data appended to the path as unpadded base64url, which sing-box
+    /// clients send with `max_early_data` but no `early_data_header_name`. Off by
+    /// default: it makes every base64url-like suffix of `path` a valid path.
+    pub path_early_data: bool,
 }
 
 impl ServerConfig {
@@ -63,7 +66,13 @@ impl ServerConfig {
             max_connections: None,
             trusted_x_forwarded_for: Vec::new(),
             trusted_proxies: Vec::new(),
+            path_early_data: false,
         }
+    }
+
+    pub fn with_path_early_data(mut self, enabled: bool) -> Self {
+        self.path_early_data = enabled;
+        self
     }
 
     pub fn with_max_connections(mut self, limit: Option<usize>) -> Self {
@@ -127,6 +136,7 @@ pub struct WsServer {
     limiter: Option<Arc<Semaphore>>,
     trusted_x_forwarded_for: Vec<String>,
     trusted_proxies: Vec<TrustedProxyNet>,
+    path_early_data: bool,
 }
 
 impl WsServer {
@@ -143,6 +153,7 @@ impl WsServer {
                 .map(|limit| Arc::new(Semaphore::new(limit.max(1)))),
             trusted_x_forwarded_for: config.trusted_x_forwarded_for,
             trusted_proxies: config.trusted_proxies,
+            path_early_data: config.path_early_data,
         }
     }
 
@@ -219,7 +230,15 @@ impl WsServer {
             .await;
             return Err(Error::HostMismatch);
         }
-        if req.path != self.path {
+        let path_early_data = if req.path == self.path || !self.path_early_data {
+            None
+        } else {
+            req.path
+                .strip_prefix(self.path.as_str())
+                .filter(|rest| !rest.contains(['+', '/', '=', '?']))
+                .and_then(decode_early_data)
+        };
+        if req.path != self.path && path_early_data.is_none() {
             let _ = with_optional_timeout(
                 self.handshake_timeout,
                 write_http_error(&mut io, 404, "Not Found"),
@@ -259,9 +278,10 @@ impl WsServer {
         .map(|ip| SocketAddr::new(ip, peer_addr.port()))
         .unwrap_or(peer_addr);
 
-        let mut early_data = Bytes::new();
+        let mut early_data = path_early_data.unwrap_or_default();
         let mut echo_protocol: Option<String> = None;
-        if let Some(proto) = req.ws_protocol
+        if early_data.is_empty()
+            && let Some(proto) = req.ws_protocol
             && let Some(decoded) = decode_early_data(&proto)
         {
             early_data = decoded;

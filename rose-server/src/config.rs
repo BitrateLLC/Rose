@@ -210,11 +210,11 @@ fn build_inbounds(
             BudAppearance::H3 => reject_bud_h3_reality(obj, path)?,
         }
     }
-    let tls = match obj.get("tls") {
+    let mut tls = match obj.get("tls") {
         Some(v) if !matches!(v, JsonValue::Null) => Some(parse_tls(v, &format!("{path}.tls"))?),
         _ => None,
     };
-    let reality = match obj.get("reality") {
+    let mut reality = match obj.get("reality") {
         Some(v) if !matches!(v, JsonValue::Null) => {
             Some(parse_reality(v, &format!("{path}.reality"))?)
         }
@@ -222,6 +222,17 @@ fn build_inbounds(
     };
     if tls.is_some() && reality.is_some() {
         return Err(format!("{path}: cannot enable both 'tls' and 'reality'"));
+    }
+    // NaiveProxy needs HTTP/2. The TLS layer belongs to the transport here, so the
+    // naive server's own ALPN default never applies; offer the same list.
+    if proto_type == "naive" {
+        let default_alpn = || vec!["h2".to_owned(), "http/1.1".to_owned()];
+        if let Some(t) = tls.as_mut().filter(|t| t.alpn.is_empty()) {
+            t.alpn = default_alpn();
+        }
+        if let Some(r) = reality.as_mut().filter(|r| r.alpn.is_empty()) {
+            r.alpn = default_alpn();
+        }
     }
 
     let max_connections = opt_usize(obj, "max_connections", path)?;
@@ -820,6 +831,9 @@ fn build_transport(
                 let tp = rose_core::parse_trusted_proxies(&tp_raw)
                     .map_err(|e| format!("{path}.trusted_proxies: {e}"))?;
                 cfg = cfg.with_trusted_proxies(tp);
+            }
+            if let Some(enabled) = opt_bool(obj, "path_early_data", path)? {
+                cfg = cfg.with_path_early_data(enabled);
             }
             if let Some(mc) = max_connections {
                 cfg = cfg.with_max_connections(Some(mc));
@@ -1920,7 +1934,15 @@ fn validate_transport_keys(
 ) -> ConfigResult<()> {
     let allowed: &[&str] = match kind {
         "tcp" => &["type", "accept_proxy_protocol", "trusted_proxies"],
-        "ws" | "httpupgrade" => &["type", "path", "host", "trusted_x_forwarded_for", "trusted_proxies"],
+        "ws" => &[
+            "type",
+            "path",
+            "host",
+            "trusted_x_forwarded_for",
+            "trusted_proxies",
+            "path_early_data",
+        ],
+        "httpupgrade" => &["type", "path", "host", "trusted_x_forwarded_for", "trusted_proxies"],
         "grpc" => &["type", "service_name", "authority", "trusted_x_forwarded_for", "trusted_proxies"],
         "xhttp" => &[
             "type",

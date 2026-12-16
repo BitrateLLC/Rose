@@ -368,3 +368,76 @@ async fn dest_probe_learns_encrypted_record_count_and_skips_idle_wait() {
     );
     dest_task.await.unwrap();
 }
+
+#[test]
+fn reads_the_key_share_group_of_a_server_hello() {
+    let hello = |exts: &[u8]| [&(exts.len() as u16).to_be_bytes(), exts].concat();
+    let versions = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+    let key_share = [0x00, 0x33, 0x00, 0x05, 0x11, 0xec, 0x00, 0x01, 0xaa];
+    assert_eq!(
+        server_hello_group(&hello(&[versions.as_slice(), &key_share].concat())),
+        Some(crate::tls::GROUP_X25519_MLKEM768)
+    );
+    assert_eq!(server_hello_group(&hello(&versions)), None);
+    // Truncated input must not panic.
+    assert_eq!(server_hello_group(&hello(&key_share[..6])), None);
+    assert_eq!(server_hello_group(&[0x00]), None);
+}
+
+/// A client whose only X25519 key is the one inside X25519MLKEM768 still authenticates,
+/// and the handshake answers with the hybrid group `dest` chose.
+#[tokio::test]
+async fn reality_authenticates_with_the_hybrid_key_share_alone() {
+    use crate::tls::tests::HybridClient;
+    use crate::tls::{
+        GROUP_X25519_MLKEM768, ServerSigningKey, TlsConfig, client_handshake_with_exchange,
+        server_handshake as tls_server_handshake,
+    };
+
+    let dest_key = Ed25519SigningKey::from_bytes(&[0x55; 32]);
+    let dest_cert = build_reality_ed25519_cert(&dest_key.verifying_key().to_bytes(), &[0xaa; 32]);
+    let dest_tls = TlsConfig {
+        certificate_chain: vec![dest_cert],
+        signing_key: ServerSigningKey::Ed25519(dest_key),
+        alpn: vec!["h2".into()],
+        server_names: vec!["www.apple.com".into()],
+    };
+    let dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_addr = dest_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (conn, _) = dest_listener.accept().await.unwrap();
+        let _ = tls_server_handshake(conn, &dest_tls).await;
+    });
+
+    let short_id = parse_short_id("cafebabe").unwrap();
+    let reality = RealityConfig::new([0x29; 32], Endpoint::from(dest_addr))
+        .with_server_names(vec!["www.apple.com".into()])
+        .with_short_ids(vec![short_id])
+        .with_imitate_dest(true);
+    let server_pub = reality.public_key();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        server_handshake_with_timeout(conn, &reality, Some(Duration::from_secs(5))).await
+    });
+
+    let secret = StaticSecret::from([0x71; 32]);
+    let hybrid = HybridClient::new(&secret);
+    let (ch, _auth_key) = build_reality_client_hello_with_shares(
+        &server_pub,
+        &secret,
+        "www.apple.com",
+        short_id,
+        0,
+        &[(GROUP_X25519_MLKEM768, &hybrid.share())],
+    );
+    let tcp = TcpStream::connect(srv_addr).await.unwrap();
+    client_handshake_with_exchange(tcp, &ch, |group, share| hybrid.exchange(group, share), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        srv_task.await.unwrap().unwrap(),
+        HandshakeOutcome::Authenticated(_)
+    ));
+}

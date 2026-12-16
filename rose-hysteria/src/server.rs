@@ -304,6 +304,9 @@ fn build_hysteria_transport(
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    // Every TCP relay is a stream; quinn's default of 100 caps a client at 100
+    // connections at once. The official server allows 1024.
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024));
     transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
     transport.datagram_send_buffer_size(2 * 1024 * 1024);
     if let Some(handle) = brutal {

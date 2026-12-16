@@ -317,3 +317,119 @@ fn mimic_keeps_record_count_for_small_flight() {
     assert_eq!(lens.len(), targets.len(), "record count differs from dest: {lens:?}");
     assert_eq!(&lens[..3], &targets[..3]);
 }
+
+/// Client side of an X25519MLKEM768 exchange.
+pub(crate) struct HybridClient {
+    mlkem: ml_kem::DecapsulationKey768,
+    x25519: StaticSecret,
+}
+
+impl HybridClient {
+    pub(crate) fn new(x25519: &StaticSecret) -> Self {
+        Self {
+            mlkem: ml_kem::DecapsulationKey768::from_seed([0x5a; 64].into()),
+            x25519: x25519.clone(),
+        }
+    }
+
+    pub(crate) fn share(&self) -> Vec<u8> {
+        use ml_kem::KeyExport;
+        let mut share = self.mlkem.encapsulation_key().to_bytes().to_vec();
+        share.extend_from_slice(X25519PublicKey::from(&self.x25519).as_bytes());
+        share
+    }
+
+    /// Decapsulates the server's share, or `None` unless it picked the hybrid group.
+    pub(crate) fn exchange(&self, group: u16, share: &[u8]) -> Option<Vec<u8>> {
+        use ml_kem::Decapsulate;
+        if group != GROUP_X25519_MLKEM768 || share.len() != MLKEM768_CIPHERTEXT_LEN + 32 {
+            return None;
+        }
+        let (ciphertext, server_pub) = share.split_at(MLKEM768_CIPHERTEXT_LEN);
+        let server_pub: [u8; 32] = server_pub.try_into().ok()?;
+        let mut secret = self.mlkem.decapsulate(&ciphertext.try_into().ok()?).to_vec();
+        let x25519 = self.x25519.diffie_hellman(&X25519PublicKey::from(server_pub));
+        secret.extend_from_slice(x25519.as_bytes());
+        Some(secret)
+    }
+}
+
+/// Current Chrome, Firefox and Safari offer X25519MLKEM768 ahead of X25519; servers that
+/// support it pick it.
+#[tokio::test]
+async fn hybrid_post_quantum_key_share_is_preferred() {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    let key_pub = key.verifying_key().to_bytes();
+    let tls_cfg = TlsConfig {
+        certificate_chain: vec![build_test_ed25519_cert(&key)],
+        signing_key: ServerSigningKey::Ed25519(key),
+        alpn: Vec::new(),
+        server_names: Vec::new(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut tls = server_handshake(conn, &tls_cfg).await.unwrap();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        tls.write_all(&buf).await.unwrap();
+        tls.shutdown().await.unwrap();
+    });
+
+    let secret = StaticSecret::from([0x77; 32]);
+    let hybrid = HybridClient::new(&secret);
+    let (hybrid_share, plain_pub) = (hybrid.share(), X25519PublicKey::from(&secret));
+    let shares = [
+        (GROUP_X25519_MLKEM768, hybrid_share.as_slice()),
+        (GROUP_X25519, plain_pub.as_bytes().as_slice()),
+    ];
+    let ch = build_client_hello_with_shares(
+        &[0x19; 32],
+        &[0x55; 32],
+        &[0x1301],
+        "node.example.com",
+        &[],
+        &shares,
+        &[SIG_ED25519],
+    );
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut client = client_handshake_with_exchange(
+        tcp,
+        &ch,
+        |group, share| hybrid.exchange(group, share),
+        Some(&key_pub),
+    )
+    .await
+    .unwrap();
+    client.writer.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    client.reader.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+    srv.await.unwrap();
+
+    // A REALITY dest that answers with X25519 is followed.
+    let parsed = parse_client_hello_handshake(ch, Vec::new()).unwrap();
+    let group = |preferred| negotiate_key_share(&parsed, preferred).unwrap().unwrap().0;
+    assert_eq!(group(None), GROUP_X25519_MLKEM768);
+    assert_eq!(group(Some(GROUP_X25519)), GROUP_X25519);
+    // A group the client sent no share for is not.
+    assert_eq!(group(Some(GROUP_SECP256R1)), GROUP_X25519_MLKEM768);
+}
+
+/// An encapsulation key with out-of-range coefficients must be refused (FIPS 203 §7.2).
+#[test]
+fn malformed_mlkem_key_share_is_rejected() {
+    let share = [0xffu8; MLKEM768_ENCAPSULATION_KEY_LEN + 32];
+    let ch = build_client_hello_with_shares(
+        &[0x19; 32],
+        &[],
+        &[0x1301],
+        "a.example",
+        &[],
+        &[(GROUP_X25519_MLKEM768, &share)],
+        &[SIG_ED25519],
+    );
+    let parsed = parse_client_hello_handshake(ch, Vec::new()).unwrap();
+    assert!(negotiate_key_share(&parsed, None).is_err());
+}

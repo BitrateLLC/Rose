@@ -152,6 +152,15 @@ impl RouteRule for DomainSuffixRule {
     }
 }
 
+/// Rewrites a host the system resolver would read as a numeric address (`127.1`,
+/// `0x7f000001`, `::1%lo`, ...) to its canonical IP, so IP rules see the address
+/// that is actually dialed.
+fn canonical_numeric_host(dst: &Endpoint) -> Option<Endpoint> {
+    let ip = rose_core::address::numeric_host_ip(&dst.host)?;
+    let canonical = ip.to_string();
+    (canonical != dst.host).then(|| Endpoint::new(canonical, dst.port))
+}
+
 fn strip_ipv6_brackets(host: &str) -> &str {
     let trimmed = host.trim();
     trimmed
@@ -471,8 +480,17 @@ impl RouterDialer {
     }
 
     fn resolve_literal_action(&self, ctx: &SessionContext, dst: &Endpoint) -> Option<&RouteAction> {
+        let literal_ip = strip_ipv6_brackets(&dst.host).parse::<IpAddr>().ok();
         for (rule, action) in &self.rules {
             if rule.matches(ctx, dst) {
+                // As for domains, a domain/port/user Dial rule must never reach an IP
+                // that an IP-based Reject rule forbids (SSRF guard).
+                if let (RouteAction::Dial(_), Some(ip)) = (action, literal_ip)
+                    && !rule.needs_ip()
+                    && self.is_ip_rejected_by_any_rule(ctx, dst, ip)
+                {
+                    return Some(&RouteAction::Reject);
+                }
                 return Some(action);
             }
         }
@@ -680,6 +698,8 @@ impl Dialer for RouterDialer {
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, rose_core::Result<TcpStream>> {
         Box::pin(async move {
+            let canonical = canonical_numeric_host(destination);
+            let destination = canonical.as_ref().unwrap_or(destination);
             let started = Instant::now();
             match self.resolve_route(context, destination).await? {
                 ResolvedRoute::Reject => {
@@ -734,6 +754,8 @@ impl Dialer for RouterDialer {
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, rose_core::Result<rose_core::MeteredTcpStream>> {
         Box::pin(async move {
+            let canonical = canonical_numeric_host(destination);
+            let destination = canonical.as_ref().unwrap_or(destination);
             let started = Instant::now();
             match self.resolve_route(context, destination).await? {
                 ResolvedRoute::Reject => {
@@ -785,6 +807,8 @@ impl Dialer for RouterDialer {
         destination: &'a Endpoint,
     ) -> BoxFuture<'a, rose_core::Result<Vec<SocketAddr>>> {
         Box::pin(async move {
+            let canonical = canonical_numeric_host(destination);
+            let destination = canonical.as_ref().unwrap_or(destination);
             match self.resolve_route(context, destination).await? {
                 ResolvedRoute::Reject => {
                     Err(rose_core::Error::PolicyDenied(destination.to_string()))

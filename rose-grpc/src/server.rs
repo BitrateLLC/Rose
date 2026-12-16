@@ -131,13 +131,22 @@ impl ServerConfig {
     }
 
     #[cfg(feature = "tls")]
-    pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+    /// An empty ALPN list defaults to `h2`: gRPC clients refuse a TLS connection that
+    /// did not negotiate it.
+    pub fn with_tls(mut self, mut tls: TlsConfig) -> Self {
+        if tls.alpn.is_empty() {
+            tls.alpn = vec!["h2".into()];
+        }
         self.security = SecurityMode::Tls(tls);
         self
     }
 
     #[cfg(feature = "tls")]
-    pub fn with_reality(mut self, reality: RealityConfig) -> Self {
+    /// An empty ALPN list defaults to `h2`, as for TLS.
+    pub fn with_reality(mut self, mut reality: RealityConfig) -> Self {
+        if reality.alpn.is_empty() {
+            reality.alpn = vec!["h2".into()];
+        }
         self.security = SecurityMode::Reality(reality);
         self
     }

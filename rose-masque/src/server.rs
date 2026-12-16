@@ -17,6 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -30,10 +31,13 @@ const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CAPSULE_BUF: usize = 128 * 1024;
 const MAX_GREASE_FRAMES: usize = 16;
 
+const H3_NO_ERROR: u32 = 0x0100;
 const H3_STREAM_CREATION_ERROR: u32 = 0x0103;
 const H3_CLOSED_CRITICAL_STREAM: u32 = 0x0104;
 const H3_FRAME_UNEXPECTED: u32 = 0x0105;
 const H3_SETTINGS_ERROR: u32 = 0x0109;
+const H3_REQUEST_INCOMPLETE: u32 = 0x010d;
+const H3_MESSAGE_ERROR: u32 = 0x010e;
 
 /// HTTP Basic credential for MASQUE authentication.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -333,7 +337,13 @@ impl MasqueServer {
                 listen: config.listen,
                 users: RwLock::new(user_map),
                 allow_anonymous: config.allow_anonymous,
-                udp_path_prefix: config.udp_path_prefix,
+                // The target follows the prefix as `{host}/{port}/`, so the prefix must
+                // end in a slash for the split to work.
+                udp_path_prefix: if config.udp_path_prefix.ends_with('/') {
+                    config.udp_path_prefix
+                } else {
+                    format!("{}/", config.udp_path_prefix)
+                },
                 ip_path_prefix: config.ip_path_prefix,
                 ipv4_pool: config.ipv4_pool,
                 ipv6_pool: config.ipv6_pool,
@@ -618,23 +628,17 @@ async fn handle_connection(state: Arc<ServerState>, conn: quinn::Connection) -> 
     Ok(())
 }
 
-async fn handle_request_stream(
-    state: Arc<ServerState>,
-    conn: quinn::Connection,
-    peer: SocketAddr,
-    peer_h3_datagram: Arc<AtomicBool>,
-    routes: DatagramRoutes,
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
-) -> Result<()> {
-    let quarter_stream_id = recv.id().index();
-
+/// Reads the request's HEADERS frame and decodes its field section.
+async fn read_request_headers(
+    recv: &mut quinn::RecvStream,
+    timeout: Option<Duration>,
+) -> Result<Vec<(String, String)>> {
     // Read first non-GREASE frame expecting HEADERS (0x01), bounding GREASE frames & using stack discard.
-    let header_block = with_optional_timeout(state.handshake_timeout, async {
+    let header_block = with_optional_timeout(timeout, async {
         let mut grease_count = 0usize;
         loop {
-            let ftype = read_varint(&mut recv).await?;
-            let flen_u64 = read_varint(&mut recv).await?;
+            let ftype = read_varint(recv).await?;
+            let flen_u64 = read_varint(recv).await?;
             let flen = usize::try_from(flen_u64)
                 .map_err(|_| Error::Http3("frame length overflow".into()))?;
             if is_grease(ftype) {
@@ -642,7 +646,7 @@ async fn handle_request_stream(
                 if grease_count > MAX_GREASE_FRAMES || flen > MAX_HEADERS_FRAME_LEN {
                     return Err(Error::Http3("excessive GREASE frames".into()));
                 }
-                discard_bytes(&mut recv, flen).await?;
+                discard_bytes(recv, flen).await?;
                 continue;
             }
             if ftype == FRAME_SETTINGS {
@@ -665,7 +669,33 @@ async fn handle_request_stream(
     })
     .await?;
 
-    let headers = decode_qpack_header_block(&header_block)?;
+    decode_qpack_header_block(&header_block)
+}
+
+async fn handle_request_stream(
+    state: Arc<ServerState>,
+    conn: quinn::Connection,
+    peer: SocketAddr,
+    peer_h3_datagram: Arc<AtomicBool>,
+    routes: DatagramRoutes,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<()> {
+    let quarter_stream_id = recv.id().index();
+
+    let headers = match read_request_headers(&mut recv, state.handshake_timeout).await {
+        Ok(headers) => headers,
+        Err(err) => {
+            // Dropping `send` would end the response cleanly, as if it were complete.
+            let code = match &err {
+                Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => H3_REQUEST_INCOMPLETE,
+                _ => H3_MESSAGE_ERROR,
+            };
+            let _ = send.reset(quinn::VarInt::from_u32(code));
+            let _ = recv.stop(quinn::VarInt::from_u32(code));
+            return Err(err);
+        }
+    };
 
     let user = match state.authenticate(&headers) {
         Ok(u) => u,
@@ -747,7 +777,13 @@ async fn handle_request_stream(
 
 /// Spawns a dedicated HTTP/3 DATA frame reader task so `tokio::select!` in tunnel
 /// loops only awaits cancel-safe channel `recv()` (never drops a partially read frame!).
-fn spawn_data_frame_reader(mut recv: quinn::RecvStream) -> mpsc::Receiver<Result<Vec<u8>>> {
+///
+/// Once the receiver is dropped the client is told to stop sending, with
+/// `H3_MESSAGE_ERROR` if `malformed` was set by then.
+fn spawn_data_frame_reader(
+    mut recv: quinn::RecvStream,
+    malformed: Arc<AtomicBool>,
+) -> mpsc::Receiver<Result<Vec<u8>>> {
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>>>(32);
     tokio::spawn(async move {
         let mut data_left = 0u64;
@@ -765,11 +801,18 @@ fn spawn_data_frame_reader(mut recv: quinn::RecvStream) -> mpsc::Receiver<Result
                 }
                 Ok(None) => break,
                 Err(err) => {
+                    malformed.store(true, Ordering::Release);
                     let _ = tx.send(Err(err)).await;
                     break;
                 }
             }
         }
+        let code = if malformed.load(Ordering::Acquire) {
+            H3_MESSAGE_ERROR
+        } else {
+            H3_NO_ERROR
+        };
+        let _ = recv.stop(quinn::VarInt::from_u32(code));
     });
     rx
 }
@@ -931,17 +974,25 @@ async fn handle_connect_udp(
 
     // Capsule writer task (notifies main loop on exit so tunnel tears down promptly)
     let (write_done_tx, mut write_done_rx) = tokio::sync::oneshot::channel::<()>();
+    // RFC 9297 §3.3: a malformed capsule makes the request malformed, so the stream
+    // is reset with H3_MESSAGE_ERROR rather than ended cleanly.
+    let malformed = Arc::new(AtomicBool::new(false));
+    let write_malformed = Arc::clone(&malformed);
     let mut write_task = tokio::spawn(async move {
         while let Some(frame) = cap_out_rx.recv().await {
             if send.write_all(&frame).await.is_err() {
                 break;
             }
         }
-        let _ = send.finish();
+        if write_malformed.load(Ordering::Acquire) {
+            let _ = send.reset(quinn::VarInt::from_u32(H3_MESSAGE_ERROR));
+        } else {
+            let _ = send.finish();
+        }
         let _ = write_done_tx.send(());
     });
 
-    let mut data_rx = spawn_data_frame_reader(recv);
+    let mut data_rx = spawn_data_frame_reader(recv, Arc::clone(&malformed));
     let mut cap_buf = Vec::new();
     'outer: loop {
         tokio::select! {
@@ -958,6 +1009,7 @@ async fn handle_connect_udp(
                 match maybe_frame {
                     Some(Ok(data)) => {
                         if cap_buf.len() + data.len() > MAX_CAPSULE_BUF {
+                            malformed.store(true, Ordering::Release);
                             break 'outer;
                         }
                         cap_buf.extend_from_slice(&data);
@@ -973,11 +1025,24 @@ async fn handle_connect_udp(
                                     }
                                 }
                                 Ok(None) => break,
-                                Err(_) => break 'outer, // RFC 9297 §3.3: abort stream on malformed capsule
+                                Err(_) => {
+                                    malformed.store(true, Ordering::Release);
+                                    break 'outer;
+                                }
                             }
                         }
                     }
-                    _ => break 'outer,
+                    Some(Err(_)) => {
+                        malformed.store(true, Ordering::Release);
+                        break 'outer;
+                    }
+                    None => {
+                        // The stream ended inside a capsule (RFC 9297 §3.3).
+                        if !cap_buf.is_empty() {
+                            malformed.store(true, Ordering::Release);
+                        }
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -1111,17 +1176,25 @@ async fn handle_connect_ip(
     });
 
     let (write_done_tx, mut write_done_rx) = tokio::sync::oneshot::channel::<()>();
+    // RFC 9297 §3.3: a malformed capsule makes the request malformed, so the stream
+    // is reset with H3_MESSAGE_ERROR rather than ended cleanly.
+    let malformed = Arc::new(AtomicBool::new(false));
+    let write_malformed = Arc::clone(&malformed);
     let mut write_task = tokio::spawn(async move {
         while let Some(frame) = cap_out_rx.recv().await {
             if send.write_all(&frame).await.is_err() {
                 break;
             }
         }
-        let _ = send.finish();
+        if write_malformed.load(Ordering::Acquire) {
+            let _ = send.reset(quinn::VarInt::from_u32(H3_MESSAGE_ERROR));
+        } else {
+            let _ = send.finish();
+        }
         let _ = write_done_tx.send(());
     });
 
-    let mut data_rx = spawn_data_frame_reader(recv);
+    let mut data_rx = spawn_data_frame_reader(recv, Arc::clone(&malformed));
     let mut cap_buf = Vec::new();
     'outer: loop {
         tokio::select! {
@@ -1137,6 +1210,7 @@ async fn handle_connect_ip(
                 match maybe_frame {
                     Some(Ok(data)) => {
                         if cap_buf.len() + data.len() > MAX_CAPSULE_BUF {
+                            malformed.store(true, Ordering::Release);
                             break 'outer;
                         }
                         cap_buf.extend_from_slice(&data);
@@ -1200,11 +1274,24 @@ async fn handle_connect_ip(
                                     }
                                 }
                                 Ok(None) => break,
-                                Err(_) => break 'outer,
+                                Err(_) => {
+                                    malformed.store(true, Ordering::Release);
+                                    break 'outer;
+                                }
                             }
                         }
                     }
-                    _ => break 'outer,
+                    Some(Err(_)) => {
+                        malformed.store(true, Ordering::Release);
+                        break 'outer;
+                    }
+                    None => {
+                        // The stream ended inside a capsule (RFC 9297 §3.3).
+                        if !cap_buf.is_empty() {
+                            malformed.store(true, Ordering::Release);
+                        }
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -1245,11 +1332,12 @@ async fn read_next_data_frame(
     }
     let mut skipped_frames = 0usize;
     loop {
-        let ftype = match read_varint(recv).await {
-            Ok(v) => v,
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        // Only an end between frames is a clean one.
+        let mut first = [0u8; 1];
+        if recv.read(&mut first).await.map_err(io::Error::from)?.is_none() {
+            return Ok(None);
+        }
+        let ftype = read_varint(&mut first.as_slice().chain(&mut *recv)).await?;
         let flen_u64 = read_varint(recv).await?;
         if ftype == FRAME_DATA {
             if flen_u64 == 0 {

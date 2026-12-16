@@ -1,7 +1,7 @@
 use crate::conn::{spawn_kcp_session, ConnParams};
 use crate::crypto::PacketCipher;
 use crate::header::HeaderCodec;
-use crate::segment::{parse_segments, Segment, DATA_SEGMENT_OVERHEAD};
+use crate::segment::{parse_segments, Segment};
 use crate::{Endpoint, Error, MkcpHeader, MkcpSecurity, MkcpStream, Result};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -261,7 +261,10 @@ impl MkcpServer {
         // RAII guard ensures all KCP sessions terminate cleanly if `serve_socket` is cancelled.
         let _cleanup = SessionsCleanupGuard(Arc::clone(&sessions));
         let mut next_gen: u64 = 1;
-        let max_data_len = self.state.mtu.saturating_sub(DATA_SEGMENT_OVERHEAD);
+        // Peers size their segments from their own MTU: Xray-core sends up to
+        // `mtu - 18` bytes of data without counting the header and cipher on top,
+        // so a segment can be longer than ours. Accept any length the datagram holds.
+        let max_data_len = usize::from(u16::MAX);
 
         let mut buf = vec![0u8; 65_535];
         loop {

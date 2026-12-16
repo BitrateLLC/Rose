@@ -197,3 +197,45 @@ async fn websocket_over_builtin_tls13() {
     assert_eq!(body, b"wss-ok");
     srv_handle.await.unwrap();
 }
+
+/// Upgrades with `path` against a server on `/` and returns the status line and the early
+/// data the server got.
+async fn upgrade_on_root(path: &str, path_early_data: bool) -> (String, Vec<u8>) {
+    let server = WsServer::new(
+        ServerConfig::new(Endpoint::new("127.0.0.1", 0))
+            .with_path("/")
+            .with_path_early_data(path_early_data),
+    );
+    let (mut client, peer) = spawn_tcp_pair().await;
+    let srv = tokio::spawn(async move {
+        let mut early = Vec::new();
+        if let Ok((_peer, ws)) = server.accept_connection(peer).await {
+            ws.into_split().0.read_to_end(&mut early).await.unwrap();
+        }
+        early
+    });
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut status = Vec::new();
+    while !status.ends_with(b"\r\n") {
+        status.push(client.read_u8().await.unwrap());
+    }
+    client
+        .write_all(&build_masked_client_frame(0x8, [1, 2, 3, 4], b""))
+        .await
+        .ok();
+    (String::from_utf8(status).unwrap(), srv.await.unwrap())
+}
+
+/// On `/`, every base64url-like path would pass as early data, so that form is opt-in.
+#[tokio::test]
+async fn early_data_in_the_path_is_opt_in() {
+    let (status, _) = upgrade_on_root("/ZWFybHkh", false).await;
+    assert!(status.starts_with("HTTP/1.1 404"), "{status}");
+    let (status, early) = upgrade_on_root("/ZWFybHkh", true).await;
+    assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+    assert_eq!(early, b"early!");
+}
