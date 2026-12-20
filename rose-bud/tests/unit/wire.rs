@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{has_empty_initial_source_cid, put_varint, zero_rtt_parameters};
+use crate::config::put_varint;
 
 fn long(
     first: u8,
@@ -217,42 +217,3 @@ fn first_flight_frames() {
     }
 }
 
-#[test]
-fn zero_rtt_parameter_encoding() {
-    // id, length, value: initial_max_data, initial_max_stream_data_bidi_local/remote,
-    // initial_max_streams_bidi, max_datagram_frame_size.
-    let expected: Vec<u8> = [
-        &[0x04, 0x04, 0x80, 0x10, 0x00, 0x00][..],
-        &[0x05, 0x04, 0x80, 0x20, 0x00, 0x00],
-        &[0x06, 0x04, 0x80, 0x20, 0x00, 0x00],
-        &[0x08, 0x02, 0x40, 0x40],
-        &[0x20, 0x02, 0x44, 0xb0],
-    ]
-    .concat();
-    assert_eq!(zero_rtt_parameters(), expected);
-}
-
-#[test]
-fn initial_source_connection_id_check() {
-    let base = zero_rtt_parameters();
-    assert!(!has_empty_initial_source_cid(&[]));
-    assert!(!has_empty_initial_source_cid(&base));
-    assert!(has_empty_initial_source_cid(&[0x0f, 0x00]));
-    let with = |extra: &[u8]| [&base[..], extra].concat();
-    assert!(has_empty_initial_source_cid(&with(&[0x0f, 0x00])));
-    assert!(has_empty_initial_source_cid(
-        &[&[0x0f, 0x00][..], &base].concat()
-    ));
-    // Non-empty, duplicated, or in a truncated encoding.
-    assert!(!has_empty_initial_source_cid(&with(&[0x0f, 0x01, 0xaa])));
-    assert!(!has_empty_initial_source_cid(&with(&[
-        0x0f, 0x00, 0x0f, 0x00
-    ])));
-    assert!(!has_empty_initial_source_cid(&with(&[0x0f])));
-    assert!(!has_empty_initial_source_cid(&with(&[
-        0x0f, 0x00, 0x21, 0x05, 0x00
-    ])));
-    assert!(!has_empty_initial_source_cid(&with(&[0x0f, 0x00, 0x21])));
-    // A two-byte encoding of the same id is the same parameter.
-    assert!(has_empty_initial_source_cid(&with(&[0x40, 0x0f, 0x00])));
-}

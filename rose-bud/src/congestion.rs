@@ -91,7 +91,6 @@
 //! is sampled while the gate is closed and says nothing about the sending rate; use
 //! [`Brutal::pacing_rate`].
 
-use crate::hop::HopShared;
 use quinn::VarInt;
 use quinn::congestion::{Controller, ControllerFactory, CubicConfig};
 use quinn_proto::RttEstimator;
@@ -834,24 +833,10 @@ impl PathKick {
 /// it on).
 pub(crate) struct AckWitness {
     inner: SharedControllerFactory,
-    hop: Option<Arc<HopShared>>,
     kick: Arc<PathKick>,
 }
 
 impl AckWitness {
-    /// For a client with a port set. Wraps `inner`, or quinn's default controller when
-    /// there is none.
-    pub(crate) fn wrap(
-        inner: Option<SharedControllerFactory>,
-        hop: Arc<HopShared>,
-    ) -> SharedControllerFactory {
-        Arc::new(Self {
-            inner: inner.unwrap_or_else(cubic_factory),
-            kick: hop.kick().clone(),
-            hop: Some(hop),
-        })
-    }
-
     /// For a connection of a server on several ports.
     pub(crate) fn kicked(
         inner: Option<SharedControllerFactory>,
@@ -859,7 +844,6 @@ impl AckWitness {
     ) -> SharedControllerFactory {
         Arc::new(Self {
             inner: inner.unwrap_or_else(cubic_factory),
-            hop: None,
             kick,
         })
     }
@@ -874,7 +858,6 @@ impl ControllerFactory for AckWitness {
         self.kick.path_changed();
         Box::new(Witnessed {
             inner: self.inner.clone().build(now, current_mtu),
-            hop: self.hop.clone(),
             sign: PathSign {
                 kick: self.kick.clone(),
                 copied: AtomicBool::new(false),
@@ -902,7 +885,6 @@ impl ControllerFactory for AckWitness {
 /// number is, at the latest with the first call that sent that many.
 struct Witnessed {
     inner: Box<dyn Controller>,
-    hop: Option<Arc<HopShared>>,
     sign: PathSign,
     mtu: u16,
     /// Bytes in flight, as far as a controller is told.
@@ -957,9 +939,6 @@ impl Controller for Witnessed {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        if let Some(hop) = &self.hop {
-            hop.note_ack();
-        }
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
@@ -1018,7 +997,6 @@ impl Controller for Witnessed {
         // quinn clones the controller for a new path, on which nothing is in flight.
         Box::new(Self {
             inner: self.inner.clone_box(),
-            hop: self.hop.clone(),
             sign: PathSign {
                 kick: self.sign.kick.clone(),
                 copied: AtomicBool::new(true),
@@ -1051,8 +1029,7 @@ impl Controller for Witnessed {
 /// The controllers of a connection, or of every connection of a listener, share one
 /// of these and report a window without bound once it is open. It is opened for
 /// connections that are closed already, which send that packet and nothing else,
-/// by closing through it ([`ClosePass::close`], [`ClosePass::close_endpoint`]), or
-/// for one that was closed some other way ([`ClosePass::release`]).
+/// by closing through it ([`ClosePass::close_endpoint`]).
 #[derive(Default)]
 pub(crate) struct ClosePass {
     open: AtomicBool,
@@ -1068,19 +1045,6 @@ impl ClosePass {
             inner: inner.unwrap_or_else(cubic_factory),
             pass: self.clone(),
         })
-    }
-
-    /// Closes `connection`, whose controllers were built by a factory this wrapped.
-    ///
-    /// The order matters. Closed first, the connection has nothing left to send but
-    /// the packet that says so when the window opens: no data leaves past the window.
-    /// The connection's driver may have looked in between and found the window full,
-    /// and nothing would wake it again; closing a closed connection changes nothing
-    /// and wakes it.
-    pub(crate) fn close(&self, connection: &quinn::Connection, error_code: VarInt, reason: &[u8]) {
-        connection.close(error_code, reason);
-        self.open.store(true, Ordering::Release);
-        connection.close(error_code, reason);
     }
 
     /// Closes every connection of `endpoint`, whose controllers were all built by
@@ -1101,29 +1065,6 @@ impl ClosePass {
         endpoint.close(error_code, reason);
         self.open.store(true, Ordering::Release);
         endpoint.close(error_code, reason);
-    }
-
-    /// Opens the pass for a `connection` that is closed already, by whatever closed
-    /// it, and does nothing for one that is not. A connection is closed without the
-    /// pass by quinn itself, which does that when a packet it received breaks the
-    /// protocol, and by whoever calls quinn's own `close`.
-    ///
-    /// The driver found the window full when the connection was closed. With the
-    /// pass open and nothing else, it looks again when a packet of the peer comes,
-    /// or at the latest when the timer that ends the connection runs out, three
-    /// probe timeouts after the close: quinn that closes a connection by itself
-    /// tells whoever waits for the end only after its driver has given up. So the
-    /// driver is woken here. Closing once more would do it, and would put
-    /// `LocallyClosed` in the place of the reason the connection has. Setting a limit
-    /// of the connection wakes it as well (quinn `connection.rs`,
-    /// `Connection::set_send_window`), and the limit on what a closed connection
-    /// keeps to send limits nothing: it takes nothing more.
-    pub(crate) fn release(&self, connection: &quinn::Connection) {
-        if connection.close_reason().is_none() {
-            return;
-        }
-        self.open.store(true, Ordering::Release);
-        connection.set_send_window(0);
     }
 
     fn is_open(&self) -> bool {

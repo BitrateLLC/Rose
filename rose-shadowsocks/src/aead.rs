@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub(crate) const MAX_CHUNK_PAYLOAD: usize = 0x3fff;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ClassicAeadUser {
     pub name: Option<String>,
     pub master_key: Vec<u8>,

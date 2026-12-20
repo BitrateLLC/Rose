@@ -534,6 +534,8 @@ impl ShadowsocksServer {
     ) -> Result<()> {
         let inbound = Arc::new(socket);
         let mut buf = vec![0u8; 65_535];
+        // The user each classic client address last authenticated as, to try first.
+        let mut last_users: HashMap<SocketAddr, ClassicAeadUser> = HashMap::new();
         let reap_period = self
             .state
             .udp_session_timeout
@@ -565,7 +567,13 @@ impl ShadowsocksServer {
                     if self.state.method.is_2022() {
                         self.dispatch_ss2022_udp_packet(&inbound, &sessions, client_addr, packet);
                     } else {
-                        self.dispatch_aead_udp_packet(&inbound, &sessions, client_addr, packet);
+                        self.dispatch_aead_udp_packet(
+                            &inbound,
+                            &sessions,
+                            &mut last_users,
+                            client_addr,
+                            packet,
+                        );
                     }
                 }
             }
@@ -576,22 +584,10 @@ impl ShadowsocksServer {
         &self,
         inbound: &Arc<UdpSocket>,
         sessions: &Arc<Mutex<HashMap<UdpSessionKey, Arc<UdpNatSession>>>>,
+        last_users: &mut HashMap<SocketAddr, ClassicAeadUser>,
         client_addr: SocketAddr,
         packet: &[u8],
     ) {
-        let key = UdpSessionKey::Classic(client_addr);
-        let hint = {
-            let map = sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.get(&key).and_then(|s| {
-                s.classic_user
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-            })
-        };
-
         let single_candidate;
         let multi_snapshot;
         let candidates: &[ClassicAeadUser] = if let Some(store) = &self.state.classic_users {
@@ -606,10 +602,26 @@ impl ShadowsocksServer {
         };
 
         let Ok((dest, payload, user_name, matched_key)) =
-            aead::decode_udp_packet_multi(self.state.method, candidates, hint.as_ref(), packet)
+            aead::decode_udp_packet_multi(
+                self.state.method,
+                candidates,
+                last_users.get(&client_addr),
+                packet,
+            )
         else {
             return;
         };
+        let user = ClassicAeadUser {
+            name: user_name.clone(),
+            master_key: matched_key.clone(),
+        };
+        if last_users.get(&client_addr) != Some(&user) {
+            if last_users.len() >= MAX_UDP_SESSIONS {
+                last_users.clear();
+            }
+            last_users.insert(client_addr, user.clone());
+        }
+        let key = UdpSessionKey::Classic(client_addr, user);
         let Ok(permit) = self.state.udp_dispatch_limiter.clone().try_acquire_owned() else {
             return;
         };
@@ -619,18 +631,6 @@ impl ShadowsocksServer {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut evicted = Vec::new();
-            let need_replace = map.get(&key).is_some_and(|existing| {
-                let guard = existing
-                    .classic_user
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.as_ref().is_some_and(|cur| {
-                    cur.master_key != matched_key || cur.name != user_name
-                })
-            });
-            if need_replace && let Some(old) = map.remove(&key) {
-                evicted.push(old);
-            }
             if !map.contains_key(&key) {
                 evict_udp_sessions_if_full(
                     &mut map,
@@ -643,13 +643,6 @@ impl ShadowsocksServer {
                 map.entry(key)
                     .or_insert_with(|| Arc::new(UdpNatSession::new(client_addr, None))),
             );
-            *entry
-                .classic_user
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ClassicAeadUser {
-                name: user_name.clone(),
-                master_key: matched_key.clone(),
-            });
             (entry, evicted)
         };
         for old in evicted {
@@ -819,9 +812,10 @@ impl ShadowsocksServer {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum UdpSessionKey {
-    Classic(SocketAddr),
+    /// Users behind one relay can share a source address, so the user is part of the key.
+    Classic(SocketAddr, ClassicAeadUser),
     Ss2022(u64),
 }
 
@@ -832,7 +826,6 @@ pub(crate) struct UdpNatSession {
     v4: Mutex<Option<(Arc<UdpSocket>, tokio::task::JoinHandle<()>)>>,
     v6: Mutex<Option<(Arc<UdpSocket>, tokio::task::JoinHandle<()>)>>,
     ss2022: Mutex<Option<Ss2022UdpSessionState>>,
-    classic_user: Mutex<Option<ClassicAeadUser>>,
 }
 
 impl UdpNatSession {
@@ -844,7 +837,6 @@ impl UdpNatSession {
             v4: Mutex::new(None),
             v6: Mutex::new(None),
             ss2022: Mutex::new(ss2022),
-            classic_user: Mutex::new(None),
         }
     }
 
@@ -927,7 +919,7 @@ fn evict_udp_sessions_if_full(
         let Some(oldest_key) = map
             .iter()
             .min_by_key(|(_, session)| session.last_active())
-            .map(|(k, _)| *k)
+            .map(|(k, _)| k.clone())
         else {
             break;
         };

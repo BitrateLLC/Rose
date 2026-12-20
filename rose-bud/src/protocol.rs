@@ -7,7 +7,7 @@ use crate::config::{get_varint, put_varint};
 use crate::quic::QuicPolicy;
 use crate::{Error, Result};
 use rose_core::Destination;
-use rose_core::address::{encode_socks5_destination, read_socks5_destination};
+use rose_core::address::read_socks5_destination;
 use std::fmt;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -138,13 +138,6 @@ fn field_varint(value: &[u8]) -> Result<u64> {
     }
 }
 
-fn field_byte(value: &[u8]) -> Result<u8> {
-    match value {
-        [byte] => Ok(*byte),
-        _ => Err(Error::Protocol("malformed byte field")),
-    }
-}
-
 fn clamp_table(size: u64) -> u32 {
     size.min(u64::from(MAX_FLOW_TABLE_SIZE)) as u32
 }
@@ -161,21 +154,6 @@ fn find_message(bytes: &[u8], wanted: u64) -> Result<Option<&[u8]>> {
 }
 
 impl Hello {
-    /// Encodes the hello as one TLV message, ready to be used as the handshake's client
-    /// hello bytes.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut fields = Vec::with_capacity(24);
-        put_tlv_varint(&mut fields, HELLO_RX_RATE, self.rx_rate);
-        put_tlv_varint(&mut fields, HELLO_FEATURES, self.features);
-        put_tlv_varint(
-            &mut fields,
-            HELLO_FLOW_TABLE,
-            u64::from(self.flow_table_size),
-        );
-        let mut out = Vec::with_capacity(fields.len() + 4);
-        put_tlv(&mut out, MSG_HELLO, &fields);
-        out
-    }
 
     /// Decodes the client hello bytes of a handshake. Unknown messages and unknown fields
     /// are skipped; a missing hello message or field keeps its default.
@@ -218,28 +196,6 @@ impl Settings {
         out
     }
 
-    /// Decodes the server settings bytes of a handshake. Unknown messages and unknown
-    /// fields are skipped; a missing settings message or field keeps its default.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut settings = Self::default();
-        let Some(fields) = find_message(bytes, MSG_SETTINGS)? else {
-            return Ok(settings);
-        };
-        for record in Tlvs(fields) {
-            let (ty, value) = record?;
-            match ty {
-                SETTINGS_UDP => settings.udp = field_byte(value)? != 0,
-                SETTINGS_RX_RATE => settings.rx_rate = field_varint(value)?,
-                SETTINGS_FLOW_TABLE => settings.flow_table_size = clamp_table(field_varint(value)?),
-                // An advice this version does not know is treated as no advice.
-                SETTINGS_QUIC => {
-                    settings.quic = QuicPolicy::from_wire(field_byte(value)?).unwrap_or_default()
-                }
-                _ => {}
-            }
-        }
-        Ok(settings)
-    }
 }
 
 /// Result of a stream request, the first byte of the server's response.
@@ -259,8 +215,6 @@ pub enum Status {
     Denied,
     /// The request was malformed or used an unknown command.
     BadRequest,
-    /// A code this version does not know.
-    Other(u8),
 }
 
 impl Status {
@@ -273,20 +227,6 @@ impl Status {
             Self::TimedOut => 0x04,
             Self::Denied => 0x05,
             Self::BadRequest => 0x06,
-            Self::Other(code) => code,
-        }
-    }
-
-    pub fn from_wire(code: u8) -> Self {
-        match code {
-            0x00 => Self::Ok,
-            0x01 => Self::Failed,
-            0x02 => Self::Refused,
-            0x03 => Self::Unreachable,
-            0x04 => Self::TimedOut,
-            0x05 => Self::Denied,
-            0x06 => Self::BadRequest,
-            other => Self::Other(other),
         }
     }
 
@@ -310,19 +250,6 @@ impl Status {
             _ => Self::Failed,
         }
     }
-
-    /// The I/O error kind a failed request is reported as on the client.
-    pub fn io_error_kind(self) -> io::ErrorKind {
-        match self {
-            Self::Ok => io::ErrorKind::Other,
-            Self::Refused => io::ErrorKind::ConnectionRefused,
-            Self::Unreachable => io::ErrorKind::HostUnreachable,
-            Self::TimedOut => io::ErrorKind::TimedOut,
-            Self::Denied => io::ErrorKind::PermissionDenied,
-            Self::BadRequest => io::ErrorKind::InvalidInput,
-            Self::Failed | Self::Other(_) => io::ErrorKind::Other,
-        }
-    }
 }
 
 impl fmt::Display for Status {
@@ -335,29 +262,8 @@ impl fmt::Display for Status {
             Self::TimedOut => f.write_str("connection timed out"),
             Self::Denied => f.write_str("denied by policy"),
             Self::BadRequest => f.write_str("bad request"),
-            Self::Other(code) => write!(f, "status 0x{code:02x}"),
         }
     }
-}
-
-/// Appends a TCP stream request: `0x01 | address | varint padding length | padding`.
-///
-/// The address is `type(1) | address | port(2)` with the SOCKS5 type values (1 = IPv4,
-/// 3 = domain name with a length byte, 4 = IPv6). The padding is zero bytes; it travels
-/// encrypted and only its length matters.
-pub fn encode_tcp_request(
-    destination: &Destination,
-    padding: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    if padding as u64 > MAX_PADDING {
-        return Err(Error::Protocol("padding too long"));
-    }
-    out.push(CMD_TCP_CONNECT);
-    encode_socks5_destination(destination, out)?;
-    put_varint(out, padding as u64);
-    out.resize(out.len() + padding, 0);
-    Ok(())
 }
 
 /// Reads a varint from a stream.
@@ -408,13 +314,6 @@ pub fn encode_tcp_response(status: Status, padding: usize) -> Vec<u8> {
     put_varint(&mut out, padding as u64);
     out.resize(out.len() + padding, 0);
     out
-}
-
-/// Reads a stream response up to and including its padding and returns its status.
-pub async fn read_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Status> {
-    let status = Status::from_wire(reader.read_u8().await?);
-    skip_padding(reader).await?;
-    Ok(status)
 }
 
 /// A random padding length in `0..=min(max, MAX_PADDING)`.

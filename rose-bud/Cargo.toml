@@ -2,7 +2,7 @@
 name = "rose-bud"
 version = "0.1.0"
 edition = "2024"
-description = "An async Tokio pure-Rust server and client library for the Bud UDP proxy protocol: QUIC transport machinery with a Noise-style 0-RTT handshake in place of TLS, a zero-overhead datagram mask, TCP and UDP relay, selectable congestion control, and an optional HTTP/3 appearance"
+description = "An async Tokio pure-Rust server library for the Bud UDP proxy protocol: QUIC transport machinery with a Noise-style 0-RTT handshake in place of TLS, a zero-overhead datagram mask, TCP and UDP relay, selectable congestion control, and an optional HTTP/3 appearance"
 license = "GPL-3.0-or-later"
 readme = "README.md"
 include = ["/src/", "/tests/", "/LICENSE", "/README.md", "/PROTOCOL.md"]
@@ -33,10 +33,6 @@ thiserror = "2"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
-
-[[bin]]
-name = "bud-client"
-path = "src/bin/bud-client.rs"
 
 [[bin]]
 name = "bud-server"

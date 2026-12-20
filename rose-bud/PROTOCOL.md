@@ -1125,9 +1125,8 @@ Not implemented in the proxy layer:
   side with the socket's normal close, not with a forced RST.
 * **A way for a server to say that it is alive but will not answer.** A client whose
   key, server key or clock is wrong sees exactly what a client of a server that is
-  down sees. The client of this implementation reports every failed attempt with the
-  address it tried, and with what to check when the attempt timed out
-  (`BudClient::failures`; the command line prints it).
+  down sees. A client should report every failed attempt with the address it tried,
+  and with what to check when the attempt timed out.
 * **Addresses of a server beyond the one that answers.** A client given a name with
   several addresses, or several addresses, tries them in turn: a new attempt goes to
   the address after the one that failed last, and an address that answered is kept.
@@ -1347,17 +1346,15 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   no acknowledgements: closed with a full window, a connection never tells its peer,
   which keeps its end until its idle timeout. Every controller here therefore reports
   a window without bound once its connection was closed through this implementation
-  (`ClosePass` in `congestion.rs`): the connection a client closes or gives up
-  (`BudClient::close`, `BudConnection::close`, `BudConnecting::close`), an attempt
-  whose handshake timed out, and every connection of a listener that is closed
-  (`BudListener::close`, the orderly shutdown of section 5.6). A `BudClient` does the
-  same for a connection of its own that anything else closed, as soon as it learns of
-  it: the library's own `close`, or the library itself, which closes a connection
-  when a packet it received breaks the protocol or exceeds what the library keeps
-  (1024 gaps in the data of one stream, for one).
+  (`ClosePass` in `congestion.rs`): every connection of a listener that is closed
+  (`BudListener::close`, the orderly shutdown of section 5.6). A client built on the
+  same library has to do the same for the connections it closes or gives up, for an
+  attempt whose handshake timed out, and for a connection that anything else closed:
+  the library's own `close`, or the library itself, which closes a connection when a
+  packet it received breaks the protocol or exceeds what the library keeps (1024 gaps
+  in the data of one stream, for one).
 
-  Not covered is one connection of a server, and one that is held without a
-  `BudClient` (`BudConnecting`, `BudConnection`), when it is closed by the library's
+  Not covered is one connection of a server when it is closed by the library's
   own `close`, by the library itself, or by dropping its last handle. The window of
   a server's connections is opened for all connections of a listener at once, so it
   cannot be opened for one. A server closes one connection in two places: one whose
@@ -1841,7 +1838,7 @@ a declared rate at the link's, 5 of 12 downloads ended that way after 18 to 22
 seconds with 16 MiB per stream, none of 30 with 8 MiB. (The count of pieces grows
 with what waits behind a hole, not only with the holes: pieces that were merged once
 are not merged again with what later fills the holes between them.) Windows set by hand
-(`--receive-window`, or the fields of `BudTransport` with
+(the fields of `BudTransport` with
 `cap_windows_for_declared_rates` switched off) are used as given; whoever raises
 them towards a Brutal sender should declare a rate the path carries. A sender that
 answers loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and
@@ -2056,10 +2053,9 @@ taken from one opens on the other no more than random bytes do. For the same rea
 a recorded message 1 cannot be replayed, on any connection, and the server keeps no
 table of them and reads no clock.
 
-A response with any other status than `200` is a refusal (`Error::Refused` with the
-status, in this implementation). A client MUST NOT open a stream between sending the
-request and reading the response, and MUST treat a `200` whose body is not a message
-2 that opens as a failed connection.
+A response with any other status than `200` is a refusal. A client MUST NOT open a
+stream between sending the request and reading the response, and MUST treat a `200`
+whose body is not a message 2 that opens as a failed connection.
 
 ### 19.4 What a server does with a request
 

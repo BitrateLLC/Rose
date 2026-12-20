@@ -442,14 +442,6 @@ fn is_token_any_case(name: &str) -> bool {
     is_token(&name.to_ascii_lowercase())
 }
 
-/// The status of a response from the fields of its HEADERS frame.
-pub(crate) fn parse_status(fields: &[Field]) -> Option<u16> {
-    let (name, value) = fields.first()?;
-    (name == ":status" && value.len() == 3)
-        .then(|| value.parse().ok())
-        .flatten()
-}
-
 // ---------- RFC 9204 appendix A: the static table ----------
 
 const STATIC_TABLE: [(&str, &str); 99] = [

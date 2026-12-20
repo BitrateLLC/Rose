@@ -423,23 +423,6 @@ fn connect_has_a_method_and_an_authority_alone() {
 }
 
 #[test]
-fn a_status_is_three_digits_in_the_first_field() {
-    assert_eq!(parse_status(&[field(":status", "200")]), Some(200));
-    assert_eq!(
-        parse_status(&[field(":status", "405"), field("allow", "GET, HEAD")]),
-        Some(405)
-    );
-    assert_eq!(parse_status(&[field(":status", "20")]), None);
-    assert_eq!(parse_status(&[field(":status", "2000")]), None);
-    assert_eq!(parse_status(&[field(":status", "abc")]), None);
-    assert_eq!(
-        parse_status(&[field("date", "x"), field(":status", "200")]),
-        None
-    );
-    assert_eq!(parse_status(&[]), None);
-}
-
-#[test]
 fn a_headers_frame_is_its_type_its_length_and_the_section() {
     let frame = headers_frame(&[(":status", "200")]);
     // `:status 200` is static entry 25.

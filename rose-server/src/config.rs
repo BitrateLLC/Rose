@@ -2528,10 +2528,9 @@ mod tests {
         path.to_str().unwrap().replace('\\', "\\\\")
     }
 
-    /// A `tls` block with the certificate the tests of `rose-bud` use.
+    /// A `tls` block with the test certificate in `tests/fixtures`.
     fn bud_tls(more: &str) -> String {
-        let fixtures =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rose-bud/tests/common/h3");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         format!(
             r#""tls": {{ "cert_path": "{}", "key_path": "{}"{more} }}"#,
             json_path(&fixtures.join("leaf.pem")),

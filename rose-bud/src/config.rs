@@ -172,18 +172,6 @@ impl BudTransport {
         }
     }
 
-    /// Defaults for a client: those of a server, with a 20 s keep-alive.
-    ///
-    /// The initial RTT of 100 ms decides when a first flight that got no answer is sent
-    /// again: after about 300 ms instead of the second that quinn's default of 333 ms
-    /// makes it.
-    pub fn client_default() -> Self {
-        Self {
-            keep_alive_interval: Some(Duration::from_secs(20)),
-            ..Self::server_default()
-        }
-    }
-
     /// These settings for a connection whose peer may send at a declared rate; see
     /// [`BudTransport::cap_windows_for_declared_rates`].
     pub(crate) fn towards_declared_rate(mut self) -> Self {
@@ -386,25 +374,6 @@ pub(crate) fn has_empty_initial_source_cid(mut params: &[u8]) -> bool {
         params = &params[len..];
     }
     found
-}
-
-/// The transport parameters a client assumes for the server before message 2 arrives,
-/// in wire encoding.
-pub(crate) fn zero_rtt_parameters() -> Vec<u8> {
-    let mut out = Vec::with_capacity(48);
-    let mut put = |id: u64, value: u64| {
-        let mut encoded = Vec::with_capacity(8);
-        put_varint(&mut encoded, value);
-        put_varint(&mut out, id);
-        put_varint(&mut out, encoded.len() as u64);
-        out.extend_from_slice(&encoded);
-    };
-    put(0x04, u64::from(ZERO_RTT_MAX_DATA)); // initial_max_data
-    put(0x05, u64::from(ZERO_RTT_MAX_STREAM_DATA)); // initial_max_stream_data_bidi_local
-    put(0x06, u64::from(ZERO_RTT_MAX_STREAM_DATA)); // initial_max_stream_data_bidi_remote
-    put(0x08, u64::from(ZERO_RTT_MAX_BIDI_STREAMS)); // initial_max_streams_bidi
-    put(0x20, u64::from(ZERO_RTT_MAX_DATAGRAM_FRAME)); // max_datagram_frame_size
-    out
 }
 
 #[cfg(test)]

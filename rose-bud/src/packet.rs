@@ -6,7 +6,6 @@
 
 use crate::congestion::PathKick;
 use crate::crypto::{self, HASH_LEN, TAG_LEN};
-use crate::hop::HopShared;
 use crate::keys::Deployment;
 use crate::socket::ReplyPorts;
 use aes::Aes128;
@@ -84,24 +83,6 @@ impl BudCipher {
             return Self::Aes128Gcm;
         }
         Self::ChaCha20Poly1305
-    }
-
-    /// Whether the handshake that takes the place of TLS can choose this cipher.
-    pub(crate) fn is_stealth(self) -> bool {
-        !matches!(self, Self::Aes256Gcm)
-    }
-
-    /// Value of the cipher field in the handshake flags.
-    ///
-    /// [`BudCipher::Aes256Gcm`] has none. No session is made for it: a connector
-    /// refuses the configuration, and [`BudCipher::from_id`] names it for no value. So
-    /// that this and the keys below stay total without a panic, it is written as
-    /// AES-128-GCM here and there, which is what both ends would then run.
-    pub(crate) fn id(self) -> u16 {
-        match self {
-            Self::Aes128Gcm | Self::Aes256Gcm => 0,
-            Self::ChaCha20Poly1305 => 1,
-        }
     }
 
     pub(crate) fn from_id(id: u16) -> Option<Self> {
@@ -484,7 +465,6 @@ pub(crate) fn handshake_keys(
 /// several ports together with the handle of the packet's connection.
 #[derive(Clone)]
 pub(crate) enum Binding {
-    Client(Arc<HopShared>),
     Server {
         replies: Arc<ReplyPorts>,
         kick: Arc<PathKick>,
@@ -498,7 +478,6 @@ impl Binding {
     /// [`BoundKey::decrypt`] on `fresh`. `handshake`: it was a Handshake packet.
     fn authenticated(&self, tag: &[u8; TAG_LEN], fresh: bool, handshake: bool) {
         match self {
-            Self::Client(hop) => hop.authenticated(tag, fresh),
             Self::Server {
                 replies,
                 kick,

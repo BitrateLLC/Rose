@@ -2,10 +2,8 @@ use super::*;
 
 #[test]
 fn default_windows_fit_the_fixed_zero_rtt_parameters() {
-    for transport in [
-        BudTransport::server_default(),
-        BudTransport::client_default(),
-    ] {
+    {
+        let transport = BudTransport::server_default();
         transport.validate_server().unwrap();
         transport.build().unwrap();
         // The largest window a stream opened with 0-RTT can grow into: a stream is
@@ -36,10 +34,8 @@ fn brutal_connections_send_without_segmentation_offload() {
             _ => panic!("no segmentation offload setting in {built}"),
         }
     };
-    for mut transport in [
-        BudTransport::server_default(),
-        BudTransport::client_default(),
-    ] {
+    {
+        let mut transport = BudTransport::server_default();
         // quinn's default and the other controllers keep it.
         assert!(offload(&transport));
         transport.congestion = Some(crate::congestion::bbr_factory());
@@ -62,10 +58,8 @@ fn brutal_connections_send_without_segmentation_offload() {
 /// connection, three paused downloads stopped every other stream of the tunnel.
 #[test]
 fn a_few_stalled_streams_do_not_use_up_the_connection_window() {
-    for transport in [
-        BudTransport::server_default(),
-        BudTransport::client_default(),
-    ] {
+    {
+        let transport = BudTransport::server_default();
         let stream = u64::from(transport.stream_receive_window);
         let connection = u64::from(transport.receive_window);
         let tolerated = (connection - connection / 8) / stream;
@@ -80,7 +74,7 @@ fn a_few_stalled_streams_do_not_use_up_the_connection_window() {
 
 #[test]
 fn windows_towards_a_declared_rate_are_those_of_hysteria() {
-    let capped = BudTransport::client_default().towards_declared_rate();
+    let capped = BudTransport::server_default().towards_declared_rate();
     assert_eq!(capped.stream_receive_window, 8 << 20);
     assert_eq!(capped.receive_window, 20 << 20);
     // A server may offer them to 0-RTT clients.
@@ -92,14 +86,14 @@ fn windows_towards_a_declared_rate_are_those_of_hysteria() {
     );
 
     // Smaller windows stay, and the cap can be switched off.
-    let mut small = BudTransport::client_default();
+    let mut small = BudTransport::server_default();
     (small.stream_receive_window, small.receive_window) = (4 << 20, 16 << 20);
     let small = small.towards_declared_rate();
     assert_eq!(
         (small.stream_receive_window, small.receive_window),
         (4 << 20, 16 << 20)
     );
-    let mut free = BudTransport::client_default();
+    let mut free = BudTransport::server_default();
     free.cap_windows_for_declared_rates = false;
     let free = free.towards_declared_rate();
     assert_eq!(

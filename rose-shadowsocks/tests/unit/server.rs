@@ -848,3 +848,56 @@ async fn classic_aead_multi_user_tcp_and_udp_and_update_users() {
     udp_echo.await.unwrap();
     udp_task.abort();
 }
+
+/// Two users behind one relay can share a source address. A packet from one must not
+/// end the other's session, or replies still on their way are lost.
+#[tokio::test]
+async fn classic_users_sharing_a_source_address_keep_their_own_udp_sessions() {
+    let method = Method::Aes256Gcm;
+    let server = ShadowsocksServer::new(
+        ServerConfig::new(Endpoint::new("127.0.0.1", 0), method, "").with_users(vec![
+            ShadowsocksUser::new("alice-secret").with_name("alice"),
+            ShadowsocksUser::new("bob-secret").with_name("bob"),
+        ]),
+    )
+    .unwrap();
+    let ss_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ss_addr = ss_udp.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve_udp_socket(ss_udp).await;
+    });
+
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 2048];
+    let mut sent = Vec::new();
+    for (password, message) in [
+        (&b"alice-secret"[..], &b"from alice"[..]),
+        (&b"bob-secret"[..], &b"from bob"[..]),
+    ] {
+        let key = evp_bytes_to_key(password, method.key_len());
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = Destination::from(target.local_addr().unwrap());
+        let packet = aead::encode_udp_packet(method, &key, &destination, message).unwrap();
+        relay.send_to(&packet, ss_addr).await.unwrap();
+        let (n, from) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], message);
+        sent.push((key, target, from, message));
+    }
+
+    // Both targets answer only now, after the other user's packet went through.
+    for (key, target, from, message) in sent {
+        target.send_to(message, from).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
+            .await
+            .expect("the reply is delivered")
+            .unwrap();
+        let user = ClassicAeadUser {
+            name: None,
+            master_key: key,
+        };
+        let (_, reply, _, _) =
+            aead::decode_udp_packet_multi(method, &[user], None, &buf[..n]).unwrap();
+        assert_eq!(reply, message);
+    }
+    server_task.abort();
+}

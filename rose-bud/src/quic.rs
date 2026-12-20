@@ -115,14 +115,6 @@ impl QuicPolicy {
         }
     }
 
-    pub(crate) fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Auto),
-            1 => Some(Self::Block),
-            2 => Some(Self::Tunnel),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for QuicPolicy {

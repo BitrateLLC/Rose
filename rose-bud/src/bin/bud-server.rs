@@ -10,12 +10,14 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 Usage:
   bud-server --key PRIVATE_KEY (--user NAME:KEY | --user-secret NAME:TEXT)... [options]
+  bud-server keygen
+  bud-server pubkey PRIVATE_KEY
 
 Options:
   --listen ADDR:PORTS       UDP address to listen on (default 0.0.0.0:443). PORTS is a
                             port, or a list of ports and ranges such as 443,20000-20063
                             (at most 1024 ports) for clients that change port
-  --key PRIVATE_KEY         the server's private key (base64, from `bud-client keygen`)
+  --key PRIVATE_KEY         the server's private key (base64, from `bud-server keygen`)
   --user NAME:KEY           a user and its key (base64); may be repeated
   --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret (a
                             UUID or random text of at least 16 bytes, not a password)
@@ -317,6 +319,27 @@ async fn shutdown_signal() {
     }
 }
 
+/// `bud-server keygen` and `bud-server pubkey KEY`.
+fn key_tools() -> ExitCode {
+    use rose_bud::cli;
+    match cli::parse_args(std::env::args().skip(1)) {
+        Ok(cli::Command::Keygen) => print!("{}", cli::keygen()),
+        Ok(cli::Command::Pubkey(key)) => match cli::pubkey(&key) {
+            Ok(line) => print!("{line}"),
+            Err(error) => {
+                eprintln!("bud-server: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        Ok(cli::Command::Help) => println!("{}", usage()),
+        Err(error) => {
+            eprintln!("bud-server: {error}");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args = std::env::args().skip(1);
     if std::env::args()
@@ -325,6 +348,12 @@ fn main() -> ExitCode {
     {
         println!("{}", usage());
         return ExitCode::SUCCESS;
+    }
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|arg| matches!(arg.as_str(), "keygen" | "pubkey"))
+    {
+        return key_tools();
     }
     let config = match parse(args) {
         Ok(config) => config,

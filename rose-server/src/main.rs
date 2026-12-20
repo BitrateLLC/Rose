@@ -316,7 +316,6 @@ fn print_help() {
          \x20   rose uninstall [-d <INSTALL_DIR>]\n\
          \x20   rose bud keygen\n\
          \x20   rose bud pubkey <PRIVATE_KEY>\n\
-         \x20   rose bud client --server <HOST:PORT> --server-key <KEY> --user-key <KEY> [options]\n\
          \x20   rose --version\n\
          \x20   rose --help\n\
          \n\
@@ -327,7 +326,7 @@ fn print_help() {
          PROTOCOLS:\n\
          \x20   vless, vmess, trojan, shadowsocks, snell, snell-v6, socks, http,\n\
          \x20   mixed, dokodemo, anytls, naive, hysteria, hysteria2, tuic, masque,\n\
-         \x20   bud (experimental; `rose bud --help` for its key generator and SOCKS5 client)\n\
+         \x20   bud (experimental; `rose bud --help` for its key tools)\n\
          \n\
          TRANSPORTS:\n\
          \x20   tcp (tls/reality), ws, grpc, xhttp, httpupgrade, h2, quic, mkcp, obfs, shadowtls"
@@ -372,16 +371,13 @@ async fn wait_shutdown_signal() {
     }
 }
 
-/// Runs `rose bud ...`: the Bud key generator and the local SOCKS5 client.
-async fn run_bud(args: Vec<String>) -> ExitCode {
+/// Runs `rose bud ...`: the Bud key tools.
+fn run_bud(args: Vec<String>) -> ExitCode {
     use rose_bud::cli;
 
     match cli::parse_args(args) {
         Ok(cli::Command::Help) => {
-            println!(
-                "{}",
-                cli::usage("rose bud client", "rose bud keygen", "rose bud pubkey")
-            );
+            println!("{}", cli::usage("rose bud keygen", "rose bud pubkey"));
             ExitCode::SUCCESS
         }
         Ok(cli::Command::Keygen) => {
@@ -396,13 +392,6 @@ async fn run_bud(args: Vec<String>) -> ExitCode {
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::from(2)
-            }
-        },
-        Ok(cli::Command::Client(options)) => match cli::run_client("rose bud", *options).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("[ERROR] bud client failed: {err}");
-                ExitCode::FAILURE
             }
         },
         Err(err) => {
@@ -533,7 +522,7 @@ async fn main() -> ExitCode {
             println!("rose {VERSION}");
             ExitCode::SUCCESS
         }
-        Command::Bud(args) => run_bud(args).await,
+        Command::Bud(args) => run_bud(args),
         Command::Upgrade(args) => match manage::run_upgrade(args, VERSION) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -741,8 +730,8 @@ mod tests {
         ));
         // Options that `rose` itself knows (`-c`, `--help`) belong to the Bud tools here.
         assert!(matches!(
-            parse_args(args(&["rose", "bud", "client", "--server", "h:1", "-c", "--help"])),
-            Ok(Command::Bud(rest)) if rest == ["client", "--server", "h:1", "-c", "--help"]
+            parse_args(args(&["rose", "bud", "pubkey", "-c"])),
+            Ok(Command::Bud(rest)) if rest == ["pubkey", "-c"]
         ));
         assert!(matches!(
             parse_args(args(&["rose", "bud"])),

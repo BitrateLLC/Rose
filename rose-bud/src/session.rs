@@ -8,13 +8,12 @@
 //! a finish tag of Handshake CRYPTO data: sixteen bytes derived from the handshake, which
 //! only the peer of that handshake can know.
 
-use crate::config::{BUD_VERSION, MAX_SERVER_SETTINGS, zero_rtt_parameters};
+use crate::config::{BUD_VERSION, MAX_SERVER_SETTINGS};
 use crate::crypto::{self, HASH_LEN};
 use crate::flight::Flight;
-use crate::hop::HopShared;
-use crate::keys::{Deployment, ServerPublicKey, UserKey};
+use crate::keys::Deployment;
 use crate::listener::ServerShared;
-use crate::noise::{self, ClientHandshake, FINISH_LEN, TrafficSecrets};
+use crate::noise::{self, FINISH_LEN, TrafficSecrets};
 use crate::packet::{self, Binding, Bound, BudCipher, Level};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -23,10 +22,10 @@ use quinn::crypto::{
     HmacKey, KeyPair, Keys, PacketKey, Session, UnsupportedVersion,
 };
 use quinn_proto::transport_parameters::TransportParameters;
-use quinn_proto::{ConnectError, ConnectionId, Side, TransportError, TransportErrorCode};
+use quinn_proto::{ConnectionId, Side, TransportError, TransportErrorCode};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
@@ -69,16 +68,6 @@ pub struct BudHandshakeData {
     pub zero_rtt: bool,
 }
 
-/// Results of a client handshake, shared with the connection handle.
-#[derive(Default)]
-pub(crate) struct ClientOutcome {
-    pub(crate) settings: OnceLock<Vec<u8>>,
-    pub(crate) zero_rtt: OnceLock<bool>,
-    /// The server's finish tag was accepted: the handshake is over and no Initial
-    /// packet is of any use to this connection from here on.
-    pub(crate) peer_finished: AtomicBool,
-}
-
 fn protocol_violation(reason: &str) -> TransportError {
     TransportError {
         code: TransportErrorCode::PROTOCOL_VIOLATION,
@@ -109,85 +98,6 @@ pub(crate) fn decode_payload(payload: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
     Some(rest.split_at(len))
-}
-
-/// Client-side crypto configuration: one instance per connection attempt.
-pub(crate) struct ClientCrypto {
-    pub(crate) server_public: ServerPublicKey,
-    pub(crate) deployment: Deployment,
-    pub(crate) user_key: UserKey,
-    pub(crate) cipher: BudCipher,
-    pub(crate) client_hello: Vec<u8>,
-    /// The `ts` of message 1: the clock when the attempt began.
-    pub(crate) timestamp: u32,
-    pub(crate) outcome: Arc<ClientOutcome>,
-    /// The hopping state of a client with a port set: it is told of every packet
-    /// from the server that was authenticated (section 8.3 of `PROTOCOL.md`).
-    pub(crate) hop: Option<Arc<HopShared>>,
-}
-
-impl qcrypto::ClientConfig for ClientCrypto {
-    fn start_session(
-        self: Arc<Self>,
-        version: u32,
-        _server_name: &str,
-        params: &TransportParameters,
-    ) -> Result<Box<dyn Session>, ConnectError> {
-        Ok(Box::new(self.session(version, params)?))
-    }
-}
-
-impl ClientCrypto {
-    /// The session of [`qcrypto::ClientConfig::start_session`].
-    pub(crate) fn session(
-        self: Arc<Self>,
-        version: u32,
-        params: &TransportParameters,
-    ) -> Result<BudSession, ConnectError> {
-        if version != BUD_VERSION {
-            return Err(ConnectError::UnsupportedVersion);
-        }
-        let mut raw_params = Vec::new();
-        params.write(&mut raw_params);
-        let payload = encode_payload(&[], &raw_params, &self.client_hello);
-        let (handshake, first_message) = ClientHandshake::start(
-            &self.server_public,
-            &self.user_key,
-            self.cipher.id(),
-            self.timestamp,
-            &payload,
-            crypto::random_array(),
-        )
-        // Unreachable after `BudConnector::connect` validated the configuration.
-        .map_err(|e| ConnectError::InvalidServerName(format!("bud handshake setup: {e}")))?;
-        let fixed_params =
-            TransportParameters::read(Side::Client, &mut zero_rtt_parameters().as_slice())
-                .expect("fixed 0-RTT transport parameters are well-formed");
-        Ok(BudSession {
-            side: Side::Client,
-            deployment: self.deployment.clone(),
-            cipher: self.cipher,
-            stage: Stage::Hello,
-            incoming: Vec::new(),
-            secrets: None,
-            exporter: None,
-            next_secrets: None,
-            handshake_seen: Arc::new(AtomicBool::new(false)),
-            bound: self.hop.clone().map(|hop| Bound::new(Binding::Client(hop))),
-            peer_finish: None,
-            finish_received: Vec::new(),
-            peer_finished: false,
-            peer_params: None,
-            peer_payload: Vec::new(),
-            zero_rtt: false,
-            role: Role::Client {
-                config: self,
-                first_message: Some(first_message),
-                handshake: Some(handshake),
-                fixed_params: Box::new(fixed_params),
-            },
-        })
-    }
 }
 
 /// Server-side crypto configuration.
@@ -253,7 +163,7 @@ impl ServerCrypto {
             peer_params: None,
             peer_payload: Vec::new(),
             zero_rtt: false,
-            role: Role::Server {
+            server: ServerState {
                 shared: self.shared.clone(),
                 local_params,
                 reply: None,
@@ -290,20 +200,13 @@ enum Stage {
     Done,
 }
 
-enum Role {
-    Client {
-        config: Arc<ClientCrypto>,
-        first_message: Option<Vec<u8>>,
-        handshake: Option<ClientHandshake>,
-        fixed_params: Box<TransportParameters>,
-    },
-    Server {
-        shared: Arc<ServerShared>,
-        local_params: Vec<u8>,
-        reply: Option<Vec<u8>>,
-        early_secret: Option<[u8; HASH_LEN]>,
-        flight: Option<Arc<Flight>>,
-    },
+/// What the server's side of a handshake holds besides the secrets.
+struct ServerState {
+    shared: Arc<ServerShared>,
+    local_params: Vec<u8>,
+    reply: Option<Vec<u8>>,
+    early_secret: Option<[u8; HASH_LEN]>,
+    flight: Option<Arc<Flight>>,
 }
 
 pub(crate) struct BudSession {
@@ -341,57 +244,19 @@ pub(crate) struct BudSession {
     peer_params: Option<TransportParameters>,
     peer_payload: Vec<u8>,
     zero_rtt: bool,
-    role: Role,
+    server: ServerState,
 }
 
 impl BudSession {
-    /// Client: processes a complete message 2.
-    fn client_finish(&mut self, message_len: usize) -> Result<(), TransportError> {
-        let Role::Client {
-            config, handshake, ..
-        } = &mut self.role
-        else {
-            unreachable!("client_finish on a server session");
-        };
-        let handshake = handshake
-            .take()
-            .ok_or_else(|| protocol_violation("unexpected handshake message"))?;
-        let (payload, secrets) = handshake
-            .finish(&self.incoming[..message_len])
-            .map_err(|_| protocol_violation("server handshake message rejected"))?;
-        let (&flags, rest) = payload
-            .split_first()
-            .ok_or_else(|| protocol_violation("empty server handshake payload"))?;
-        let (raw_params, settings) = decode_payload(rest)
-            .ok_or_else(|| protocol_violation("malformed server handshake payload"))?;
-        if settings.len() > MAX_SERVER_SETTINGS {
-            return Err(protocol_violation("server settings too long"));
-        }
-        let params = TransportParameters::read(Side::Client, &mut &*raw_params)
-            .map_err(TransportError::from)?;
-        self.peer_params = Some(params);
-        self.peer_payload = settings.to_vec();
-        self.zero_rtt = flags & SERVER_FLAG_EARLY_DATA != 0;
-        let _ = config.outcome.settings.set(settings.to_vec());
-        let _ = config.outcome.zero_rtt.set(self.zero_rtt);
-        self.peer_finish = Some(secrets.finish_server);
-        self.secrets = Some(secrets);
-        self.stage = Stage::HandshakeKeys;
-        Ok(())
-    }
-
     /// Server: continues from the state the socket filter verified for this message 1.
     fn server_accept(&mut self) -> Result<(), TransportError> {
-        let Role::Server {
+        let ServerState {
             shared,
             local_params,
             reply,
             early_secret,
             flight,
-        } = &mut self.role
-        else {
-            unreachable!("server_accept on a client session");
-        };
+        } = &mut self.server;
         let mut ephemeral = [0u8; 32];
         ephemeral.copy_from_slice(&self.incoming[4..36]);
         // Only first flights the socket filter verified ever reach a session.
@@ -471,24 +336,13 @@ impl BudSession {
             return Err(protocol_violation("finish tag rejected"));
         }
         self.peer_finished = true;
-        match &mut self.role {
-            Role::Client { config, .. } => {
-                config.outcome.peer_finished.store(true, Ordering::Release);
-            }
-            Role::Server {
-                early_secret,
-                flight,
-                ..
-            } => {
-                // The handshake is over: nothing is opened under the 0-RTT secret from
-                // here on that quinn has no key for already.
-                if let Some(mut secret) = early_secret.take() {
-                    secret.zeroize();
-                }
-                if let Some(flight) = flight {
-                    flight.complete();
-                }
-            }
+        // The handshake is over: nothing is opened under the 0-RTT secret from here on
+        // that quinn has no key for already.
+        if let Some(mut secret) = self.server.early_secret.take() {
+            secret.zeroize();
+        }
+        if let Some(flight) = &self.server.flight {
+            flight.complete();
         }
         Ok(())
     }
@@ -511,37 +365,17 @@ impl Session for BudSession {
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
-        match &self.role {
-            Role::Server {
-                flight: Some(flight),
-                ..
-            } => Some(Box::new(flight.user.clone())),
-            _ => None,
-        }
+        let flight = self.server.flight.as_ref()?;
+        Some(Box::new(flight.user.clone()))
     }
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
-        match &self.role {
-            Role::Client { handshake, .. } => {
-                let handshake = handshake.as_ref()?;
-                Some(packet::early_keys(
-                    self.cipher,
-                    Side::Client,
-                    handshake.early_secret(),
-                ))
-            }
-            Role::Server { early_secret, .. } => {
-                let secret = early_secret.as_ref()?;
-                Some(packet::early_keys(self.cipher, Side::Server, secret))
-            }
-        }
+        let secret = self.server.early_secret.as_ref()?;
+        Some(packet::early_keys(self.cipher, Side::Server, secret))
     }
 
     fn early_data_accepted(&self) -> Option<bool> {
-        match self.role {
-            Role::Client { .. } if self.stage != Stage::Hello => Some(self.zero_rtt),
-            _ => None,
-        }
+        None
     }
 
     fn is_handshaking(&self) -> bool {
@@ -551,19 +385,14 @@ impl Session for BudSession {
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
         match self.stage {
             Stage::Hello => {
+                // Every session is a server's: the message is a message 1.
                 self.incoming.extend_from_slice(buf);
-                let expected = match self.side {
-                    Side::Client => noise::message2_len(&self.incoming),
-                    Side::Server => noise::message1_len(&self.incoming),
-                }
-                .map_err(|_| protocol_violation("malformed handshake message"))?;
-                let Some(expected) = expected.filter(|len| self.incoming.len() >= *len) else {
+                let expected = noise::message1_len(&self.incoming)
+                    .map_err(|_| protocol_violation("malformed handshake message"))?;
+                if expected.is_none_or(|len| self.incoming.len() < len) {
                     return Ok(false);
-                };
-                match self.side {
-                    Side::Client => self.client_finish(expected)?,
-                    Side::Server => self.server_accept()?,
                 }
+                self.server_accept()?;
                 // Bytes past the message are unauthenticated Initial-level data: dropped.
                 self.incoming = Vec::new();
                 Ok(true)
@@ -576,29 +405,14 @@ impl Session for BudSession {
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
-        match (&self.role, self.peer_params) {
-            (_, Some(params)) => Ok(Some(params)),
-            // Before the server's reply the client works from the fixed 0-RTT parameters.
-            (Role::Client { fixed_params, .. }, None) => Ok(Some(**fixed_params)),
-            (Role::Server { .. }, None) => Ok(None),
-        }
+        Ok(self.peer_params)
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
-        let first_message = match &mut self.role {
-            Role::Client { first_message, .. } => first_message.take(),
-            Role::Server { .. } => None,
-        };
-        if let Some(message) = first_message {
-            buf.extend_from_slice(&message);
-            return None;
-        }
         match self.stage {
             Stage::Hello | Stage::Done => None,
             Stage::HandshakeKeys => {
-                if let Role::Server { reply, .. } = &mut self.role {
-                    buf.extend_from_slice(&reply.take()?);
-                }
+                buf.extend_from_slice(&self.server.reply.take()?);
                 let secrets = self.secrets.as_ref()?;
                 self.stage = Stage::DataKeys;
                 let mut keys = packet::handshake_keys(
@@ -734,11 +548,7 @@ impl Drop for BudSession {
             expected.zeroize();
         }
         self.finish_received.zeroize();
-        if let Role::Server {
-            early_secret: Some(secret),
-            ..
-        } = &mut self.role
-        {
+        if let Some(secret) = &mut self.server.early_secret {
             secret.zeroize();
         }
     }

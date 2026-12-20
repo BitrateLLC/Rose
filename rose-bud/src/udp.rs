@@ -168,8 +168,6 @@ pub(crate) struct FlowKey {
 /// Direction of a packet through the tunnel, from the client's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Direction {
-    /// Client to server.
-    Up,
     /// Server to client.
     Down,
 }
@@ -413,31 +411,6 @@ impl Mux {
         (peer_table as usize).saturating_mul(4).max(4096)
     }
 
-    /// Updates the peer's receive table size once it is known. Flows bound above the new
-    /// size are unbound and fall back to the full form.
-    pub(crate) fn set_peer_table(&mut self, peer_table: u32) {
-        self.peer_table = u64::from(peer_table);
-        self.tx_capacity = Self::tx_capacity(peer_table);
-        let over: Vec<u64> = self
-            .tx_ids
-            .keys()
-            .copied()
-            .filter(|id| *id > self.peer_table)
-            .collect();
-        for id in over {
-            if let Some(key) = self.tx_ids.remove(&id)
-                && let Some(flow) = self.tx.get_mut(&key)
-            {
-                flow.id = 0;
-                flow.acked = false;
-            }
-        }
-        self.free_ids.retain(|Reverse(id)| *id <= self.peer_table);
-        self.quarantine
-            .retain(|Reverse((_, id))| *id <= self.peer_table);
-        self.next_id = self.next_id.min(self.peer_table + 1);
-    }
-
     fn allocate_id(&mut self, now: Instant) -> u64 {
         while let Some(Reverse((ready, id))) = self.quarantine.peek().copied()
             && ready <= now
@@ -609,7 +582,6 @@ impl Mux {
                         state.down = Some(state.down.unwrap_or(state.up).max(seen));
                     }
                     quic = Some(match direction {
-                        Direction::Up => state.up,
                         Direction::Down => state.down.unwrap_or(state.up),
                     });
                 }

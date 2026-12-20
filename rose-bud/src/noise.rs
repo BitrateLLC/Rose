@@ -11,7 +11,7 @@
 //! layouts and the key schedule are specified in `PROTOCOL.md`.
 
 use crate::crypto::{self, HASH_LEN, TAG_LEN};
-use crate::keys::{ServerKeys, ServerPublicKey, UID_LEN, UserKey};
+use crate::keys::{ServerKeys, UID_LEN, UserKey};
 use crate::{BUD_VERSION, Error, Result};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -73,13 +73,6 @@ pub(crate) enum Binding<'a> {
 }
 
 impl Binding<'_> {
-    /// The timestamp field of a message 1 under this binding.
-    fn timestamp(&self) -> u32 {
-        match self {
-            Self::Stealth { timestamp } => *timestamp,
-            Self::H3 { .. } => 0,
-        }
-    }
 }
 
 /// The TLS exporter label of [`Binding::H3`]; the context is empty, the length 32.
@@ -214,122 +207,6 @@ impl Drop for TrafficSecrets {
     }
 }
 
-/// Client side, after message 1 has been produced.
-pub(crate) struct ClientHandshake {
-    sym: Symmetric,
-    ephemeral_secret: [u8; 32],
-    early_secret: [u8; HASH_LEN],
-}
-
-impl ClientHandshake {
-    /// Builds message 1. `ephemeral_secret` must be 32 fresh random bytes.
-    pub(crate) fn start(
-        server_public: &ServerPublicKey,
-        user_key: &UserKey,
-        flags: u16,
-        timestamp: u32,
-        payload: &[u8],
-        ephemeral_secret: [u8; 32],
-    ) -> Result<(Self, Vec<u8>)> {
-        Self::start_with(
-            server_public,
-            user_key,
-            flags,
-            Binding::Stealth { timestamp },
-            payload,
-            ephemeral_secret,
-        )
-    }
-
-    /// [`ClientHandshake::start`] under any binding.
-    pub(crate) fn start_with(
-        server_public: &ServerPublicKey,
-        user_key: &UserKey,
-        flags: u16,
-        binding: Binding<'_>,
-        payload: &[u8],
-        ephemeral_secret: [u8; 32],
-    ) -> Result<(Self, Vec<u8>)> {
-        let timestamp = binding.timestamp();
-        // Wiped on every way out of here, the ones that fail included.
-        let ephemeral_secret = Zeroizing::new(ephemeral_secret);
-        if payload.len() > MAX_PAYLOAD_LEN {
-            return Err(Error::PayloadTooLarge);
-        }
-        let uid = user_key.uid(server_public);
-        let server_public = server_public.as_bytes();
-        let ephemeral_public = crypto::public_key(&ephemeral_secret);
-        let mut sym = Symmetric::new(server_public, &binding);
-
-        // e
-        sym.mix_hash(&ephemeral_public);
-        sym.mix_chain(&ephemeral_public);
-        // es
-        let mut shared = crypto::dh(&ephemeral_secret, server_public).ok_or(Error::InvalidKey)?;
-        let mut k1 = sym.mix_key(&shared);
-        shared.zeroize();
-        // hint
-        let mut hint_plain = [0u8; HINT_PLAIN_LEN];
-        hint_plain[..UID_LEN].copy_from_slice(&uid);
-        hint_plain[UID_LEN..].copy_from_slice(&flags.to_be_bytes());
-        let hint = crypto::seal(&k1, &sym.h, &hint_plain);
-        k1.zeroize();
-        sym.mix_hash(&hint);
-        // psk
-        let mut k2 = sym.mix_key_and_hash(user_key.as_bytes());
-        let sealed = crypto::seal(&k2, &sym.h, payload);
-        k2.zeroize();
-        sym.mix_hash(&sealed);
-
-        let early_secret = sym.derive(LABEL_EARLY);
-
-        let mut message = Vec::with_capacity(MSG1_FIXED_LEN + sealed.len());
-        message.extend_from_slice(&timestamp.to_be_bytes());
-        message.extend_from_slice(&ephemeral_public);
-        message.extend_from_slice(&hint);
-        message.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
-        message.extend_from_slice(&sealed);
-
-        Ok((
-            Self {
-                sym,
-                ephemeral_secret: *ephemeral_secret,
-                early_secret,
-            },
-            message,
-        ))
-    }
-
-    /// The secret protecting 0-RTT packets.
-    pub(crate) fn early_secret(&self) -> &[u8; HASH_LEN] {
-        &self.early_secret
-    }
-
-    /// Processes a complete message 2, returning its payload and the traffic secrets.
-    pub(crate) fn finish(mut self, message: &[u8]) -> Result<(Vec<u8>, TrafficSecrets)> {
-        let (ephemeral, sealed) = split_message2(message)?;
-        // e
-        self.sym.mix_hash(&ephemeral);
-        self.sym.mix_chain(&ephemeral);
-        // ee
-        let mut shared =
-            crypto::dh(&self.ephemeral_secret, &ephemeral).ok_or(Error::HandshakeAuth)?;
-        let mut k3 = self.sym.mix_key(&shared);
-        shared.zeroize();
-        let payload = crypto::open(&k3, &self.sym.h, sealed).ok_or(Error::HandshakeAuth)?;
-        k3.zeroize();
-        self.sym.mix_hash(sealed);
-        Ok((payload, TrafficSecrets::new(&self.sym)))
-    }
-}
-
-impl Drop for ClientHandshake {
-    fn drop(&mut self) {
-        self.ephemeral_secret.zeroize();
-        self.early_secret.zeroize();
-    }
-}
-
 /// Returns the total length of the message starting at `buf` once enough bytes are present
 /// to know it, given the fixed prefix length of that message type.
 fn framed_len(buf: &[u8], fixed_len: usize) -> Result<Option<usize>> {
@@ -346,20 +223,6 @@ fn framed_len(buf: &[u8], fixed_len: usize) -> Result<Option<usize>> {
 /// Total length of message 1 once its fixed prefix is available.
 pub(crate) fn message1_len(buf: &[u8]) -> Result<Option<usize>> {
     framed_len(buf, MSG1_FIXED_LEN)
-}
-
-/// Total length of message 2 once its fixed prefix is available.
-pub(crate) fn message2_len(buf: &[u8]) -> Result<Option<usize>> {
-    framed_len(buf, MSG2_FIXED_LEN)
-}
-
-fn split_message2(message: &[u8]) -> Result<([u8; 32], &[u8])> {
-    if message2_len(message)? != Some(message.len()) {
-        return Err(Error::MalformedHandshake);
-    }
-    let mut ephemeral = [0u8; 32];
-    ephemeral.copy_from_slice(&message[..32]);
-    Ok((ephemeral, &message[MSG2_FIXED_LEN..]))
 }
 
 /// A complete, not yet authenticated message 1.

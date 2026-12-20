@@ -8,7 +8,6 @@
 use crate::arrival::{ArrivalTable, each_tag};
 use crate::congestion::PathKick;
 use crate::crypto::TAG_LEN;
-use crate::hop::{Hop, HopShared, random_below};
 use crate::mask::{Mask, Shape};
 use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -1060,8 +1059,6 @@ pub(crate) struct BudSocket {
     replies: Option<Arc<ReplyPorts>>,
     /// The lowest segmentation limit of the sockets.
     gso: AtomicUsize,
-    /// Client with a port set.
-    hop: Option<(Arc<HopShared>, Mutex<Hop>)>,
     /// `None` for a socket of standard QUIC, whose datagrams go out as quinn made
     /// them and come in unfiltered.
     mask: Option<Mask>,
@@ -1084,16 +1081,6 @@ pub(crate) fn socket_buffer(sockets: usize) -> usize {
 }
 
 impl BudSocket {
-    /// Wraps a bound UDP socket. Must be called inside a Tokio runtime.
-    pub(crate) fn new(
-        socket: std::net::UdpSocket,
-        mask: Mask,
-        admission: Arc<dyn Admission>,
-        counters: Arc<SocketCounters>,
-    ) -> io::Result<Self> {
-        Self::build(vec![socket], None, None, Some(mask), admission, counters)
-    }
-
     /// Wraps a bound UDP socket for standard QUIC: no mask and no filter. What is
     /// left is what every socket of this crate does for quinn: the buffer sizes,
     /// the counters, and the wake-up of a paced sender (`WritePoller`). Must be
@@ -1103,32 +1090,7 @@ impl BudSocket {
         socket: std::net::UdpSocket,
         counters: Arc<SocketCounters>,
     ) -> io::Result<Self> {
-        Self::build(
-            vec![socket],
-            None,
-            None,
-            None,
-            Arc::new(Unfiltered),
-            counters,
-        )
-    }
-
-    /// The socket of a client that sends to the ports `hop` chooses.
-    pub(crate) fn hopping(
-        socket: std::net::UdpSocket,
-        hop: Hop,
-        mask: Mask,
-        admission: Arc<dyn Admission>,
-        counters: Arc<SocketCounters>,
-    ) -> io::Result<Self> {
-        Self::build(
-            vec![socket],
-            None,
-            Some(hop),
-            Some(mask),
-            admission,
-            counters,
-        )
+        Self::build(vec![socket], None, None, Arc::new(Unfiltered), counters)
     }
 
     /// The sockets of a server that listens on several ports of one address. Each
@@ -1149,13 +1111,12 @@ impl BudSocket {
             ));
         }
         let replies = replies.filter(|_| sockets.len() > 1);
-        Self::build(sockets, replies, None, Some(mask), admission, counters)
+        Self::build(sockets, replies, Some(mask), admission, counters)
     }
 
     fn build(
         sockets: Vec<std::net::UdpSocket>,
         replies: Option<Arc<ReplyPorts>>,
-        hop: Option<Hop>,
         mask: Option<Mask>,
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
@@ -1202,7 +1163,6 @@ impl BudSocket {
             pause: Arc::default(),
             replies,
             gso: AtomicUsize::new(gso),
-            hop: hop.map(|hop| (hop.shared().clone(), Mutex::new(hop))),
             mask,
             admission,
             counters,
@@ -1237,13 +1197,6 @@ impl BudSocket {
     /// already. A verified first flight is the one datagram that is heard at
     /// once.
     fn accept(&self, index: usize, buf: &mut [u8], meta: &mut RecvMeta) {
-        // A buffer holds datagrams of one source. For a client with a port set, every
-        // port of the server's set is the server: quinn knows it by one address.
-        let unanswered = self.hop.as_ref().and_then(|(shared, _)| {
-            let port = shared.server_port(meta.addr)?;
-            meta.addr = shared.canonical();
-            (port == shared.current() && !shared.answered(port)).then_some((shared, port))
-        });
         let replies = self.replies.as_deref();
         let remote = meta.addr;
         // Asked of the reply table once per buffer, when the first datagram passed.
@@ -1266,9 +1219,8 @@ impl BudSocket {
             match admit {
                 Admit::Drop => {}
                 Admit::Accept => {
-                    if let Some((shared, port)) = unanswered {
-                        each_tag(datagram, |tag| shared.arrived(tag, port));
-                    } else if let Some(replies) = replies {
+                    // A server on several ports tells its reply table.
+                    if let Some(replies) = replies {
                         let stamp =
                             *stamp.get_or_insert_with(|| replies.needs_arrival(remote, index));
                         if let Some(stamp) = stamp {
@@ -1386,18 +1338,8 @@ impl BudSocket {
     /// Sends `contents`, the `segments` datagrams of `transmit` as they go on the
     /// wire, to where and from where this socket set sends for that destination.
     fn send_segments(&self, transmit: &Transmit, contents: &[u8], segments: u64) -> io::Result<()> {
-        // A client with a port set sends to the port of its choice, a server with
-        // several sockets from the one the client was last heard on.
-        let mut hop = match &self.hop {
-            Some((shared, hop)) if transmit.destination == shared.canonical() => {
-                Some((hop.lock().unwrap(), Instant::now()))
-            }
-            _ => None,
-        };
-        let destination = match &mut hop {
-            Some((hop, now)) => hop.destination(*now, &mut random_below),
-            None => transmit.destination,
-        };
+        // A server with several sockets sends from the one the client was last heard on.
+        let destination = transmit.destination;
         let index = match &self.replies {
             Some(replies) => {
                 // A packet with a long header answers a first flight, and leaves
@@ -1442,11 +1384,6 @@ impl BudSocket {
             }
         }
         sent?;
-        if let Some((hop, now)) = &mut hop {
-            // After the send: quinn offers a refused transmit again, and it must
-            // count once.
-            hop.sent(*now, segments.min(u64::from(u32::MAX)) as u32);
-        }
         self.counters.sent.fetch_add(segments, Ordering::Relaxed);
         Ok(())
     }

@@ -18,12 +18,12 @@
 //!
 //! # Layers
 //!
-//! * [`BudServer`] and [`BudClient`] are the proxy: a server that dials destinations
-//!   through a [`rose_core::Dialer`], and a client that keeps one connection to it and
-//!   offers [`BudClient::connect_tcp`] and [`BudClient::udp_session`]. [`socks5`] puts a
-//!   local SOCKS5 server in front of a client; the `bud-client` binary is exactly that.
-//! * [`BudListener`] and [`BudConnector`] are the transport on its own. They hand out
-//!   plain [`quinn::Connection`]s.
+//! * [`BudServer`] is the proxy: it relays what authenticated clients ask for to
+//!   destinations it dials through a [`rose_core::Dialer`].
+//! * [`BudListener`] is the transport on its own. It hands out plain
+//!   [`quinn::Connection`]s.
+//!
+//! Rose is a server: this crate has no client.
 //!
 //! # Proxy server
 //!
@@ -36,24 +36,6 @@
 //! let users = vec![BudUser::new("alice", UserKey::generate())];
 //! let config = BudServerConfig::new(Endpoint::new("0.0.0.0", 443), keys, users);
 //! BudServer::new(config)?.run().await
-//! # }
-//! ```
-//!
-//! # Proxy client
-//!
-//! ```no_run
-//! # async fn demo(server_public_key: rose_bud::ServerPublicKey, user_key: rose_bud::UserKey)
-//! # -> rose_bud::Result<()> {
-//! use rose_bud::rose_core::{Address, Destination, Endpoint};
-//! use rose_bud::{BudClient, BudClientConfig};
-//!
-//! let server = Endpoint::new("203.0.113.1", 443);
-//! let client = BudClient::new(BudClientConfig::new(server, server_public_key, user_key))?;
-//! // The first request opens the connection and travels in its first datagram.
-//! let destination = Destination::new(Address::Domain("example.com".into()), 80);
-//! let mut stream = client.connect_tcp(&destination).await?;
-//! stream.established().await?;
-//! # Ok(())
 //! # }
 //! ```
 //!
@@ -73,38 +55,19 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! ```no_run
-//! # async fn demo(server_public_key: rose_bud::ServerPublicKey, user_key: rose_bud::UserKey)
-//! # -> rose_bud::Result<()> {
-//! use rose_bud::{BudConnector, BudConnectorConfig};
-//!
-//! let config = BudConnectorConfig::new("203.0.113.1:443".parse().unwrap(), server_public_key, user_key);
-//! let connecting = BudConnector::connect(config).await?;
-//! // Written before the first flight leaves: travels in the first datagram as 0-RTT data.
-//! let (mut send, _recv) = connecting.connection().open_bi().await.map_err(rose_bud::Error::Connection)?;
-//! let _ = send.write_all(b"request").await;
-//! let connection = connecting.established().await?;
-//! # let _ = connection;
-//! # Ok(())
-//! # }
-//! ```
 
 mod arrival;
 pub mod bbr;
 mod budget;
 mod cid;
 pub mod cli;
-mod client;
 mod config;
 pub mod congestion;
-mod connector;
 mod crypto;
 mod error;
 mod flight;
 #[cfg(feature = "h3")]
 pub mod h3;
-mod hop;
 mod keys;
 mod listener;
 mod mask;
@@ -116,14 +79,10 @@ pub mod quic;
 mod server;
 mod session;
 mod socket;
-pub mod socks5;
 mod stream;
 pub mod udp;
 mod wire;
 
-pub use client::{
-    BudClient, BudClientConfig, BudUdpReceiver, BudUdpSender, BudUdpSession, TunnelFailure,
-};
 pub use config::{
     BUD_VERSION, BudTransport, DECLARED_RATE_RECEIVE_WINDOW, DECLARED_RATE_STREAM_RECEIVE_WINDOW,
     DEFAULT_ACK_THRESHOLD, INITIAL_MTU, MAX_ACK_THRESHOLD, MAX_CLIENT_HELLO, MAX_SERVER_SETTINGS,
@@ -131,13 +90,9 @@ pub use config::{
     ZERO_RTT_MAX_STREAM_DATA, ZERO_RTT_STREAM_WINDOW_FACTOR,
 };
 pub use congestion::{Brutal, BrutalFactory, BrutalHandle, CongestionControl, MIN_BRUTAL_RATE};
-pub use connector::{
-    BudConnecting, BudConnection, BudConnector, BudConnectorConfig, ClientAppearance,
-};
 pub use error::{Error, Result};
 #[cfg(feature = "h3")]
-pub use h3::{H3ClientConfig, H3Limits, H3ServerConfig, H3Verify};
-pub use hop::{HopConfig, HopStats};
+pub use h3::{H3Limits, H3ServerConfig};
 pub use keys::{MIN_USER_SECRET_LEN, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 pub use listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
@@ -151,7 +106,7 @@ pub use protocol::{Hello, Settings, Status};
 pub use quic::QuicPolicy;
 pub use server::{BudServer, BudServerConfig};
 pub use session::BudHandshakeData;
-pub use stream::{BudRecvStream, BudSendStream, BudStream, STREAM_ABORTED};
+pub use stream::STREAM_ABORTED;
 pub use udp::UdpStats;
 
 /// The quinn version this crate is built on; connections are plain [`quinn::Connection`]s.

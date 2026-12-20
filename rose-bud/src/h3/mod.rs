@@ -10,7 +10,6 @@
 //! Every other request gets what a static web server would answer. `PROTOCOL.md`
 //! section 19 is the specification, and says what this does and does not hide.
 
-pub(crate) mod client;
 pub(crate) mod codec;
 pub(crate) mod conn;
 pub(crate) mod server;
@@ -23,18 +22,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use site::{MAX_SITE_BYTES, MAX_SITE_FILE, MAX_SITE_FILES};
-
-/// How a client of the HTTP/3 appearance verifies the certificate of the server:
-/// against the system's roots, against a CA file, against a pin (the SHA-256 of the
-/// leaf certificate's DER encoding, [`rose_core::quic::certificate_pin`]), or not at
-/// all.
-///
-/// The tunnel does not rest on this check: the handshake inside authenticates the
-/// server by its Bud public key and is bound to the TLS connection, so somebody in
-/// the middle with a certificate the client accepts gets a request it cannot use and
-/// cannot pass on. What the check keeps from such a party is the request itself: that
-/// this client is a Bud client, and the path it posts to.
-pub type H3Verify = rose_core::quic::ServerCertVerification;
 
 /// The ALPN protocol of the appearance.
 pub(crate) const ALPN: &str = "h3";
@@ -165,38 +152,6 @@ impl H3ServerConfig {
         validate_auth_path(&self.auth_path)?;
         self.limits.validate()?;
         self.tls.validate().map_err(Error::Core)
-    }
-}
-
-/// The client side of the HTTP/3 appearance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct H3ClientConfig {
-    /// The name the client asks for (SNI) and, unless the certificate is pinned,
-    /// checks the certificate against.
-    pub server_name: String,
-    pub verify: H3Verify,
-    /// The path of the authentication request, as the server has it.
-    pub auth_path: String,
-}
-
-impl H3ClientConfig {
-    pub fn new(
-        server_name: impl Into<String>,
-        verify: H3Verify,
-        auth_path: impl Into<String>,
-    ) -> Self {
-        Self {
-            server_name: server_name.into(),
-            verify,
-            auth_path: auth_path.into(),
-        }
-    }
-
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.server_name.is_empty() {
-            return Err(Error::Config("h3: server_name must not be empty"));
-        }
-        validate_auth_path(&self.auth_path)
     }
 }
 

@@ -79,7 +79,7 @@ Layer 0  Shared Core Primitives
 | [`rose-tuic`](./rose-tuic) | TUIC v5 (QUIC, native/QUIC UDP relay, 0-RTT), runtime `update_users` |
 | [`rose-masque`](./rose-masque) | MASQUE (`connect-udp` over HTTP/3 datagrams & capsules; L3 `connect-ip` not included), runtime `update_users` |
 | [`rose-wireguard`](./rose-wireguard) | Pure-Rust WireGuard L3 library (Noise_IKpsk2, ChaCha20-Poly1305, TAI64N; library-only, not wired into `rose-server`/`rose-agent`) |
-| [`rose-bud`](./rose-bud) | **Experimental.** Bud: QUIC transport with a Noise-style 0-RTT handshake instead of TLS, masked datagrams, silent to probes, TCP & UDP, Cubic / BBR / Brutal, runtime `update_users`; ships a SOCKS5 client (`rose bud client`) |
+| [`rose-bud`](./rose-bud) | **Experimental.** Bud: QUIC transport with a Noise-style 0-RTT handshake instead of TLS, masked datagrams, silent to probes, TCP & UDP, Cubic / BBR / Brutal, runtime `update_users` (server only; `rose bud keygen` makes its keys) |
 
 ### Transports & Obfuscators (9 Crates)
 
