@@ -65,8 +65,12 @@ const RESET_MEMORY: usize = RESET_BURST as usize + 2;
 const REASSEMBLY_TTL: Duration = Duration::from_secs(5);
 /// Packets under reassembly at once.
 const REASSEMBLY_SLOTS: usize = 64;
-/// Bytes held by packets under reassembly.
+/// Retained fragment payload bytes accounted for across all packets under
+/// reassembly (tracks stored fragment payloads, not process RSS including
+/// container and `Bytes` allocation overhead).
 const REASSEMBLY_BYTES: usize = 4 << 20;
+/// Maximum retained byte length of a single reassembled message, headers included.
+const MAX_REASSEMBLY_MESSAGE: usize = MAX_UDP_PAYLOAD + 512;
 
 /// Counters of the UDP relay of one endpoint, for metrics and tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,13 +239,31 @@ struct Partial {
 
 /// Reassembly of fragmented packets. A packet is delivered only when every fragment
 /// arrived; one lost fragment loses the packet.
-#[derive(Default)]
 struct Reassembler {
     partial: HashMap<(u64, u16), Partial>,
+    /// Retained payload bytes currently stored across all entries in `partial`.
+    /// Always equals `self.partial.values().map(|p| p.bytes).sum()`.
     bytes: usize,
+    max_slots: usize,
+    max_bytes: usize,
+}
+
+impl Default for Reassembler {
+    fn default() -> Self {
+        Self::with_limits(REASSEMBLY_SLOTS, REASSEMBLY_BYTES)
+    }
 }
 
 impl Reassembler {
+    fn with_limits(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            partial: HashMap::new(),
+            bytes: 0,
+            max_slots,
+            max_bytes,
+        }
+    }
+
     fn remove(&mut self, key: &(u64, u16)) -> Option<Partial> {
         let entry = self.partial.remove(key)?;
         self.bytes -= entry.bytes;
@@ -260,22 +282,47 @@ impl Reassembler {
         }
     }
 
-    fn make_room(&mut self, incoming: usize, now: Instant) {
-        if self.partial.len() < REASSEMBLY_SLOTS && self.bytes + incoming <= REASSEMBLY_BYTES {
-            return;
+    /// Ensures the reassembler has budget for `incoming` payload bytes, without
+    /// evicting `exclude`.
+    ///
+    /// When `new_slot` is true, both slot count (`< max_slots`) and retained byte
+    /// budget (`<= max_bytes`) are enforced. When `new_slot` is false (appending a
+    /// non-first fragment to an existing slot), no new slot is consumed so only the
+    /// retained byte budget is checked. Returns `false` if the budget still cannot
+    /// accommodate `incoming` after expiring stale entries and evicting every other
+    /// candidate.
+    fn make_room_except(
+        &mut self,
+        incoming: usize,
+        now: Instant,
+        new_slot: bool,
+        exclude: Option<(u64, u16)>,
+    ) -> bool {
+        let fits = |this: &Self| {
+            let slots_ok = !new_slot || this.partial.len() < this.max_slots;
+            let bytes_ok = this
+                .bytes
+                .checked_add(incoming)
+                .is_some_and(|total| total <= this.max_bytes);
+            slots_ok && bytes_ok
+        };
+        if fits(self) {
+            return true;
         }
         self.expire(now);
-        while self.partial.len() >= REASSEMBLY_SLOTS || self.bytes + incoming > REASSEMBLY_BYTES {
+        while !fits(self) {
             let Some(oldest) = self
                 .partial
                 .iter()
+                .filter(|(key, _)| Some(**key) != exclude)
                 .min_by_key(|(_, p)| p.created)
                 .map(|(key, _)| *key)
             else {
-                return;
+                break;
             };
             self.remove(&oldest);
         }
+        fits(self)
     }
 
     /// Adds one fragment; returns the whole packet when it is complete.
@@ -290,43 +337,55 @@ impl Reassembler {
         if count < 2 || index >= count || piece.is_empty() {
             return None;
         }
+        let idx = usize::from(index);
+        let total_parts = usize::from(count);
         if let Some(partial) = self.partial.get(&key) {
-            if partial.parts.len() == usize::from(count)
-                && partial.parts[usize::from(index)].as_ref() == Some(&piece)
+            if now.saturating_duration_since(partial.created) >= REASSEMBLY_TTL {
+                // Expired pieces are dropped before duplicate/conflict checks so a
+                // reused packet id with identical content starts a fresh assembly.
+                self.remove(&key);
+            } else if partial.parts.len() == total_parts
+                && partial.parts[idx].as_ref() == Some(&piece)
             {
-                // A duplicate changes nothing.
+                // An identical duplicate of a live slot changes nothing (neither
+                // `bytes` nor `created`).
                 return None;
-            }
-            if partial.parts.len() != usize::from(count)
-                || partial.parts[usize::from(index)].is_some()
-                || now.saturating_duration_since(partial.created) >= REASSEMBLY_TTL
-            {
-                // The packet id was reused for another packet: the old one is lost.
-                // That is also the case when a different piece arrives for a place
-                // that is taken, or when the pieces that are there have expired;
-                // joining old and new pieces would deliver a packet nobody sent.
+            } else if partial.parts.len() != total_parts || partial.parts[idx].is_some() {
+                // The packet id was reused with a different fragment count or a
+                // conflicting piece at the same index: the old packet is lost.
                 self.remove(&key);
             }
         }
-        if !self.partial.contains_key(&key) {
-            self.make_room(piece.len(), now);
+
+        // Check per-packet size before making room so an oversize fragment never
+        // evicts healthy slots; if a partial entry already exists for `key`, drop it
+        // and return its bytes.
+        let existing_bytes = self.partial.get(&key).map_or(0, |partial| partial.bytes);
+        if existing_bytes
+            .checked_add(piece.len())
+            .is_none_or(|total| total > MAX_REASSEMBLY_MESSAGE)
+        {
+            self.remove(&key);
+            return None;
+        }
+
+        let is_new = !self.partial.contains_key(&key);
+        if !self.make_room_except(piece.len(), now, is_new, (!is_new).then_some(key)) {
+            return None;
+        }
+        if is_new {
             self.partial.insert(
                 key,
                 Partial {
                     created: now,
-                    parts: vec![None; usize::from(count)],
+                    parts: vec![None; total_parts],
                     received: 0,
                     bytes: 0,
                 },
             );
         }
         let entry = self.partial.get_mut(&key)?;
-        let slot = &mut entry.parts[usize::from(index)];
-        // Headers included, a reassembled message never needs more than this.
-        if entry.bytes + piece.len() > MAX_UDP_PAYLOAD + 512 {
-            self.remove(&key);
-            return None;
-        }
+        let slot = &mut entry.parts[idx];
         entry.bytes += piece.len();
         entry.received += 1;
         self.bytes += piece.len();
@@ -767,6 +826,9 @@ impl Mux {
         let body = datagram.slice(used..);
         match first & 3 {
             FORM_COMPACT => {
+                if body.len() > MAX_UDP_PAYLOAD {
+                    return malformed();
+                }
                 let Some(flow) = self.rx.get(&id) else {
                     bump(&counters.dropped_unknown_flow);
                     if self.may_reset(id, now) {
@@ -789,6 +851,9 @@ impl Mux {
                 let Ok((dest, rest)) = decode_socks5_destination(&body[used..]) else {
                     return malformed();
                 };
+                if rest.len() > MAX_UDP_PAYLOAD {
+                    return malformed();
+                }
                 let payload = body.slice(body.len() - rest.len()..);
                 if bind != 0 && bind <= self.local_table {
                     let ack = match self.rx.get_mut(&bind) {
@@ -874,3 +939,7 @@ impl Mux {
 fn baseline(length: usize) -> u16 {
     length.clamp(MIN_INITIAL_DATAGRAM, usize::from(u16::MAX)) as u16
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/udp.rs"]
+mod tests;
