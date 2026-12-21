@@ -14,9 +14,10 @@ Usage:
   bud-server pubkey PRIVATE_KEY
 
 Options:
-  --listen ADDR:PORTS       UDP address to listen on (default 0.0.0.0:443). PORTS is a
-                            port, or a list of ports and ranges such as 443,20000-20063
-                            (at most 1024 ports) for clients that change port
+  --listen ADDR:PORTS       UDP address to listen on (default 0.0.0.0:443; wrap IPv6
+                            addresses in brackets, e.g. [::]:443). PORTS is a port, or
+                            a list of ports and ranges such as 443,20000-20063 (at most
+                            1024 ports) for clients that change port
   --key PRIVATE_KEY         the server's private key (base64, from `bud-server keygen`)
   --user NAME:KEY           a user and its key (base64); may be repeated
   --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret (a
@@ -95,13 +96,29 @@ fn usage() -> String {
     USAGE.to_owned()
 }
 
-/// Parses `ADDR:PORTS`. The endpoint carries the first port listed; the set is `None`
-/// for a single port. Port 0 on its own lets the system pick one.
+/// Parses `ADDR:PORTS` (or `[ADDR]:PORTS` for IPv6). The endpoint carries the first
+/// port listed; the set is `None` for a single port. Port 0 on its own lets the system
+/// pick one.
 fn parse_endpoint(text: &str) -> Result<(Endpoint, Option<PortSet>), String> {
-    let (host, ports) = text
-        .rsplit_once(':')
-        .ok_or_else(|| format!("{text}: expected ADDR:PORT"))?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let (host, ports) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, ports) = rest
+            .split_once("]:")
+            .ok_or_else(|| format!("{text}: expected [ADDR]:PORTS"))?;
+        if host.is_empty() || host.contains('[') || host.contains(']') {
+            return Err(format!("{text}: invalid bracketed address"));
+        }
+        (host, ports)
+    } else {
+        let (host, ports) = text
+            .rsplit_once(':')
+            .ok_or_else(|| format!("{text}: expected ADDR:PORTS"))?;
+        if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+            return Err(format!(
+                "{text}: expected ADDR:PORTS (wrap IPv6 addresses in brackets, e.g. [::]:443)"
+            ));
+        }
+        (host, ports)
+    };
     if ports.trim() == "0" {
         return Ok((Endpoint::new(host, 0), None));
     }
@@ -377,6 +394,133 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("bud-server: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_endpoint_accepts_valid_addresses_and_ports() {
+        let (ep, set) = parse_endpoint("0.0.0.0:443").unwrap();
+        assert_eq!(ep, Endpoint::new("0.0.0.0", 443));
+        assert_eq!(set, None);
+
+        let (ep, set) = parse_endpoint("example.com:8443").unwrap();
+        assert_eq!(ep, Endpoint::new("example.com", 8443));
+        assert_eq!(set, None);
+
+        let (ep, set) = parse_endpoint("[::]:443").unwrap();
+        assert_eq!(ep, Endpoint::new("::", 443));
+        assert_eq!(set, None);
+
+        let (ep, set) = parse_endpoint("[::1]:443,8443").unwrap();
+        assert_eq!(ep, Endpoint::new("::1", 443));
+        let set = set.expect("multi-port set");
+        assert_eq!(set.first(), 443);
+        assert_eq!(set.len(), 2);
+
+        let (ep, set) = parse_endpoint("0.0.0.0:20000-20063").unwrap();
+        assert_eq!(ep, Endpoint::new("0.0.0.0", 20000));
+        let set = set.expect("port range set");
+        assert_eq!(set.first(), 20000);
+        assert_eq!(set.len(), 64);
+
+        let (ep, set) = parse_endpoint("[::1]:0").unwrap();
+        assert_eq!(ep, Endpoint::new("::1", 0));
+        assert_eq!(set, None);
+
+        let (ep, set) = parse_endpoint("127.0.0.1:0").unwrap();
+        assert_eq!(ep, Endpoint::new("127.0.0.1", 0));
+        assert_eq!(set, None);
+
+        // Keep bracket grammar separate from address parsing (bracketed host/IPv4/scoped IPv6).
+        let (ep, set) = parse_endpoint("[localhost]:443").unwrap();
+        assert_eq!(ep, Endpoint::new("localhost", 443));
+        assert_eq!(set, None);
+
+        let (ep, set) = parse_endpoint("[127.0.0.1]:443").unwrap();
+        assert_eq!(ep, Endpoint::new("127.0.0.1", 443));
+        assert_eq!(set, None);
+
+        let (ep, set) = parse_endpoint("[fe80::1%eth0]:443").unwrap();
+        assert_eq!(ep, Endpoint::new("fe80::1%eth0", 443));
+        assert_eq!(set, None);
+    }
+
+    #[test]
+    fn parse_endpoint_rejects_bare_ipv6_and_malformed_inputs() {
+        for bad in [
+            "",
+            ":443",
+            "[]:443",
+            "::1",
+            "::1:443",
+            "2001:db8::1:443",
+            "[[::1]]:443",
+            "[::1:443",
+            "127.0.0.1]:443",
+            "127.0.0.1[:443",
+            "[::1]extra:443",
+            "[::1]:",
+            "[::1]:443]:8443",
+            "0.0.0.0:abc",
+            "[::1]:0,443",
+            "[::1]:70000",
+            "[::1]:443-442",
+        ] {
+            assert!(
+                parse_endpoint(bad).is_err(),
+                "expected parse_endpoint({bad:?}) to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cli_preserves_ipv6_listen_and_h3_single_port_rule() {
+        let key = ServerKeys::generate().secret_base64();
+        let user = format!("alice:{}", UserKey::generate().to_base64());
+
+        let cfg = parse(
+            ["--listen", "[::1]:443,8443", "--key", &key, "--user", &user]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(cfg.listen, Endpoint::new("::1", 443));
+        assert_eq!(cfg.hop_ports.as_ref().map(PortSet::len), Some(2));
+
+        let err = parse(
+            ["--listen", "::1", "--key", &key, "--user", &user]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap_err();
+        assert!(err.contains("brackets"), "unexpected error: {err}");
+
+        #[cfg(feature = "h3")]
+        {
+            let err = parse(
+                [
+                    "--listen",
+                    "[::1]:443,8443",
+                    "--key",
+                    &key,
+                    "--user",
+                    &user,
+                    "--appearance",
+                    "h3",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("one port"),
+                "expected H3 single-port error, got: {err}"
+            );
         }
     }
 }
