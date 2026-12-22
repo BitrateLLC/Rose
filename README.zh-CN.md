@@ -177,8 +177,9 @@ sudo install -o root -g root -m 0644 rose.service /etc/systemd/system/rose.servi
 
 ### Agent → 面板消息
 
-- **`hello`**（每次建连或重连后严格作为首包发送）：上报 `machine_id`、`version`、`current_revision`、`os`、`arch`、`supported_protocols` 与 `supported_transports`。
+- **`hello`**（每次建连或重连后严格作为首包发送）：上报 `machine_id`、`version`、`current_revision`、`os`、`arch`、`supported_protocols`、`supported_transports` 与 `self_upgrade`（该 Agent 是否支持 `upgrade` 指令）。
 - **`report_metrics`**：上报 `batch_id`、`timestamp`、`current_revision`、宿主机 `system` 状态（运行时长、负载、内存、CPU 核数）以及 `nodes[]`（单节点 `status`、`error`、`active_conns`、`total_up`、`total_down` 及单用户 `users[]` 的上下行流量、在线连接数与 `online_ips`）。未收到面板 ACK 的批次在断线重连后会自动回滚重报，保证不重复计费，且在节点重建或删除时尾部流量零丢失。
+- **`upgrade_status`**：面板 `upgrade` 指令的 `id`、`status`（`accepted`、`refused`、`failed`、`done`）与 `error`。重连后会重发最近一次的结果，未知的 `id` 忽略即可。
 
 ### 面板 → Agent 消息
 
@@ -187,6 +188,14 @@ sudo install -o root -g root -m 0644 rose.service /etc/systemd/system/rose.servi
 - **`update_routing`**：零停机热更新全局 ACL / 路由规则。
 - **`ack`**：确认收到指定 `batch_id` 的流量上报。
 - **`force_report`**：立即触发一次 `report_metrics` 上报。
+- **`upgrade`**（`id`、`version`）：要求该机器升级到更新的官方版本，Agent 用 `upgrade_status` 回报进度。
+
+#### 从面板升级
+
+Agent 只写入一个请求文件，再由 `rose-upgrade.path` / `rose-upgrade.service`（`install.sh` 与 `rose upgrade` 会在 Agent 机器上自动安装）以 root 身份在独立单元中执行 `rose upgrade`。请求只带版本号，不带下载地址：安装包始终来自官方仓库、经 `SHA256SUMS.txt` 校验，且不能低于当前版本。新版本无法保持运行时会恢复原来的程序。
+
+- 更早版本装的机器需要手动执行一次 `sudo rose upgrade && sudo rose upgrade`：第一遍装上新版本，第二遍由新版本装好上述单元。
+- 不想让面板升级某台机器：`sudo systemctl disable --now rose-upgrade.path`。
 
 ---
 

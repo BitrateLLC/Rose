@@ -28,6 +28,8 @@ pub enum ControlEvent {
     Ack { batch_id: u64 },
     /// Control plane requests an immediate metrics + status report.
     ForceReport,
+    /// Control plane asks this host to upgrade to release `version`; `id` names the request.
+    Upgrade { id: String, version: String },
 }
 
 /// Pluggable control-plane provider (for example WSS push, HTTP polling / Xboard, or local file).

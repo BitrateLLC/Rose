@@ -860,6 +860,11 @@ EOF
         exit 1
       fi
     fi
+    if [[ "${MODE}" == "agent" ]]; then
+      # Releases before panel upgrades existed do not know this option.
+      "${BIN_PATH}" upgrade --enable-remote --dir "${INSTALL_DIR}" \
+        || warn "The panel cannot upgrade this host (needs a newer release)."
+    fi
   else
     warn "systemd is not running on this host; skipped unit installation."
     if [[ "${MODE}" == "agent" ]]; then
@@ -927,6 +932,18 @@ do_uninstall() {
     rm -f "${SERVICE_FILE}"
     ok "Removed ${SERVICE_FILE}"
   fi
+
+  local unit
+  for unit in rose-upgrade.path rose-upgrade.service; do
+    if [[ -f "/etc/systemd/system/${unit}" ]]; then
+      if has_systemd; then
+        systemctl disable --now "${unit}" >/dev/null 2>&1 || true
+      fi
+      rm -f "/etc/systemd/system/${unit}"
+      ok "Removed /etc/systemd/system/${unit}"
+    fi
+  done
+  rm -f "${INSTALL_DIR}/upgrade.outcome" "${STATE_DIR}/upgrade.request"
 
   if has_systemd; then
     systemctl daemon-reload 2>/dev/null || true

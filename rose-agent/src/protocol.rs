@@ -5,6 +5,7 @@ use crate::host::{HostInfo, SystemStats};
 use crate::json::{self, obj, JsonValue};
 use crate::telemetry::NodeMetricsDelta;
 use crate::traits::ControlEvent;
+use crate::upgrade::UpgradeStatus;
 use std::collections::BTreeMap;
 
 /// Full list of proxy protocols supported by `rose-agent`.
@@ -252,6 +253,8 @@ pub enum AgentMessage {
         os: &'static str,
         arch: &'static str,
         host_info: HostInfo,
+        /// Whether the agent acts on `upgrade` messages.
+        self_upgrade: bool,
     },
     ReportMetrics {
         batch_id: u64,
@@ -263,6 +266,8 @@ pub enum AgentMessage {
         /// Panel commands that are currently failing (see [`SyncErrors`]).
         sync_errors: SyncErrors,
     },
+    /// Progress of the upgrade the panel requested as `id`.
+    UpgradeStatus { id: String, status: UpgradeStatus },
 }
 
 impl AgentMessage {
@@ -276,6 +281,7 @@ impl AgentMessage {
                 os,
                 arch,
                 host_info,
+                self_upgrade,
             } => {
                 let mut hi = BTreeMap::new();
                 hi.insert("os".to_owned(), JsonValue::String(host_info.os.into()));
@@ -327,6 +333,7 @@ impl AgentMessage {
                     ("os", JsonValue::String((*os).into())),
                     ("arch", JsonValue::String((*arch).into())),
                     ("host_info", JsonValue::Object(hi)),
+                    ("self_upgrade", JsonValue::Bool(*self_upgrade)),
                     (
                         "protocols",
                         JsonValue::Array(
@@ -487,6 +494,19 @@ impl AgentMessage {
                 ])
                 .to_json_string()
             }
+
+            Self::UpgradeStatus { id, status } => {
+                let error = status.error().map_or(JsonValue::Null, |e| {
+                    JsonValue::String(e.to_owned())
+                });
+                obj([
+                    ("type", JsonValue::String("upgrade_status".into())),
+                    ("id", JsonValue::String(id.clone())),
+                    ("status", JsonValue::String(status.as_str().into())),
+                    ("error", error),
+                ])
+                .to_json_string()
+            }
         }
     }
 }
@@ -531,6 +551,18 @@ pub fn parse_control_event(text: &str) -> Result<ControlEvent> {
             Ok(ControlEvent::Ack { batch_id })
         }
         "force_report" => Ok(ControlEvent::ForceReport),
+        "upgrade" => {
+            let text = |key: &str| {
+                map.get(key)
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| Error::Protocol(format!("upgrade missing string '{key}'")))
+            };
+            Ok(ControlEvent::Upgrade {
+                id: text("id")?,
+                version: text("version")?,
+            })
+        }
         other => Err(Error::Protocol(format!("unknown panel message type '{other}'"))),
     }
 }

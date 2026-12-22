@@ -1,6 +1,8 @@
 mod config;
 mod json;
 mod manage;
+#[cfg(all(unix, feature = "agent"))]
+mod remote_upgrade;
 
 #[cfg(feature = "agent")]
 use std::path::Path;
@@ -21,10 +23,21 @@ enum Command {
     CheckAgent(AgentCliArgs),
     Upgrade(manage::UpgradeArgs),
     Uninstall(manage::UninstallArgs),
+    #[cfg(all(unix, feature = "agent"))]
+    RemoteUpgrade(RemoteUpgrade, Option<PathBuf>),
     /// `rose bud ...`: everything after the word `bud`, handed to `rose_bud::cli`.
     Bud(Vec<String>),
     Version,
     Help,
+}
+
+/// The internal forms of `rose upgrade`.
+#[cfg(all(unix, feature = "agent"))]
+enum RemoteUpgrade {
+    /// Install the units that let the panel upgrade this host.
+    Enable,
+    /// Do what the agent left in the request file.
+    FromRequest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +83,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
     let mut upgrade_edition: Option<String> = None;
     let mut manage_dir: Option<PathBuf> = None;
     let mut upgrade_force = false;
+    #[cfg(all(unix, feature = "agent"))]
+    let mut remote_upgrade: Option<RemoteUpgrade> = None;
 
     #[cfg(feature = "agent")]
     let mut panel: Option<String> = None;
@@ -113,6 +128,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
             }
             "--force" if action == Some("upgrade") => {
                 upgrade_force = true;
+            }
+            // For the installer and `rose-upgrade.service`; see `remote_upgrade.rs`.
+            #[cfg(all(unix, feature = "agent"))]
+            "--enable-remote" if action == Some("upgrade") => {
+                remote_upgrade = Some(RemoteUpgrade::Enable);
+            }
+            #[cfg(all(unix, feature = "agent"))]
+            "--from-request" if action == Some("upgrade") => {
+                remote_upgrade = Some(RemoteUpgrade::FromRequest);
             }
             "-d" | "--dir" if matches!(action, Some("upgrade" | "uninstall")) => {
                 manage_dir = Some(PathBuf::from(
@@ -223,6 +247,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
                 "unsupported options passed to `rose {action}` (run `rose --help`)"
             ));
         }
+    }
+    #[cfg(all(unix, feature = "agent"))]
+    if let Some(what) = remote_upgrade {
+        return Ok(Command::RemoteUpgrade(what, manage_dir));
     }
     if action == "upgrade" {
         return Ok(Command::Upgrade(manage::UpgradeArgs {
@@ -530,6 +558,21 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(all(unix, feature = "agent"))]
+        Command::RemoteUpgrade(what, dir) => {
+            let result = match what {
+                RemoteUpgrade::Enable => manage::require_root("upgrade --enable-remote")
+                    .and_then(|()| remote_upgrade::enable(&manage::resolve_install_dir(dir))),
+                RemoteUpgrade::FromRequest => remote_upgrade::run_from_request(dir, VERSION),
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("[ERROR] {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Uninstall(args) => match manage::run_uninstall(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -652,6 +695,10 @@ async fn main() -> ExitCode {
             });
 
             let runner = rose_agent::AgentRunner::new(agent_cfg, provider);
+            #[cfg(unix)]
+            let runner = runner.with_upgrader(std::sync::Arc::new(
+                remote_upgrade::SystemdUpgrader::new(VERSION),
+            ));
             if let Err(err) = runner.run(shutdown_sig).await {
                 eprintln!("rose agent exited with error: {err}");
                 return ExitCode::FAILURE;

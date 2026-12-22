@@ -14,6 +14,7 @@ pub mod reconciler;
 pub mod runner;
 pub mod telemetry;
 pub mod traits;
+pub mod upgrade;
 pub mod ws_client;
 
 pub use error::{Error, Result};
@@ -28,4 +29,5 @@ pub use telemetry::{
     NodeAccountingDialer, NodeMetrics, NodeMetricsDelta, UserPolicy, UserTrafficDelta,
 };
 pub use traits::{ControlEvent, ControlPlane, DynamicRouterDialer};
+pub use upgrade::{UpgradeOutcome, UpgradeStatus, Upgrader};
 pub use ws_client::{WsPanelConfig, WsPanelProvider};

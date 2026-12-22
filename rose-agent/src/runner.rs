@@ -8,6 +8,7 @@ use crate::protocol::{AgentMessage, SyncError, SyncErrors, SyncKind};
 use crate::reconciler::Reconciler;
 use crate::telemetry::NodeMetricsDelta;
 use crate::traits::{ControlEvent, ControlPlane, DynamicRouterDialer};
+use crate::upgrade::{UpgradeStatus, Upgrader};
 use rose_runtime::{Runtime, ShutdownSignal};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -19,6 +20,9 @@ use tokio::sync::mpsc;
 /// exact `(boot_id, batch_id)` replay. If the panel stays connected without ACKing
 /// beyond this window, the oldest batch is folded into bounded `carry_flushed`.
 const MAX_PENDING_BATCHES: usize = 64;
+
+/// How often to look for the outcome of an upgrade.
+const UPGRADE_POLL: Duration = Duration::from_secs(2);
 
 struct PendingBatch {
     timestamp: u64,
@@ -51,11 +55,22 @@ impl AgentConfig {
 pub struct AgentRunner {
     config: AgentConfig,
     provider: Arc<dyn ControlPlane>,
+    upgrader: Option<Arc<dyn Upgrader>>,
 }
 
 impl AgentRunner {
     pub fn new(config: AgentConfig, provider: Arc<dyn ControlPlane>) -> Self {
-        Self { config, provider }
+        Self {
+            config,
+            provider,
+            upgrader: None,
+        }
+    }
+
+    /// Lets the panel upgrade this host through `upgrader`.
+    pub fn with_upgrader(mut self, upgrader: Arc<dyn Upgrader>) -> Self {
+        self.upgrader = Some(upgrader);
+        self
     }
 
     /// Starts the runtime, loads any local snapshot, connects to the control plane,
@@ -110,6 +125,11 @@ impl AgentRunner {
         let mut sync_errors = SyncErrors::default();
         let mut report_timer = tokio::time::interval(self.config.report_interval);
         report_timer.tick().await; // skip immediate first tick
+        let mut upgrade_timer = tokio::time::interval(UPGRADE_POLL);
+        upgrade_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The outcome already reported on this connection, by request id. An older one is
+        // reported again after a reconnect; the panel ignores ids it is not waiting for.
+        let mut reported_upgrade: Option<String> = None;
 
         loop {
             tokio::select! {
@@ -162,6 +182,24 @@ impl AgentRunner {
                         deltas,
                     );
                 }
+                _ = upgrade_timer.tick(), if has_connected && self.upgrader.is_some() => {
+                    let outcome = self.upgrader.as_ref().and_then(|u| u.outcome());
+                    if let Some(outcome) = outcome
+                        && reported_upgrade.as_ref() != Some(&outcome.id)
+                    {
+                        let status = match outcome.error {
+                            Some(error) => UpgradeStatus::Failed(error),
+                            None => UpgradeStatus::Done,
+                        };
+                        let msg = AgentMessage::UpgradeStatus {
+                            id: outcome.id.clone(),
+                            status,
+                        };
+                        if outbound_tx.try_send(msg).is_ok() {
+                            reported_upgrade = Some(outcome.id);
+                        }
+                    }
+                }
                 maybe_event = events_rx.recv() => {
                     let Some(event) = maybe_event else {
                         break;
@@ -169,6 +207,7 @@ impl AgentRunner {
                     match event {
                         ControlEvent::Connected => {
                             has_connected = true;
+                            reported_upgrade = None;
                             host_collector.refresh_dynamic_host_info();
                             let hello = AgentMessage::Hello {
                                 machine_id: self.config.machine_id.clone(),
@@ -178,6 +217,7 @@ impl AgentRunner {
                                 os: std::env::consts::OS,
                                 arch: std::env::consts::ARCH,
                                 host_info: host_collector.host_info().clone(),
+                                self_upgrade: self.upgrader.is_some(),
                             };
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(500),
@@ -313,6 +353,16 @@ impl AgentRunner {
                         ControlEvent::Ack { batch_id } => {
                             pending_batches.remove(&batch_id);
                         }
+                        ControlEvent::Upgrade { id, version } => {
+                            let status = request_upgrade(self.upgrader.clone(), &id, &version).await;
+                            match status.error() {
+                                Some(error) => {
+                                    eprintln!("rose-agent: upgrade to {version} refused: {error}");
+                                }
+                                None => println!("rose-agent: upgrade to {version} requested"),
+                            }
+                            let _ = outbound_tx.try_send(AgentMessage::UpgradeStatus { id, status });
+                        }
                         ControlEvent::ForceReport => {
                             let deltas = combine_live_and_carry_deltas(
                                 reconciler.collect_metrics_deltas().await,
@@ -351,6 +401,22 @@ impl AgentRunner {
 
         runtime_handle.shutdown().await?;
         Ok(())
+    }
+}
+
+async fn request_upgrade(
+    upgrader: Option<Arc<dyn Upgrader>>,
+    id: &str,
+    version: &str,
+) -> UpgradeStatus {
+    let Some(upgrader) = upgrader else {
+        return UpgradeStatus::Refused("this agent cannot upgrade itself".to_owned());
+    };
+    let (id, version) = (id.to_owned(), version.to_owned());
+    match tokio::task::spawn_blocking(move || upgrader.request(&id, &version)).await {
+        Ok(Ok(())) => UpgradeStatus::Accepted,
+        Ok(Err(error)) => UpgradeStatus::Refused(error),
+        Err(_) => UpgradeStatus::Refused("the upgrade request crashed".to_owned()),
     }
 }
 

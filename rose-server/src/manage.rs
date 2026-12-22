@@ -12,7 +12,10 @@ const SYMLINK_PATH: &str = "/usr/local/bin/rose";
 #[cfg(unix)]
 const SERVICE_NAME: &str = "rose";
 #[cfg(unix)]
-const SERVICE_FILE: &str = "/etc/systemd/system/rose.service";
+pub const SERVICE_FILE: &str = "/etc/systemd/system/rose.service";
+#[cfg(unix)]
+/// Units that let the panel upgrade this host; see `remote_upgrade.rs`.
+const REMOTE_UPGRADE_UNITS: &[&str] = &["rose-upgrade.path", "rose-upgrade.service"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpgradeArgs {
@@ -140,6 +143,8 @@ const KNOWN_ROSE_FILES: &[&str] = &[
     "agent.example.json",
     "snapshot.json",
     "snapshot.json.tmp",
+    "upgrade.outcome",
+    "upgrade.outcome.tmp",
     "rose.service",
     "README.md",
     "LICENSE",
@@ -169,7 +174,12 @@ pub fn remove_rose_install_files(dir: &Path) -> Result<(Vec<String>, bool), Stri
                 .map_err(|e| format!("failed to remove '{}': {e}", path.display()))?;
             removed.push(name);
         } else if meta.is_dir() && name == "state" {
-            for state_file in ["snapshot.json", "snapshot.json.tmp"] {
+            for state_file in [
+                "snapshot.json",
+                "snapshot.json.tmp",
+                "upgrade.request",
+                "upgrade.request.tmp",
+            ] {
                 let sp = path.join(state_file);
                 if let Ok(sm) = std::fs::symlink_metadata(&sp)
                     && (sm.is_file() || sm.file_type().is_symlink())
@@ -305,7 +315,7 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(unix)]
-fn require_root(action: &str) -> Result<(), String> {
+pub fn require_root(action: &str) -> Result<(), String> {
     // SAFETY: `geteuid` is always safe to call on Unix.
     if unsafe { libc::geteuid() } != 0 {
         return Err(format!(
@@ -325,12 +335,12 @@ fn command_exists(cmd: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn has_systemd() -> bool {
+pub fn has_systemd() -> bool {
     Path::new("/run/systemd/system").is_dir() && command_exists("systemctl")
 }
 
 #[cfg(unix)]
-fn resolve_install_dir(explicit: Option<PathBuf>) -> PathBuf {
+pub fn resolve_install_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(d) = explicit {
         return d;
     }
@@ -568,6 +578,7 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
         println!(
             "[INFO] rose is already up to date ({current_tag}, edition: {current_edition}). Pass `--force` to reinstall."
         );
+        enable_remote_upgrade(&install_dir);
         return Ok(());
     }
 
@@ -801,12 +812,16 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
                 .args(["restart", SERVICE_NAME])
                 .status()
                 .is_ok_and(|s| s.success());
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // Long enough to catch a binary that starts and then crashes: systemd waits 3 s
+            // before it starts the service again.
             let stayed_active = restart_ok
-                && std::process::Command::new("systemctl")
-                    .args(["is-active", "--quiet", SERVICE_NAME])
-                    .status()
-                    .is_ok_and(|s| s.success());
+                && (0..5).all(|_| {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    std::process::Command::new("systemctl")
+                        .args(["is-active", "--quiet", SERVICE_NAME])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                });
             if !stayed_active {
                 if agent_migrated && agent_backup_path.exists() {
                     let _ = std::fs::copy(&agent_backup_path, &agent_file);
@@ -830,8 +845,21 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
         let _ = std::fs::remove_file(install_dir.join("snapshot.json.tmp"));
     }
 
+    enable_remote_upgrade(&install_dir);
     println!("[INFO] Rose upgrade complete!");
     Ok(())
+}
+
+/// Lets the panel upgrade this host from now on, if it runs the agent. Not worth failing
+/// an upgrade over.
+#[cfg(unix)]
+fn enable_remote_upgrade(install_dir: &Path) {
+    #[cfg(feature = "agent")]
+    if let Err(e) = crate::remote_upgrade::enable(install_dir) {
+        eprintln!("[WARN] The panel cannot upgrade this host: {e}");
+    }
+    #[cfg(not(feature = "agent"))]
+    let _ = install_dir;
 }
 
 #[cfg(unix)]
@@ -879,6 +907,22 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<(), String> {
         std::fs::remove_file(svc)
             .map_err(|e| format!("failed to remove '{SERVICE_FILE}': {e}"))?;
         println!("[INFO] Removed {SERVICE_FILE}");
+    }
+    for unit in REMOTE_UPGRADE_UNITS {
+        let file = Path::new("/etc/systemd/system").join(unit);
+        if !file.exists() {
+            continue;
+        }
+        if has_systemd() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["disable", "--now", unit])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        std::fs::remove_file(&file)
+            .map_err(|e| format!("failed to remove '{}': {e}", file.display()))?;
+        println!("[INFO] Removed {}", file.display());
     }
 
     if has_systemd() {

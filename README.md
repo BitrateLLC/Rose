@@ -177,8 +177,9 @@ When running in `agent` mode, Rose opens a persistent outbound `wss://` (TLS 1.3
 
 ### Agent → Panel Messages
 
-- **`hello`** *(always sent first upon connect/reconnect)*: Reports `machine_id`, `version`, `current_revision`, `os`, `arch`, `supported_protocols`, and `supported_transports`.
+- **`hello`** *(always sent first upon connect/reconnect)*: Reports `machine_id`, `version`, `current_revision`, `os`, `arch`, `supported_protocols`, `supported_transports`, and `self_upgrade` (the agent acts on `upgrade` messages).
 - **`report_metrics`**: Reports `batch_id`, `timestamp`, `current_revision`, host `system` stats (uptime, load avg, memory, CPU count), and `nodes[]` containing per-node `status`, `error`, `active_conns`, `total_up`, `total_down`, and per-user `users[]` (`user`, `up`, `down`, `active_conns`, `online_ips`). Unacknowledged batches are automatically rolled back on reconnect with zero double-counting and zero lost bytes across node rebuilds or deletions.
+- **`upgrade_status`**: `id` of the panel's `upgrade`, `status` (`accepted`, `refused`, `failed`, `done`) and `error`. The last outcome is repeated after a reconnect; ignore unknown ids.
 
 ### Panel → Agent Messages
 
@@ -187,6 +188,14 @@ When running in `agent` mode, Rose opens a persistent outbound `wss://` (TLS 1.3
 - **`update_routing`**: Zero-downtime global ACL / routing rule hot-reload.
 - **`ack`**: Acknowledges `batch_id` so the Agent commits that metrics batch.
 - **`force_report`**: Triggers an immediate `report_metrics` flush.
+- **`upgrade`** (`id`, `version`): Asks the host to move to a newer official release. The agent answers with `upgrade_status`.
+
+#### Upgrades from the panel
+
+The agent only writes a request file; `rose-upgrade.path` / `rose-upgrade.service` (installed by `install.sh` and `rose upgrade` on agent hosts) then run `rose upgrade` as root in their own unit. A request names a version, never a download address: releases always come from the official repository, are checked against `SHA256SUMS.txt`, and may not be older than the installed one. If the new release does not stay up, the previous binary is restored.
+
+- Hosts installed with a release that predates this need `sudo rose upgrade && sudo rose upgrade` once: the first run installs the new release, the second lets it set up the units.
+- To keep the panel from upgrading a host: `sudo systemctl disable --now rose-upgrade.path`.
 
 ---
 

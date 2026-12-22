@@ -1170,6 +1170,7 @@ async fn agent_reports_host_info_in_hello_and_idle_host_metrics_periodically() {
             swap_total_bytes: Some(1024 * 1024 * 1024),
             disk_total_bytes: Some(40 * 1024 * 1024 * 1024),
         },
+        self_upgrade: false,
     };
     let parsed_hello = json::parse(&sample_hello.to_json_string()).unwrap();
     let hi = parsed_hello.as_object().unwrap()["host_info"]
@@ -1432,6 +1433,85 @@ async fn agent_reports_failed_panel_commands_until_a_sync_succeeds() {
     });
 
     tokio::time::timeout(Duration::from_secs(10), panel_task)
+        .await
+        .expect("panel script finished")
+        .unwrap();
+    let _ = shutdown_tx.send(true);
+    runner_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_hands_upgrades_over_and_reports_their_outcome() {
+    use rose_agent::{UpgradeOutcome, Upgrader};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeUpgrader(Mutex<Option<UpgradeOutcome>>);
+    impl Upgrader for FakeUpgrader {
+        fn request(&self, id: &str, version: &str) -> Result<(), String> {
+            if version != "v0.2.0" {
+                return Err("not a release".to_owned());
+            }
+            *self.0.lock().unwrap() = Some(UpgradeOutcome {
+                id: id.to_owned(),
+                error: (id == "bad").then(|| "download failed".to_owned()),
+            });
+            Ok(())
+        }
+        fn outcome(&self) -> Option<UpgradeOutcome> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    async fn next_status(ws: &mut TcpStream) -> (String, String, Option<String>) {
+        loop {
+            let msg = json::parse(&mock_ws_read_text(ws).await).unwrap();
+            let msg = msg.as_object().unwrap();
+            if msg["type"].as_str() == Some("upgrade_status") {
+                let text = |k: &str| msg.get(k).and_then(json::JsonValue::as_str).map(str::to_owned);
+                return (text("id").unwrap(), text("status").unwrap(), text("error"));
+            }
+        }
+    }
+
+    let panel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let panel_addr = panel_listener.local_addr().unwrap();
+    let panel_task = tokio::spawn(async move {
+        let s = |k: &str| k.to_owned();
+        let (tcp, _) = panel_listener.accept().await.unwrap();
+        let (_, _, mut ws) = accept_mock_ws(tcp).await;
+        let hello = json::parse(&mock_ws_read_text(&mut ws).await).unwrap();
+        assert_eq!(hello.as_object().unwrap()["self_upgrade"], json::JsonValue::Bool(true));
+
+        mock_ws_send_text(&mut ws, r#"{"type":"upgrade","id":"a","version":"x"}"#).await;
+        assert_eq!(next_status(&mut ws).await, (s("a"), s("refused"), Some(s("not a release"))));
+
+        mock_ws_send_text(&mut ws, r#"{"type":"upgrade","id":"bad","version":"v0.2.0"}"#).await;
+        assert_eq!(next_status(&mut ws).await, (s("bad"), s("accepted"), None));
+        assert_eq!(next_status(&mut ws).await, (s("bad"), s("failed"), Some(s("download failed"))));
+
+        mock_ws_send_text(&mut ws, r#"{"type":"upgrade","id":"ok","version":"v0.2.0"}"#).await;
+        assert_eq!(next_status(&mut ws).await, (s("ok"), s("accepted"), None));
+        assert_eq!(next_status(&mut ws).await, (s("ok"), s("done"), None));
+
+        // The panel may have missed it: a new connection hears the last outcome again.
+        drop(ws);
+        let (tcp, _) = panel_listener.accept().await.unwrap();
+        let (_, _, mut ws) = accept_mock_ws(tcp).await;
+        assert_eq!(next_status(&mut ws).await, (s("ok"), s("done"), None));
+    });
+
+    let ws_cfg = WsPanelConfig::new(format!("ws://{panel_addr}/agent/ws"), "secret", "node-up");
+    let provider = Arc::new(WsPanelProvider::new(ws_cfg).unwrap());
+    let (shutdown_tx, shutdown_sig) = ShutdownSignal::channel();
+    let runner_task = tokio::spawn(async move {
+        AgentRunner::new(AgentConfig::new("node-up", "0.1.0"), provider)
+            .with_upgrader(Arc::new(FakeUpgrader::default()))
+            .run(shutdown_sig)
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(30), panel_task)
         .await
         .expect("panel script finished")
         .unwrap();
