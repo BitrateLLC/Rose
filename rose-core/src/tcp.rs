@@ -3,8 +3,9 @@
 
 use crate::splice::{self, SpliceOutcome, SpliceProbe, SpliceSink, SpliceSource, SpliceState};
 use socket2::{SockRef, TcpKeepalive};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,6 +28,14 @@ pub const DEFAULT_RELAY_DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(5)
 /// (`ECONNABORTED`, `EMFILE`, `ENFILE`, `ENOBUFS`, ...) so a single failure never
 /// tears down the listener.
 pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// How long one connection attempt runs alone before the next address is tried alongside it
+/// (RFC 8305 §8 "Connection Attempt Delay").
+pub const CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// Upper bound on simultaneous attempts of one dial, so a name with many dead addresses
+/// cannot tie up a socket for each of them.
+const MAX_CONCURRENT_CONNECTS: usize = 4;
 
 /// Bidirectional TCP relay inactivity & half-close grace timeouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +68,92 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
         .with_time(DEFAULT_TCP_KEEPALIVE_IDLE)
         .with_interval(DEFAULT_TCP_KEEPALIVE_INTERVAL);
     let _ = sock.set_tcp_keepalive(&ka);
+}
+
+/// Resolves `host` and connects to the first of its addresses that answers.
+///
+/// Unlike `TcpStream::connect((host, port))`, which waits for each address in turn, an
+/// address that silently drops packets (typically IPv6 on a host without a working IPv6
+/// route) delays the connection by [`CONNECT_ATTEMPT_DELAY`] instead of using up the
+/// caller's whole timeout.
+pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_first(addrs, |addr| TcpStream::connect(addr))
+        .await
+        .unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "could not resolve to any address",
+            ))
+        })
+}
+
+/// Runs `connect` over `addrs` in the staggered, family-alternating order of RFC 8305
+/// ("Happy Eyeballs") and returns the first success, dropping the other attempts.
+///
+/// The next address starts when an attempt fails or [`CONNECT_ATTEMPT_DELAY`] passes. If
+/// every attempt fails the last error is returned; `None` means `addrs` was empty. There is
+/// no overall time limit: callers apply their own.
+pub async fn connect_first<T, E, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    mut connect: F,
+) -> Option<std::result::Result<T, E>>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    let mut queue = alternate_families(addrs).into_iter();
+    let mut attempts: Vec<Pin<Box<Fut>>> = Vec::new();
+    let mut last_err = None;
+    loop {
+        if attempts.len() < MAX_CONCURRENT_CONNECTS
+            && let Some(addr) = queue.next()
+        {
+            attempts.push(Box::pin(connect(addr)));
+        }
+        if attempts.is_empty() {
+            return last_err.map(Err);
+        }
+        let may_start_next = queue.len() > 0 && attempts.len() < MAX_CONCURRENT_CONNECTS;
+        tokio::select! {
+            biased;
+            finished = poll_fn(|cx| poll_attempts(&mut attempts, cx)) => match finished {
+                Ok(connected) => return Some(Ok(connected)),
+                Err(err) => last_err = Some(err),
+            },
+            _ = tokio::time::sleep(CONNECT_ATTEMPT_DELAY), if may_start_next => {}
+        }
+    }
+}
+
+/// Polls every attempt, removing and returning the first one that has finished.
+fn poll_attempts<Fut: Future>(
+    attempts: &mut Vec<Pin<Box<Fut>>>,
+    cx: &mut Context<'_>,
+) -> Poll<Fut::Output> {
+    for i in 0..attempts.len() {
+        if let Poll::Ready(output) = attempts[i].as_mut().poll(cx) {
+            drop(attempts.remove(i));
+            return Poll::Ready(output);
+        }
+    }
+    Poll::Pending
+}
+
+/// Alternates address families, keeping the resolver's first choice and its order within
+/// each family.
+fn alternate_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let total = addrs.len();
+    let (preferred, other): (Vec<_>, Vec<_>) =
+        addrs.into_iter().partition(|a| a.is_ipv6() == first_is_v6);
+    let (mut preferred, mut other) = (preferred.into_iter(), other.into_iter());
+    let mut out = Vec::with_capacity(total);
+    while out.len() < total {
+        out.extend(preferred.next());
+        out.extend(other.next());
+    }
+    out
 }
 
 /// Configures `SO_LINGER(0)` on `stream` so dropping it immediately sends TCP RST
@@ -680,5 +775,108 @@ mod tests {
         .expect_err("relay must propagate reader errors immediately");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+
+    fn addrs(list: &[&str]) -> Vec<SocketAddr> {
+        list.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn families_alternate_from_the_resolvers_first_choice() {
+        assert_eq!(
+            alternate_families(addrs(&["[::1]:1", "[::2]:1", "[::3]:1", "1.1.1.1:1", "2.2.2.2:1"])),
+            addrs(&["[::1]:1", "1.1.1.1:1", "[::2]:1", "2.2.2.2:1", "[::3]:1"]),
+        );
+        assert_eq!(
+            alternate_families(addrs(&["1.1.1.1:1", "2.2.2.2:1", "[::1]:1"])),
+            addrs(&["1.1.1.1:1", "[::1]:1", "2.2.2.2:1"]),
+        );
+        assert!(alternate_families(Vec::new()).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn black_holed_ipv6_only_costs_the_attempt_delay() {
+        let started = tokio::time::Instant::now();
+        let got = connect_first(
+            addrs(&["[2001:db8::1]:443", "[2001:db8::2]:443", "192.0.2.1:443"]),
+            |addr| async move {
+                if addr.is_ipv6() {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, io::Error>(addr)
+            },
+        )
+        .await;
+        assert_eq!(got.unwrap().unwrap(), addrs(&["192.0.2.1:443"])[0]);
+        assert!(started.elapsed() < CONNECT_ATTEMPT_DELAY * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_address_still_wins_when_it_answers_first() {
+        let got = connect_first(addrs(&["[2001:db8::1]:443", "192.0.2.1:443"]), |addr| async move {
+            let delay = if addr.is_ipv6() { 300 } else { 5_000 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok::<_, io::Error>(addr)
+        })
+        .await;
+        assert!(got.unwrap().unwrap().is_ipv6());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_first_address_is_the_only_one_dialed() {
+        let dialed = Mutex::new(0);
+        let got = connect_first(addrs(&["192.0.2.1:1", "192.0.2.2:1"]), |addr| {
+            *dialed.lock().unwrap() += 1;
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok::<_, io::Error>(addr)
+            }
+        })
+        .await;
+        assert_eq!(got.unwrap().unwrap(), addrs(&["192.0.2.1:1"])[0]);
+        assert_eq!(*dialed.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_move_on_at_once_and_the_last_error_is_returned() {
+        let started = tokio::time::Instant::now();
+        let got = connect_first(addrs(&["192.0.2.1:1", "192.0.2.2:2", "192.0.2.3:3"]), |addr| {
+            async move { Err::<(), _>(addr.port()) }
+        })
+        .await;
+        assert_eq!(got, Some(Err(3)));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        let none = connect_first(Vec::new(), |_| async { Ok::<(), ()>(()) }).await;
+        assert_eq!(none, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_attempts_are_capped() {
+        let dialed = Mutex::new(0);
+        let list = (1..=20).map(|p| SocketAddr::from(([192, 0, 2, 1], p))).collect();
+        let race = connect_first(list, |_| {
+            *dialed.lock().unwrap() += 1;
+            std::future::pending::<std::result::Result<(), ()>>()
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(60), race).await.is_err());
+        assert_eq!(*dialed.lock().unwrap(), MAX_CONCURRENT_CONNECTS);
+    }
+
+    #[tokio::test]
+    async fn connects_to_literal_and_named_hosts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["127.0.0.1", "localhost"] {
+            let stream = connect_tcp_host(host, port).await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap().port(), port);
+        }
     }
 }

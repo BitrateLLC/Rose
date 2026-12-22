@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
 const INITIAL_READ_BUF: usize = 8192;
@@ -186,7 +186,7 @@ where
 {
     let dest = &fb.dest;
     let target = with_optional_timeout(connect_timeout, async {
-        TcpStream::connect((dest.host.as_str(), dest.port))
+        rose_core::connect_tcp_host(&dest.host, dest.port)
             .await
             .map_err(Error::from)
     })

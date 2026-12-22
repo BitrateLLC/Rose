@@ -780,7 +780,7 @@ async fn connect_ws(
     cfg: &WsPanelConfig,
     tls_cfg: Option<Arc<ClientConfig>>,
 ) -> Result<WsConnection> {
-    let tcp = TcpStream::connect((url.host.as_str(), url.port)).await?;
+    let tcp = rose_core::connect_tcp_host(&url.host, url.port).await?;
     rose_core::configure_tcp_stream(&tcp);
 
     let mut io = match tls_cfg {

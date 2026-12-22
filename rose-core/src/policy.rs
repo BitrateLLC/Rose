@@ -482,7 +482,7 @@ impl<T: Dialer + ?Sized> Dialer for Arc<T> {
     }
 }
 
-/// Default [`Dialer`] backed by `tokio::net::TcpStream` and `tokio::net::lookup_host`.
+/// Default [`Dialer`] backed by [`crate::connect_tcp_host`] and a cached resolver for UDP.
 pub struct DefaultDialer {
     connect_timeout: Option<Duration>,
     dns_cache: crate::dns::DnsCache,
@@ -508,7 +508,7 @@ impl Dialer for DefaultDialer {
     ) -> BoxFuture<'a, Result<TcpStream>> {
         let timeout = self.connect_timeout;
         Box::pin(async move {
-            let fut = TcpStream::connect((destination.host.as_str(), destination.port));
+            let fut = crate::tcp::connect_tcp_host(&destination.host, destination.port);
             let stream = match timeout {
                 Some(duration) => match tokio::time::timeout(duration, fut).await {
                     Ok(result) => result?,

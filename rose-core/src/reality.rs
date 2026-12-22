@@ -1,5 +1,7 @@
 use crate::policy::with_optional_timeout;
-use crate::tcp::{configure_tcp_stream, relay_bidirectional_with_timeouts, RelayTimeouts};
+use crate::tcp::{
+    configure_tcp_stream, connect_tcp_host, relay_bidirectional_with_timeouts, RelayTimeouts,
+};
 use crate::tls::{
     complete_tls13_server_handshake_with_mimic, decode_base64_url,
     encode_base64_url_nopad, read_client_hello, CipherSuite, HandshakeMimic, ParsedClientHello,
@@ -570,7 +572,7 @@ async fn probe_dest_handshake(
     let connect_started = Instant::now();
     let mut target = with_optional_timeout(
         rem(),
-        TcpStream::connect((dest.host.as_str(), dest.port)),
+        connect_tcp_host(&dest.host, dest.port),
     )
     .await
     .ok()?;
@@ -699,7 +701,7 @@ async fn fallback_splice(
 ) -> Result<()> {
     let mut target = with_optional_timeout(
         config.dest_connect_timeout,
-        TcpStream::connect((config.dest.host.as_str(), config.dest.port)),
+        connect_tcp_host(&config.dest.host, config.dest.port),
     )
     .await?;
     configure_tcp_stream(&target);

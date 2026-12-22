@@ -1,6 +1,7 @@
 use crate::{Error, Result};
 use rose_core::{
-    with_optional_timeout, BoxFuture, DefaultDialer, Dialer, Endpoint, SessionContext,
+    connect_first, with_optional_timeout, BoxFuture, DefaultDialer, Dialer, Endpoint,
+    SessionContext,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -713,29 +714,17 @@ impl Dialer for RouterDialer {
                     dialer,
                     resolved_addrs: Some(addrs),
                 } => {
-                    let mut last_err = None;
-                    for addr in addrs {
-                        let remaining = self.dial_timeout.map(|t| t.saturating_sub(started.elapsed()));
-                        if matches!(remaining, Some(d) if d.is_zero()) {
-                            return Err(rose_core::Error::Io(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "connect timeout exceeded across resolved addresses",
-                            )));
-                        }
-                        let pinned = Endpoint::from(addr);
-                        match with_optional_timeout(
-                            remaining,
-                            dialer.connect_tcp(context, &pinned),
-                        )
-                        .await
-                        {
-                            Ok(stream) => return Ok(stream),
-                            Err(err) => last_err = Some(err),
-                        }
-                    }
-                    Err(last_err.unwrap_or_else(|| {
-                        rose_core::Error::PolicyDenied(destination.to_string())
-                    }))
+                    let remaining = self.dial_timeout.map(|t| t.saturating_sub(started.elapsed()));
+                    let dialer = &dialer;
+                    let dial = connect_first(addrs, |addr| async move {
+                        dialer.connect_tcp(context, &Endpoint::from(addr)).await
+                    });
+                    with_optional_timeout(remaining, async {
+                        dial.await.unwrap_or_else(|| {
+                            Err(rose_core::Error::PolicyDenied(destination.to_string()))
+                        })
+                    })
+                    .await
                 }
             }
         })
@@ -769,29 +758,17 @@ impl Dialer for RouterDialer {
                     dialer,
                     resolved_addrs: Some(addrs),
                 } => {
-                    let mut last_err = None;
-                    for addr in addrs {
-                        let remaining = self.dial_timeout.map(|t| t.saturating_sub(started.elapsed()));
-                        if matches!(remaining, Some(d) if d.is_zero()) {
-                            return Err(rose_core::Error::Io(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "connect timeout exceeded across resolved addresses",
-                            )));
-                        }
-                        let pinned = Endpoint::from(addr);
-                        match with_optional_timeout(
-                            remaining,
-                            dialer.connect_tcp_metered(context, &pinned),
-                        )
-                        .await
-                        {
-                            Ok(stream) => return Ok(stream),
-                            Err(err) => last_err = Some(err),
-                        }
-                    }
-                    Err(last_err.unwrap_or_else(|| {
-                        rose_core::Error::PolicyDenied(destination.to_string())
-                    }))
+                    let remaining = self.dial_timeout.map(|t| t.saturating_sub(started.elapsed()));
+                    let dialer = &dialer;
+                    let dial = connect_first(addrs, |addr| async move {
+                        dialer.connect_tcp_metered(context, &Endpoint::from(addr)).await
+                    });
+                    with_optional_timeout(remaining, async {
+                        dial.await.unwrap_or_else(|| {
+                            Err(rose_core::Error::PolicyDenied(destination.to_string()))
+                        })
+                    })
+                    .await
                 }
             }
         })
