@@ -75,12 +75,14 @@ mod noise;
 mod packet;
 mod ports;
 pub mod protocol;
+mod quarantine;
 pub mod quic;
 mod server;
 mod session;
 mod socket;
 mod stream;
 pub mod udp;
+mod users;
 mod wire;
 
 pub use config::{
@@ -103,6 +105,7 @@ pub use noise::TIMESTAMP_WINDOW_SECS;
 pub use packet::BudCipher;
 pub use ports::PortSet;
 pub use protocol::{Hello, Settings, Status};
+pub use quarantine::STARTUP_QUARANTINE;
 pub use quic::QuicPolicy;
 pub use server::{BudServer, BudServerConfig};
 pub use session::BudHandshakeData;

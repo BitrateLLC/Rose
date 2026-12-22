@@ -519,26 +519,35 @@ In order; any failure drops the datagram:
 
 1. The datagram is at least 1200 bytes long and the token field is empty.
 2. The Initial packet decrypts under the keys of section 5.2 for its destination
-   connection id, with zero reserved bits. Its frames are only PADDING, PING and
-   CRYPTO; the CRYPTO frames are contiguous from offset 0 and contain exactly one
-   well-formed message 1 (section 4.2), nothing less and nothing more.
+   connection id, with zero reserved bits. Truncated 1- to 4-byte packet numbers are
+   expanded to full 62-bit QUIC packet numbers (`<= 2^62 - 1`) per RFC 9000 Appendix
+   A.3 around the expected next Initial packet number for the same `(dcid, remote)`
+   entry while its first-flight retransmissions remain open (or `0` otherwise). Its
+   frames are only PADDING, PING and CRYPTO; the CRYPTO frames are contiguous from
+   offset 0 and contain exactly one well-formed message 1 (section 4.2), nothing less
+   and nothing more.
 3. `ts` is within the window (section 4.5). A server whose own clock cannot be read
    as a time since the Unix epoch drops every first flight; it MUST NOT take a made-up
-   time (zero, say) in its place.
+   time (zero, say) in its place. A server with a start-up quarantine (section 9)
+   drops every first flight while the quarantine runs, and after it every one whose
+   `ts` is below its floor.
 4. Replay check (section 9), by `e_c`:
    * unknown: continue with step 5;
-   * known with the same destination connection id, handshake still in progress, from
-     the address and port the flight was verified from, and with a message 1 that is
-     byte for byte the one on record (compared by its hash, in constant time): this is
-     QUIC retransmitting the flight; pass it on without further checks;
+   * known with the same destination connection id, handshake still in progress (within
+     its active deadline and before any client Handshake packet has decrypted and
+     authenticated), from the address and port the flight was verified from, and with
+     a message 1 that is byte for byte the one on record (compared by its hash, in
+     constant time): this is QUIC retransmitting the flight; pass it on without
+     further checks;
    * otherwise: drop.
 5. `DH(S_priv, e_c)`, open `hint`, find the user, open `sealed1`. For a `uid` without a
    user the server does the same work before it drops (section 4.2).
 6. `flags` names a known AEAD; the transport parameters parse and satisfy section 4.2;
    the client hello is at most 512 bytes; the server settings for this connection are
    at most 512 bytes.
-7. Record the flight (section 9). If it cannot be recorded (the table is full, or too
-   many recorded flights are still waiting for their connection), drop.
+7. Record the flight (section 9). If it cannot be recorded (its user has as many
+   entries, or as many handshakes in flight, as one user may have; the table is full;
+   or too many recorded flights are still waiting for their connection), drop.
 
 Steps 1 to 4 need no public-key operation. Step 2 fails for everybody who does not
 know `S_pub`.
@@ -611,7 +620,13 @@ Server:
   (the **new** packets; a Handshake packet is new only until the first 1-RTT packet
   of its connection was opened); or
   (b) it was a first flight that passed section 8.1, for the first time or again
-  under an Initial packet number above every number it came under before.
+  under an expanded 62-bit Initial packet number strictly above every number it came
+  under before (while first-flight retransmissions remain open). Once a client
+  Handshake packet has decrypted and authenticated, or the entry has ended, no newly
+  classified first flight advances that number or produces a new port update (a
+  single datagram already classified as fresh just before closure may still finish
+  its write-back). A higher packet number orders first-flight retransmissions only
+  and never implies address authentication or handshake completion.
   That a datagram passed section 8 says nothing: that takes no key (section 10). No
   other Initial packet counts, and no 0-RTT packet. When datagrams with the same
   packet arrive on several ports before the packet was opened, the port of the first
@@ -757,6 +772,18 @@ Without both, a user who floods a server with first flights keeps the state of e
 one of them in memory for the whole lifetime of an entry. The handshake state of an
 entry is erased likewise when its connection takes it over or ends.
 
+An *active* entry also has a bounded absolute handshake lifetime counted on the same
+monotonic clock from the moment the accept loop moves it from *pending* to *active*
+(this implementation: 60 seconds by default on a direct Stealth listener, or the
+local idle timeout when shorter and non-zero; `min(handshake_timeout, 285 s)` on a
+server-owned Stealth listener so the active deadline always falls before the 300-second
+tombstone check). Because valid QUIC Initial packets can reset QUIC's idle timer, a
+handshake is only allowed to complete if its finish tag commits strictly before its
+effective deadline in the attempt's serialized arbiter; once that deadline is reached,
+the entry stops serving cache lookups, the handshake can no longer complete, and the
+listener's observer actively clears the entry and closes an unconfirmed connection
+(retaining the `e_c` and destination connection id tombstone until entry expiry).
+
 Entries are kept for 300 seconds, which is more than twice the timestamp window: by the
 time an entry is forgotten, its message 1 is rejected by its timestamp. That holds
 while the server's clock runs forward. The 300 seconds are measured on a clock that
@@ -769,7 +796,30 @@ again. (A `ts` ahead of the clock stays as well: it is acceptable for a while ye
 
 When the table is full, new first flights are dropped until entries expire.
 
-A server that loses the table (a restart) can be made to accept a replayed first flight
+Each entry counts against the user whose key opened its message 1, from step 7 of
+section 8.1 until the entry expires. A user has at most so many entries (this
+implementation: `replay_cache_per_user`, 1024 by default, at most the capacity of the
+table), and at most so many of them pending or active (`handshakes_per_user`, 64 by
+default, at most the user's entries). A first flight of a user at either limit is
+dropped in step 7, before the limits of the whole table are looked at: the flights of
+other users are not refused on its account. A flight is charged in step 7 and nowhere
+else, so a datagram that fails an earlier step, a forged `sealed1` among them, costs
+no user anything, and QUIC's retransmissions of a recorded flight (step 4) are not
+charged again. The counts of a removed user go as that user's entries expire. A user
+here is a user key within one listener: clients that share a key share its limits.
+With the defaults one user holds at most 1024 of the 262144 entries of the table: it
+takes the flights of 256 users to fill it. The limits keep one user from filling the
+table for everybody else; they reserve nothing for anybody, and the flights of enough
+users still fill it. A user who starts more than about 3.4 connections a second for
+300 seconds is refused until entries expire; connections already made are not
+affected.
+
+An entry, and the user id it holds, is forgotten lazily: in this implementation when
+the next first flight is recorded after its time is over. The 300 seconds are a least
+time, not a time by which the entry is erased.
+
+A server that loses the table (a restart) and has no start-up quarantine can be made
+to accept a replayed first flight
 for as long as its timestamp is within the window, and to process the 0-RTT data that
 came with it. That is up to 240 seconds after the flight was first sent: a client whose
 clock is 120 seconds ahead sends a flight that stays acceptable for 240 seconds. The
@@ -787,6 +837,29 @@ a connection that sends nothing and is closed when the confirmation fails to arr
 (`handshake_timeout`, 10 seconds by default). The replaying party learns nothing: what
 the destination says goes out encrypted under keys it does not have, and no more of it
 than the amplification limit of section 8 allows.
+
+A server can close that gap with a start-up quarantine (this implementation:
+`startup_quarantine`, off by default). From its start it drops every first flight
+that passes step 3 of section 8.1 until both of these hold: 241 seconds (two windows
+and a second) have passed on a clock that cannot be set, and its clock of the day
+reads at least 241 seconds past what it read at the start (the anchor). From then on
+it also drops every first flight whose `ts` is below the anchor plus 121 seconds (the
+floor). A flight the process before accepted had a `ts` at most 120 seconds past the
+clock of that process, which ran no later than the anchor: the flight is below the
+floor, and on a clock that runs forward outside the window by the time the quarantine
+ends. The quarantine ends once and does not begin again; the floor is what holds when
+the clock of the day is set back after it. Every decision is taken on readings of both
+clocks taken for it, under one lock. The cost is that every start, restart and upgrade
+leaves the server without new connections for four minutes at least.
+
+A clock of the day that reads more than 3600 seconds before the anchor (a real-time
+clock that ran fast and has been set right since) moves the anchor down to its
+reading while the quarantine runs, and the floor down to its reading less 120 seconds
+after it, so that the server does not stay closed until the clock catches up. That
+assumes that the process before ran on a clock no later than the corrected one. A
+floor that comes down still stands above every flight of the process before: the
+quarantine ended after 241 seconds on the clock that cannot be set, so a clock of the
+day that is right reads at least that much past the start.
 
 ## 10. Security considerations
 
@@ -823,12 +896,46 @@ than the amplification limit of section 8 allows.
   the holder of `S_priv` reads.
 * **Identity hiding** rests on `S_priv` alone: with `S_priv`, recorded `hint`s reveal
   which user made which connection. `UK` and the traffic stay protected by the
-  ephemeral keys.
+  ephemeral keys. It also rests on lengths. Nothing pads the client hello in
+  `payload1` or the server settings in `payload2`, so their lengths are part of the
+  lengths of message 1 and message 2: in the HTTP/3 appearance, of the request body
+  and the response body (section 19.3); in the other, the padding of the first
+  datagrams to 1200 bytes hides a difference only where it does not change what goes
+  into those datagrams, which nothing here promises. Where the client hellos of users
+  differ in length, or the server answers users with settings of different length,
+  those lengths can tell users apart to anybody who watches, without `S_priv`. A
+  deployment that relies on identity hiding MUST therefore give the clients of all
+  users client hellos of one length, and a server that computes its settings per
+  connection (`ServerSettings::Dynamic` in this implementation) SHOULD return
+  settings of one length for every user. This implementation's server sends the
+  same settings to every connection; the proxy layer encodes a client's receive
+  rate in the hello (section 13) as a varint, so clients configured with rates of
+  different size send hellos of different length.
 * **Forward secrecy** starts with message 2. 0-RTT data is protected by `early_secret`,
   which someone holding both `S_priv` and `UK` can recompute from a recording.
 * **Server authentication.** Only the holder of `S_priv` and `UK` can produce a
   message 2 that the client accepts. **Client authentication** is possession of `UK`;
   users cannot read or impersonate each other.
+* **Several listeners with one server key.** Each listener keeps its own replay
+  table; the ports of one listener with a port set (section 8.3) share it. Where
+  several listeners (separate processes, separate listeners on different ports, or
+  separate hosts) hold the same `S_priv`, a first flight accepted by one of them can
+  be replayed to another for as long as its timestamp is within the window, exactly
+  as after a restart (section 9): the other listener processes the 0-RTT data that
+  came with it and, in this implementation, dials the destination of a TCP relay
+  request once more. At most one listener completes the handshake of a given first
+  flight, since completing it needs the client's ephemeral key; a copy replayed to
+  any other listener never completes. Keys of handshake and application data, the
+  authentication of both ends, and everything the server holds back until
+  confirmation (sections 4.6 and 9) are not affected. A deployment that runs several
+  listeners with one server key MUST therefore accept this exposure for 0-RTT data
+  and early dials, or refuse 0-RTT on all of them, or give each listener its own
+  server key. With 0-RTT refused, a replayed first flight still passes section 8.1
+  at another listener, is answered with message 2 and holds a place among the
+  connections that have not completed their handshake, for at most
+  `handshake_timeout`, but carries no data and causes no dial. A start-up
+  quarantine does not close this exposure: it covers a listener that lost its
+  table, not listeners that run side by side.
 * **Silence has two exceptions inherited from QUIC**: a valid packet of an established
   connection arriving from a new address makes the server send a path challenge to
   that address (connection migration), in a datagram of 1200 bytes; and an
@@ -908,7 +1015,12 @@ than the amplification limit of section 8 allows.
     from another port, until the client's Handshake packet or its next
     retransmission arrives. The client's own flight, sealed again under a higher
     Initial packet number by somebody who has the server public key and saw it on
-    the path, does the same to that one handshake, for as long.
+    the path, can advance the recorded Initial packet number (including by unit
+    steps, which no receive-side jump cap can block) so that lower-numbered
+    retransmissions of that flight no longer count as fresh for the reply table;
+    this exposure is bounded per attempt because first-flight Initial
+    retransmissions stop once a client Handshake packet authenticates, and the
+    attempt itself is bounded by its active handshake lifetime (section 9).
   - *A user of the server, for an address he was at first.* A user who stretches
     the probe timeouts of a connection of his as described above, and keeps
     writing an address on its packets, has a connection that stayed at that
@@ -1026,6 +1138,10 @@ than the amplification limit of section 8 allows.
 | replay table entry lifetime | 300 s, and until `ts` is 120 s behind the clock |
 | replay table: a flight waits for its connection | 15 s |
 | replay table: flights that wait at a time | twice the accept backlog (this implementation; 2048 by default) |
+| replay table: entries of one user | 1024 by default (this implementation) |
+| replay table: handshakes of one user in flight | 64 by default (this implementation) |
+| start-up quarantine | 241 s on both clocks, then `ts` at least the anchor plus 121 s (when enabled) |
+| start-up quarantine: anchor or floor moves down for a clock behind it by | more than 3600 s |
 | user secret | at least 16 bytes |
 | `sealed1`, `sealed2` | 16 to 1040 bytes |
 | server transport parameters | at most 509 bytes |
@@ -1059,13 +1175,25 @@ Not implemented in this crate:
   straight to the X25519 step for a first flight that passed steps 1 to 4, and a client
   whose clock is off by more than 120 seconds cannot connect.
 * **Replay table persistence and sharing.** The table lives in memory, per listener.
-  It is not written to disk on shutdown, not shared between processes or servers, and
-  there is no start-up quarantine: after a restart, first flights recorded in the last
-  240 seconds can be replayed (section 9). Deployments that run several listeners with
-  the same server key have the same exposure between listeners.
-* **Per-user quota in the replay table.** One user can fill the table (default
-  capacity 262144 entries) and so keep others from connecting until entries expire.
-  There is no fallback to "accept without 0-RTT".
+  It is not written to disk on shutdown, and not shared between processes or servers.
+  The start-up quarantine of section 9 is off by default: without it, first flights
+  recorded in the last 240 seconds before a restart can be replayed after it. With it
+  these cases remain: a clock of the day that was set back between the process
+  before and the start, by any amount, leaves the anchor and the floor that much too
+  low, and flights of the process before that are fresh on the wrong clock pass while
+  it stays wrong; a clock that was right, is set back by more than 3600 seconds during
+  or after the quarantine (which moves the anchor or the floor down to it) and is then
+  set forward to near the time of the restart again is taken for a fast clock that
+  was set right; and deployments that run several
+  listeners with the same server key, or start a new process while the old one still
+  runs, have the exposure between listeners that the quarantine does nothing about.
+  Only a table or a high-water mark of the clock that outlives the process would close
+  these.
+* **Fallback for a full share of the replay table.** Each user has a share of the
+  table (section 9), counted per user key: whoever holds a user's key can use that
+  user's share up, from any source address, and no other user's. The user is then
+  refused until entries expire; there is no fallback to "accept without 0-RTT", nor
+  for a table that is full.
 * **Deployment profile and traffic shaping** (first-datagram length buckets, padding
   buckets for the first packets, keep-alive jitter derived from `DK`). The only
   shaping is the per-packet padding jitter of section 6. The first datagram is padded
@@ -1213,10 +1341,23 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
 * The library offers an Initial packet as a new connection attempt before it has
   authenticated the packet. A replayed Initial packet that carries an issued 8-byte
   connection id of a connection that no longer exists therefore reaches the accept
-  loop, which ignores it (counted in `BudStats::incoming_ignored`). The library's
-  "refuse" and "close" answers to an Initial packet are built outside its normal
-  packet builder and do not get the padding of section 6; the filter of section 8
-  exists to make them unreachable, and a closed listener passes no Initial packets on.
+  loop, which ignores it (counted in `BudStats::incoming_ignored`). To tighten the
+  pre-accept resource exposure surface without dropping valid Initial packets or
+  keeping a shadow connection id table outside the library, the Stealth listener sets
+  `ServerConfig::max_incoming` (`min(2 * accept_backlog, 4096)`, 2048 by default
+  versus the library's 65,536), `incoming_buffer_size` (64 KiB versus 10 MiB) and
+  `incoming_buffer_size_total` (`4 KiB * max_incoming`, clamped to 64 KiB..=8 MiB,
+  versus 100 MiB). Neither buffer limit counts the first datagram of each queued
+  `Incoming`, so worst-case pre-accept memory must account for `max_incoming` first
+  datagrams on top of `incoming_buffer_size_total`. This is a native exposure-surface
+  mitigation rather than a fairness proof or a root fix against a holder of `S_pub`
+  replaying Initial packets for closed 8-byte connection ids; exact pre-queue
+  discrimination at admission would require upstream endpoint routing hooks. The
+  HTTP/3 appearance keeps its own `H3Limits` controls and separate `ServerConfig`.
+  The library's "refuse" and "close" answers to an Initial packet are built outside
+  its normal packet builder and do not get the padding of section 6; the filter of
+  section 8 exists to make them unreachable, and a closed listener passes no Initial
+  packets on.
 * A client endpoint of the library (one without a server configuration) answers an
   Initial packet that is not the answer to its own with a stateless reset
   (`Endpoint::handle_first_packet`), and so does it answer any datagram once its
@@ -1817,32 +1958,80 @@ of it is dropped instead of half, the goodput is the path's (46 to 50 Mbit/s), a
 the bound.
 
 What bounds such a sender is the receiver's flow control, so the receive windows
-towards a declared rate are smaller than otherwise: 8 MiB per stream and 20 MiB per
-connection, the values of Hysteria, instead of 16 and 128 MiB. A client uses them
-when it declares a receive rate, a server when its controller is Brutal (it is not
-told which controller a client sends with). Every lost packet leaves a hole in a
-stream until its retransmission arrives, and data behind a hole counts against the
-window without being read. A sender that loses a tenth of its packets and does not
-slow down therefore uses a window up; with 8 MiB it then waits for the receiver and
-the queue at the bottleneck gets room. Measured with a rate declared at the link's
-100 Mbit/s and a round trip of 150 ms: 1 % of the packets dropped at the bottleneck
-instead of 10 %, datagrams in the same tunnel 15 to 35 ms faster and 1 % of them lost
-instead of 5 to 8 %, the same goodput. At 30 ms the windows are not reached and
-change nothing.
+towards a declared rate are smaller per stream than otherwise: 4 MiB per stream and
+32 MiB per connection (`DECLARED_RATE_STREAM_RECEIVE_WINDOW`,
+`DECLARED_RATE_RECEIVE_WINDOW`), instead of 16 and 128 MiB. A client uses them when it
+declares a receive rate, a server when its controller is Brutal (it is not told which
+controller a client sends with); lowering takes the per-field minimum with the
+configured windows (so a caller that sets a 20 MiB connection window gets 4 and 20 MiB,
+headroom 4).
 
-With the larger windows there is a second effect, which is why the smaller ones are
-not left to choice: the QUIC library keeps at most 1024 separate pieces of a stream
-that wait for a hole to be filled, and closes the connection with an internal error
-("too many gaps in stream buffer") when one more arrives. At 100 Mbit/s, 150 ms and
-a declared rate at the link's, 5 of 12 downloads ended that way after 18 to 22
-seconds with 16 MiB per stream, none of 30 with 8 MiB. (The count of pieces grows
-with what waits behind a hole, not only with the holes: pieces that were merged once
-are not merged again with what later fills the holes between them.) Windows set by hand
-(the fields of `BudTransport` with
+This raises Brutal's shared upload `STREAM` flow-control credit headroom without
+relaxing per-stream gap bounds. Every stream whose reader stopped holds up to one
+stream window of connection credit, and quinn announces new connection credit in steps
+of `floor(W / 8)`, leaving `floor((W - floor(W / 8)) / w)` stalled upload streams
+before shared upload `STREAM` credit is exhausted: seven with 4 and 32 MiB (matching
+the default 16 and 128 MiB ratio), up from two with Hysteria's 8 and 20 MiB. Exhausting
+upload `STREAM` credit stalls additional upload `STREAM` data without necessarily
+blocking ACKs, control frames, QUIC `DATAGRAM`s, or the reverse download direction;
+download-side backpressure is governed separately by the peer's receive window and the
+server's `send_window`. The 32 MiB connection window is a QUIC flow-control credit
+allowance, not a hard process RSS cap. The price is one stream's ideal ceiling on long
+paths: 4 MiB per round trip is 335.54 Mbit/s at 100 ms RTT and 167.77 Mbit/s at 200 ms
+RTT (versus 335.54 Mbit/s at 200 ms with 8 MiB).
+
+Every lost packet leaves a hole in a stream until its retransmission arrives, and data
+behind a hole counts against the window without being read. A sender that loses a tenth
+of its packets and does not slow down therefore uses a stream window up and then waits
+for the receiver, giving the queue at the bottleneck room. With the larger 16 MiB
+window there is a second effect, which is why the smaller per-stream window is not left
+to choice: the QUIC library keeps at most 1024 separate pieces of a stream that wait
+for a hole to be filled, and closes the connection with an internal error ("too many
+gaps in stream buffer") when one more arrives. (The count of pieces grows with what
+waits behind a hole, not only with the holes: pieces that were merged once are not
+merged again with what later fills the holes between them.)
+
+Historical baseline comparing the earlier 8 and 20 MiB values against 16 and 128 MiB:
+measured with a rate declared at the link's 100 Mbit/s and a round trip of 150 ms,
+8 / 20 MiB had 1 % of packets dropped at the bottleneck instead of 10 %, datagrams in
+the same tunnel 15 to 35 ms faster and 1 % of them lost instead of 5 to 8 %, at the
+same goodput (at 30 ms the windows were not reached). Under the same 100 Mbit/s, 150 ms
+setup, 5 of 12 downloads ended with "too many gaps in stream buffer" after 18 to 22
+seconds with 16 MiB per stream, versus none of 30 with 8 MiB. A sender that answers
+loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and 15 %
+random loss, six with each pair of windows, all completed.
+
+Measured comparison of 8 / 20 MiB versus 4 / 32 MiB with paced Brutal over a bottleneck
+queue relay (100 ms queue unless noted, client and server in one release process):
+
+* Assembler gap disconnects ("too many gaps in stream buffer"): 0 of 40 runs with
+  8 / 20 MiB and 0 of 40 runs with 4 / 32 MiB across equal-rate, 2x over-declared
+  (200 over 100 Mbit/s), and 5 % dispersed-loss over-declared (150 over 100 Mbit/s,
+  50 ms queue) runs at 100 and 200 ms RTT.
+* Equal-rate 100 Mbit/s link (100 and 200 ms RTT, 1 and 4 streams): both pairs saturate
+  the path at ~95.9 Mbit/s steady goodput (4-stream 100 ms: 95.9 vs 93.0 Mbit/s);
+  active-transfer `VmHWM` is lower with 4 / 32 MiB (22.1–41.3 MiB vs 31.0–46.3 MiB).
+* Equal-rate high-BDP 250 Mbit/s link: at 100 ms RTT both carry ~239.7 Mbit/s on 1 and
+  4 streams; at 200 ms RTT 1-stream goodput drops from 239.7 Mbit/s (8 / 20) to
+  147.7 Mbit/s (4 / 32, matching `7/8 * 4 MiB / 200 ms` with quinn's 1/8
+  `MAX_STREAM_DATA` refresh step), while 4 concurrent streams recover the full
+  239.7 Mbit/s on both pairs (`VmHWM` 48.9 vs 58.1 MiB).
+* Over-declared 200 Mbit/s over 100 Mbit/s link: 4-stream goodput is nearly tied
+  (100 ms: 95.6 vs 96.5 Mbit/s; 200 ms: 88.8 vs 90.2 Mbit/s) with lower active `VmHWM`
+  for 4 / 32 MiB (60.4–63.5 vs 72.1–75.8 MiB). On 1 stream, 4 / 32 MiB cuts bottleneck
+  drop rate (200 ms: 11.7 % vs 18.7 %) at lower single-stream goodput (100 ms: 80.8 vs
+  92.8 Mbit/s; 200 ms: 77.3 vs 83.3 Mbit/s); under 5 % dispersed random loss (150 over
+  100 Mbit/s, 1 stream), drop rate falls (200 ms: 14.0 % vs 19.4 %) while single-stream
+  head-of-line waiting behind holes lowers goodput (100 ms: 71.6 vs 91.2 Mbit/s;
+  200 ms: 44.8 vs 71.0 Mbit/s).
+* Worst-case stalled upload streams pinning the full connection window (client and
+  server in one process): 8 / 20 MiB (20 MiB pinned) raised `VmRSS` from 5.5 to
+  55.3 MiB (`VmHWM` 55.3 MiB); 4 / 32 MiB (32 MiB pinned) raised `VmRSS` from 5.5 to
+  78.6 MiB (`VmHWM` 78.7 MiB).
+
+Windows set by hand (the fields of `BudTransport` with
 `cap_windows_for_declared_rates` switched off) are used as given; whoever raises
-them towards a Brutal sender should declare a rate the path carries. A sender that
-answers loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and
-15 % random loss, six with each pair of windows, all completed.
+them towards a Brutal sender should declare a rate the path carries.
 
 The target rate:
 
@@ -1900,8 +2089,8 @@ nothing.
 | datagram queue | 75 ms at the current rate, at least 32 datagrams |
 | request timeout | 10 s |
 | time for the confirmation of a first flight | 10 s (default) |
-| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7); 8 MiB towards a declared rate (section 17) |
-| connection receive window | 128 MiB (default); 20 MiB towards a declared rate |
+| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7); 4 MiB towards a declared rate (section 17) |
+| connection receive window | 128 MiB (default); 32 MiB towards a declared rate |
 | idle timeout | 180 s (default, both sides; the lower one applies) |
 | client keep-alive | 15 to 25 s, drawn once per connection |
 | client gives up a silent server | after 15 s of sending without an answer (default) |
@@ -2060,9 +2249,10 @@ whose body is not a message 2 that opens as a failed connection.
 ### 19.4 What a server does with a request
 
 A server answers a GET or HEAD from the site (section 19.7). Every other request is
-a candidate for authentication, and all of them are treated alike, so that neither
-the path nor the place of a request among the requests of its connection shows in
-what the server does or how long it takes:
+a candidate for authentication, and all of them are treated alike, so that the path
+of a request does not show in what the server does or how long it takes, and,
+to anybody without the server public key, neither does the place of a request among
+the requests of its connection (what a holder of that key sees follows the steps):
 
 1. The request is read to its end, or until its body passes 16384 bytes (then the
    rest is not waited for: `STOP_SENDING` with `H3_NO_ERROR`).
@@ -2084,11 +2274,24 @@ what the server does or how long it takes:
    key, a wrong path, another method, a second attempt, a body that is no message 1
    and no body at all. The connection goes on as a visitor's.
 
-So a connection has one attempt, and an attempt costs the server the same whether
-or not it could succeed. A server that cannot take the tunnel now (the application
-has not accepted earlier ones, or the connection has been told GOAWAY, section
-19.6) answers `503` to a request that authenticated; this is the one answer only a
-user can get besides `200`.
+The reading of step 2 does not take the same time for every message 1. One whose
+`hint` opens goes on to the lookup, `kdf3` with the user key or the stand-in key, and
+the attempt to open `sealed1`; one whose `hint` does not open stops there (section
+4.2). The `hint` of the stand-in message does not open, so every request after the
+first stops at the `hint`, and so does a first request whose body was not made with
+`S_pub`. A first request whose body is a message 1 made with `S_pub` for this
+connection takes a few microseconds longer than the requests after it. Only the
+client of a connection can send such a body, since it is bound to `ekm` (section
+19.3), and the path does not enter into it: a message 1 is made for the path of the
+request that carries it, whatever that path is. But whoever holds `S_pub` and no
+user key can tell, from the time the first request takes on a connection opened for
+the purpose, whether the server holds the matching private key (section 19.10).
+
+So a connection has one attempt, and an attempt made with `S_pub` costs the server
+the same whether or not it could succeed. A server that cannot take the tunnel now
+(the application has not accepted earlier ones, or the connection has been told
+GOAWAY, section 19.6) answers `503` to a request that authenticated; this is the one
+answer only a user can get besides `200`.
 
 ### 19.5 From a request to a tunnel
 
@@ -2237,9 +2440,12 @@ Each connection is a full handshake, never resumed.
 
 **To somebody who connects.** The server is a web site: it serves its files over
 HTTP/3 and HTTPS, sends Retry and refusals under load, and answers every request
-that is no GET or HEAD the same way in the same time, whatever its path. Without a
-user key, nothing distinguishes `auth_path` from any other path, and nothing
-distinguishes this server from the same web server without a tunnel. It is not
+that is no GET or HEAD the same way, whatever its path, and in the same time to
+anybody without the server's public key. Without a user key, nothing distinguishes
+`auth_path` from any other path. Without the server's public key as well, nothing
+distinguishes this server from the same web server without a tunnel; with that key
+alone, the time of the first such request on a connection tells whether the server
+holds the matching private key (section 19.4), though still not `auth_path`. It is not
 indistinguishable from *another* web server: the SETTINGS, the static-only QPACK,
 the set of response fields, the error pages, HTTP/1.1 without HTTP/2 on TCP and the
 limits of section 19.6 are those of this implementation, and whoever catalogues

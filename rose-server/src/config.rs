@@ -345,12 +345,44 @@ fn build_inbounds(
                 }
                 rose_bud::ServerAppearance::Stealth => None,
             };
+            // Said only when it is on: otherwise a restart that refuses connections
+            // for four minutes looks like a fault.
+            let quarantine = if cfg.startup_quarantine {
+                ", start-up quarantine"
+            } else {
+                ""
+            };
+            // The limits of one user, when the configuration sets either, as they
+            // apply: each one at most the one it is part of.
+            let limits = if BUD_USER_LIMITS
+                .iter()
+                .any(|key| obj.get(*key).is_some_and(|v| !matches!(v, JsonValue::Null)))
+            {
+                let entries = cfg.replay_cache_per_user.min(cfg.replay_cache_capacity);
+                let handshakes = cfg.handshakes_per_user.min(entries);
+                let cut = |limit: usize, asked: usize| {
+                    if limit < asked {
+                        format!(" (cut from {asked})")
+                    } else {
+                        String::new()
+                    }
+                };
+                format!(
+                    ", per user {entries} entries{}, {handshakes} handshakes{}",
+                    cut(entries, cfg.replay_cache_per_user),
+                    cut(handshakes, cfg.handshakes_per_user)
+                )
+            } else {
+                String::new()
+            };
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = match (h3, more_ports) {
                 (Some(h3), _) => format!("{tag} (bud h3 @ {listen}{h3})"),
-                (None, 0) => format!("{tag} (bud @ {listen})"),
-                (None, more) => format!("{tag} (bud @ {listen} +{more} ports)"),
+                (None, 0) => format!("{tag} (bud @ {listen}{limits}{quarantine})"),
+                (None, more) => {
+                    format!("{tag} (bud @ {listen} +{more} ports{limits}{quarantine})")
+                }
             };
             return Ok(vec![(Arc::new(BudInbound::new(tag, server)), summary)]);
         }
@@ -1429,6 +1461,10 @@ fn bud_appearance(obj: &BTreeMap<String, JsonValue>, path: &str) -> ConfigResult
     }
 }
 
+/// The limits of one user in the replay table of a Bud inbound, which only the
+/// `stealth` appearance has.
+const BUD_USER_LIMITS: [&str; 2] = ["replay_cache_per_user", "handshakes_per_user"];
+
 /// The fields of a Bud inbound that only the `h3` appearance has, besides `tls`.
 const BUD_H3_FIELDS: [&str; 3] = ["site_dir", "auth_path", "tcp_fallback"];
 
@@ -1468,6 +1504,18 @@ fn bud_h3_config(
         return Err(format!(
             "{path}.zero_rtt: {h3} has no 0-RTT; remove the field or set it to false"
         ));
+    }
+    if opt_bool(obj, "startup_quarantine", path)? == Some(true) {
+        return Err(format!(
+            "{path}.startup_quarantine: {h3} keeps no replay table to protect; remove the field or set it to false"
+        ));
+    }
+    for key in BUD_USER_LIMITS {
+        if obj.get(key).is_some_and(|v| !matches!(v, JsonValue::Null)) {
+            return Err(format!(
+                "{path}.{key}: {h3} keeps no replay table; remove the field"
+            ));
+        }
     }
     if obj
         .get("hop_ports")
@@ -1613,7 +1661,37 @@ fn bud_config(
                 .map_err(|e| format!("{path}.quic: {e}"))?,
         );
     }
+    // Refuses new connections for at least 241 s after every start, so that first
+    // flights recorded before the restart cannot be replayed into the empty replay
+    // table. `bud_h3_config` has refused `true` for the `h3` appearance.
+    if let Some(quarantine) = opt_bool(obj, "startup_quarantine", path)?
+        && matches!(cfg.appearance, rose_bud::ServerAppearance::Stealth)
+    {
+        cfg = cfg.with_startup_quarantine(quarantine);
+    }
+    // What one user (one key, however many clients share it) may hold of the replay
+    // table: `bud_h3_config` has refused both for the `h3` appearance. Above the table,
+    // or the user's entries, a limit is cut to that.
+    if let Some(entries) = bud_user_limit(obj, "replay_cache_per_user", path)? {
+        cfg = cfg.with_replay_cache_per_user(entries);
+    }
+    if let Some(handshakes) = bud_user_limit(obj, "handshakes_per_user", path)? {
+        cfg = cfg.with_handshakes_per_user(handshakes);
+    }
     Ok(cfg)
+}
+
+/// A limit of one user in the replay table: a whole number, at least 1.
+fn bud_user_limit(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    path: &str,
+) -> ConfigResult<Option<usize>> {
+    match opt_u64(obj, key, path)? {
+        None => Ok(None),
+        Some(0) => Err(format!("{path}.{key}: must be at least 1")),
+        Some(limit) => Ok(Some(usize::try_from(limit).unwrap_or(usize::MAX))),
+    }
 }
 
 fn parse_bud_users(
@@ -1899,6 +1977,9 @@ fn validate_inbound_keys(
             "udp",
             "zero_rtt",
             "quic",
+            "startup_quarantine",
+            "replay_cache_per_user",
+            "handshakes_per_user",
         ],
         "masque" => &["users", "allow_anonymous"],
         "vless" | "vmess" | "anytls" | "naive" => &["users"],
