@@ -5,9 +5,11 @@ use crate::budget::DatagramBudget;
 use crate::congestion::{
     BrutalFactory, CongestionControl, bbr_factory, cubic_factory, is_configurable_rate,
 };
+use crate::flight::{MAX_ACTIVE_LIFETIME, ServerTakeover, TerminalOutcome};
 use crate::listener::{
-    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector, Follow,
-    MAX_LISTEN_PORTS, ServerAppearance, ServerSettings,
+    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
+    DEFAULT_HANDSHAKES_PER_USER, DEFAULT_REPLAY_CACHE_PER_USER, Follow, MAX_LISTEN_PORTS,
+    ServerAppearance, ServerSettings, sleep_until_std,
 };
 use crate::ports::PortSet;
 use crate::protocol::{
@@ -17,6 +19,7 @@ use crate::protocol::{
 use crate::quic::QuicPolicy;
 use crate::stream::relay;
 use crate::udp::{Direction, FlowKey, Mux, UdpCounters, UdpStats};
+use crate::users::UserIndex;
 use crate::{BudTransport, Error, Result, ServerKeys};
 use bytes::Bytes;
 use rose_core::udp::canonical_address;
@@ -121,6 +124,16 @@ pub struct BudServerConfig {
     pub response_padding: u16,
     /// Size of the transport's replay cache.
     pub replay_cache_capacity: usize,
+    /// Whether each listener begins with the start-up quarantine; see
+    /// [`BudListenerConfig::startup_quarantine`]. Not in the HTTP/3 appearance, which
+    /// has no replay cache to lose.
+    pub startup_quarantine: bool,
+    /// See [`BudListenerConfig::replay_cache_per_user`]. At least 1.
+    pub replay_cache_per_user: usize,
+    /// See [`BudListenerConfig::handshakes_per_user`]. At least 1. Stealth active
+    /// handshakes are capped at 285 seconds even if [`BudServerConfig::handshake_timeout`]
+    /// is larger.
+    pub handshakes_per_user: usize,
 }
 
 impl BudServerConfig {
@@ -160,6 +173,9 @@ impl BudServerConfig {
             max_udp_sessions: 256,
             response_padding: 0,
             replay_cache_capacity: 1 << 18,
+            startup_quarantine: false,
+            replay_cache_per_user: DEFAULT_REPLAY_CACHE_PER_USER,
+            handshakes_per_user: DEFAULT_HANDSHAKES_PER_USER,
         }
     }
 
@@ -206,6 +222,24 @@ impl BudServerConfig {
 
     pub fn with_quic_advice(mut self, advice: QuicPolicy) -> Self {
         self.quic_advice = advice;
+        self
+    }
+
+    /// Sets [`BudServerConfig::startup_quarantine`].
+    pub fn with_startup_quarantine(mut self, quarantine: bool) -> Self {
+        self.startup_quarantine = quarantine;
+        self
+    }
+
+    /// Sets [`BudServerConfig::replay_cache_per_user`].
+    pub fn with_replay_cache_per_user(mut self, entries: usize) -> Self {
+        self.replay_cache_per_user = entries;
+        self
+    }
+
+    /// Sets [`BudServerConfig::handshakes_per_user`].
+    pub fn with_handshakes_per_user(mut self, handshakes: usize) -> Self {
+        self.handshakes_per_user = handshakes;
         self
     }
 }
@@ -314,8 +348,17 @@ impl<D: Dialer + 'static> BudServer<D> {
             }
             h3.validate()?;
         }
+        // The limits of the replay cache mean nothing in the HTTP/3 appearance, and
+        // are not looked at there.
+        if matches!(config.appearance, ServerAppearance::Stealth)
+            && (config.replay_cache_per_user == 0 || config.handshakes_per_user == 0)
+        {
+            return Err(Error::Config(
+                "replay_cache_per_user and handshakes_per_user must be non-zero",
+            ));
+        }
         // Now rather than when the first listener is bound.
-        crate::listener::build_user_table(config.users.clone(), &config.keys.public_key())?;
+        crate::users::validate(&config.users, &config.keys.public_key())?;
         if config.listen_ports().len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(
                 "more than 1024 listening ports; for a larger set listen on one port and \
@@ -339,9 +382,13 @@ impl<D: Dialer + 'static> BudServer<D> {
     /// server public key: see [`BudListener::set_users`] on what that means when the
     /// user is removed for being no longer trusted.
     pub fn update_users(&self, users: Vec<BudUser>) -> Result<()> {
-        // Checked before any listener gets them: without a listener nothing else
-        // would, until the next one is bound.
-        crate::listener::build_user_table(users.clone(), &self.inner.config.keys.public_key())?;
+        // Built, and so checked, before any listener gets it, and before the lock
+        // is taken: a table of many users takes a while, and binding waits for that
+        // lock. Every listener of the server has its key, and takes the same table.
+        let index = Arc::new(UserIndex::build(
+            users.clone(),
+            &self.inner.config.keys.public_key(),
+        )?);
         let mut listeners = self
             .inner
             .listeners
@@ -349,7 +396,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             .unwrap_or_else(|e| e.into_inner());
         listeners.retain(|listener| listener.strong_count() > 0);
         for listener in listeners.iter().filter_map(Weak::upgrade) {
-            listener.set_users(users.clone())?;
+            listener.set_index(index.clone());
         }
         *self.inner.users.write().unwrap_or_else(|e| e.into_inner()) = users;
         Ok(())
@@ -367,7 +414,7 @@ impl<D: Dialer + 'static> BudServer<D> {
     }
 
     /// The transport configuration this server listens with.
-    fn listener_config(&self) -> BudListenerConfig {
+    pub(crate) fn listener_config(&self) -> BudListenerConfig {
         let config = &self.inner.config;
         let users = self
             .inner
@@ -393,6 +440,9 @@ impl<D: Dialer + 'static> BudServer<D> {
         listener.settings = ServerSettings::Static(self.settings().encode());
         listener.accept_zero_rtt = config.accept_zero_rtt;
         listener.replay_cache_capacity = config.replay_cache_capacity;
+        listener.startup_quarantine = config.startup_quarantine;
+        listener.replay_cache_per_user = config.replay_cache_per_user;
+        listener.handshakes_per_user = config.handshakes_per_user;
         if config.congestion == CongestionControl::Brutal {
             let server_limit = config.max_send_rate;
             let selector: CongestionSelector = Arc::new(move |user, client_hello| {
@@ -403,6 +453,12 @@ impl<D: Dialer + 'static> BudServer<D> {
             listener.congestion_selector = Some(selector);
         }
         listener
+    }
+
+    /// Stealth active handshake lifetime derived from `handshake_timeout`, capped at
+    /// [`MAX_ACTIVE_LIFETIME`] so active expiry always precedes the 300 s tombstone check.
+    fn stealth_active_lifetime(&self) -> Duration {
+        self.inner.config.handshake_timeout.min(MAX_ACTIVE_LIFETIME)
     }
 
     /// Binds the UDP socket on [`BudServerConfig::listen`], and one for every port of
@@ -420,20 +476,28 @@ impl<D: Dialer + 'static> BudServer<D> {
             return self.bind_socket(std::net::UdpSocket::bind(address)?);
         }
         let ports = PortSet::single(address.port()).union(&config.listen_ports());
-        let listener = BudListener::bind_ports(address.ip(), &ports, self.listener_config())?;
+        let listener = BudListener::bind_ports_with_active_lifetime(
+            address.ip(),
+            &ports,
+            self.listener_config(),
+            Some(self.stealth_active_lifetime()),
+        )?;
         Ok(self.register(Arc::new(listener)))
     }
 
     /// Starts listening on an already bound UDP socket.
     pub fn bind_socket(&self, socket: std::net::UdpSocket) -> Result<Arc<BudListener>> {
-        let listener = Arc::new(BudListener::from_socket(socket, self.listener_config())?);
-        Ok(self.register(listener))
+        self.bind_sockets(vec![socket])
     }
 
     /// Starts listening on already bound UDP sockets as one listener; see
     /// [`BudListener::from_sockets`].
     pub fn bind_sockets(&self, sockets: Vec<std::net::UdpSocket>) -> Result<Arc<BudListener>> {
-        let listener = Arc::new(BudListener::from_sockets(sockets, self.listener_config())?);
+        let listener = Arc::new(BudListener::from_sockets_with_active_lifetime(
+            sockets,
+            self.listener_config(),
+            Some(self.stealth_active_lifetime()),
+        )?);
         Ok(self.register(listener))
     }
 
@@ -519,18 +583,61 @@ impl<D: Dialer + 'static> BudServer<D> {
         // Data sent with the first flight may be a replay until the client has shown
         // that it is live. Destinations are dialled right away, but nothing a client
         // sent is forwarded before that.
+        //
+        // For Stealth connections, synchronously hand the server's handshake budget into
+        // `Flight::terminal` BEFORE spawning the confirmation task so scheduling delay
+        // never extends the deadline and `read_finish` enforces the same effective cutoff.
         let (confirmed_tx, confirmed) = watch::channel(None::<bool>);
         let handshake_timeout = config.handshake_timeout;
         let confirming = connection.clone();
-        tokio::spawn(async move {
-            let live = tokio::time::timeout(handshake_timeout, incoming.handshake_confirmed())
-                .await
-                .unwrap_or(false);
-            if !live {
-                confirming.close(0u32.into(), b"");
+        match incoming.takeover_by_server(handshake_timeout) {
+            Some(ServerTakeover::AlreadyCompleted) => {
+                // Already committed Completed before takeover: preserve success immediately
+                // without depending on watch delivery timing.
+                let _ = confirmed_tx.send(Some(true));
             }
-            let _ = confirmed_tx.send(Some(live));
-        });
+            Some(ServerTakeover::Failed) => {
+                incoming.finish_stealth_cache();
+                if confirming.close_reason().is_none() {
+                    confirming.close(0u32.into(), b"");
+                }
+                let _ = confirmed_tx.send(Some(false));
+            }
+            Some(ServerTakeover::Active { effective_deadline }) => {
+                tokio::spawn(async move {
+                    let live = tokio::select! {
+                        confirmed = incoming.handshake_confirmed() => confirmed,
+                        () = sleep_until_std(effective_deadline) => {
+                            let outcome = incoming
+                                .stealth
+                                .as_ref()
+                                .map_or(TerminalOutcome::Failed, |s| s.flight.try_expire());
+                            if outcome == TerminalOutcome::Failed {
+                                incoming.finish_stealth_cache();
+                            }
+                            outcome == TerminalOutcome::Completed
+                        }
+                    };
+                    if !live && confirming.close_reason().is_none() {
+                        confirming.close(0u32.into(), b"");
+                    }
+                    let _ = confirmed_tx.send(Some(live));
+                });
+            }
+            None => {
+                // HTTP/3 appearance: already authenticated when handed out.
+                tokio::spawn(async move {
+                    let live =
+                        tokio::time::timeout(handshake_timeout, incoming.handshake_confirmed())
+                            .await
+                            .unwrap_or(false);
+                    if !live && confirming.close_reason().is_none() {
+                        confirming.close(0u32.into(), b"");
+                    }
+                    let _ = confirmed_tx.send(Some(live));
+                });
+            }
+        }
 
         let udp = (config.udp_enabled && hello.features & FEATURE_UDP != 0).then(|| {
             let relay = UdpRelay::new(
@@ -732,8 +839,13 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.flights_replayed += stats.flights_replayed;
             total.flights_unauthenticated += stats.flights_unauthenticated;
             total.flights_overflow += stats.flights_overflow;
+            total.flights_over_quota += stats.flights_over_quota;
+            total.flights_quarantined += stats.flights_quarantined;
             total.incoming_ignored += stats.incoming_ignored;
             total.replay_cache_entries += stats.replay_cache_entries;
+            total.replay_cache_users += stats.replay_cache_users;
+            total.quarantined += stats.quarantined;
+            total.quarantine_reanchors += stats.quarantine_reanchors;
             total.ports += stats.ports;
             total.reply_ports += stats.reply_ports;
             total.reply_ports_evicted += stats.reply_ports_evicted;

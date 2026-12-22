@@ -75,8 +75,8 @@ fn a_few_stalled_streams_do_not_use_up_the_connection_window() {
 #[test]
 fn windows_towards_a_declared_rate_are_those_of_hysteria() {
     let capped = BudTransport::server_default().towards_declared_rate();
-    assert_eq!(capped.stream_receive_window, 8 << 20);
-    assert_eq!(capped.receive_window, 20 << 20);
+    assert_eq!(capped.stream_receive_window, 4 << 20);
+    assert_eq!(capped.receive_window, 32 << 20);
     // A server may offer them to 0-RTT clients.
     let server = BudTransport::server_default().towards_declared_rate();
     assert!(server.validate_server().is_ok());

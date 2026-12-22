@@ -1,13 +1,14 @@
-//! Server-side record of verified first flights: the replay cache of section 4.4 of the
-//! design, which doubles as the hand-over point between the socket filter (which verifies
-//! message 1), the handshake session (which continues from the verified state) and the
-//! accept loop (which learns who connected).
+//! Server-side record of verified first flights: the replay cache of section 9 of the
+//! protocol, which doubles as the hand-over point between the socket filter (which
+//! verifies message 1), the handshake session (which continues from the verified state),
+//! and the accept loop (which observes completion and enforces the active lifetime).
 
 use crate::congestion::PathKick;
 use crate::crypto;
+use crate::keys::UID_LEN;
 use crate::listener::BudUser;
 use crate::noise::{self, ServerHandshake};
-use crate::packet::BudCipher;
+use crate::packet::{BudCipher, MAX_QUIC_PACKET_NUMBER};
 use quinn_proto::transport_parameters::TransportParameters;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -32,6 +33,75 @@ pub(crate) const ENTRY_LIFETIME: Duration = Duration::from_secs(300);
 /// for it, and what stays is the record that keeps it from being accepted again.
 pub(crate) const PENDING_LIFETIME: Duration = Duration::from_secs(15);
 
+/// Default absolute handshake budget for a direct Stealth [`crate::BudListener`] once
+/// an attempt enters [`FlightState::Active`].
+pub(crate) const DEFAULT_ACTIVE_LIFETIME: Duration = Duration::from_secs(60);
+
+/// Maximum absolute lifetime an entry may spend in [`FlightState::Active`]:
+/// `ENTRY_LIFETIME - PENDING_LIFETIME`, ensuring an active deadline always falls before
+/// the entry's first tombstone expiry check (`t_acc < t_rec + 15s => D_active < t_rec + 300s`).
+pub(crate) const MAX_ACTIVE_LIFETIME: Duration = Duration::from_secs(285);
+
+/// Derives the active handshake lifetime for a direct Stealth listener from its local
+/// `BudTransport::max_idle_timeout` configuration.
+///
+/// Exact zero disables local idle timeout in QUIC, so it falls back to
+/// [`DEFAULT_ACTIVE_LIFETIME`] rather than producing a zero-duration handshake budget.
+pub(crate) fn derive_listener_active_lifetime(local_idle: Duration) -> Duration {
+    if local_idle.is_zero() {
+        DEFAULT_ACTIVE_LIFETIME
+    } else {
+        local_idle.min(DEFAULT_ACTIVE_LIFETIME)
+    }
+}
+
+/// Irreversible handshake outcome decided inside [`Flight`]'s serialized arbiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalOutcome {
+    Pending,
+    Completed,
+    Failed,
+}
+
+/// Synchronization between multi-port path confirmation and listener-drop abandonment
+/// of unread queued connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathClaim {
+    Pending,
+    Claimed,
+    Abandoned,
+}
+
+/// Why [`Flight::try_complete`] rejected a handshake completion commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompleteReject {
+    /// Internal invariant error: no active deadline was installed before completion.
+    MissingDeadline,
+    /// Monotonic clock inside the arbiter reached or passed the effective deadline.
+    DeadlineExceeded,
+    /// Terminal outcome was already irreversibly decided by another actor.
+    AlreadyTerminated,
+}
+
+/// Result of [`crate::BudServer::serve_connection`] taking over a Stealth attempt inside
+/// [`Flight`]'s serialized arbiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerTakeover {
+    /// Attempt remains pending; `effective_deadline` is `min(D_listener, t_serve + budget)`
+    /// (or `D_listener` if `t_serve + budget` overflows) and has been installed in the arbiter.
+    Active { effective_deadline: Instant },
+    /// Handshake had already irreversibly committed [`TerminalOutcome::Completed`].
+    AlreadyCompleted,
+    /// Attempt was already failed, lacked a listener deadline, or had reached deadline at `t_serve`.
+    Failed,
+}
+
+struct TerminalState {
+    deadline: Option<Instant>,
+    outcome: TerminalOutcome,
+    path_claim: PathClaim,
+}
+
 /// Facts about one verified first flight, shared by everything that handles the
 /// resulting connection.
 pub(crate) struct Flight {
@@ -39,14 +109,17 @@ pub(crate) struct Flight {
     pub(crate) client_hello: Vec<u8>,
     pub(crate) cipher: BudCipher,
     pub(crate) remote: SocketAddr,
-    /// Set when a Handshake-level packet from the client has been authenticated, i.e. when
-    /// the client has proven that it holds the ephemeral key of message 1 (and the user
-    /// key), which a replayed first flight cannot do.
+    /// Set when a Handshake-level packet from the client has decrypted and authenticated.
+    /// Used as Bud's local condition to stop accepting first-flight Initial retransmissions;
+    /// never implies handshake completion.
     confirmed: Arc<AtomicBool>,
-    /// Set when the client's finish tag was accepted: the handshake completed. A
-    /// connection can be lost between the two, after a Handshake packet that carried
-    /// something else or a wrong tag.
-    completed: AtomicBool,
+    /// Serialized terminal arbiter: unifies deadline installation/tightening, logical clock
+    /// sampling, irreversible outcome transitions, cache-usability checks, and path-claim
+    /// coordination.
+    ///
+    /// Lock ordering: `ReplayCache::inner -> Flight::terminal` (strictly one-way). Never
+    /// perform network I/O, Quinn calls, or `ReplayCache` locks while holding this mutex.
+    terminal: Mutex<TerminalState>,
     /// On a listener with several ports: what the connection of this flight is
     /// kicked through when its client is heard on another port. The accept loop
     /// leaves it here before the connection's session is made, for the keys of
@@ -67,7 +140,11 @@ impl Flight {
             cipher,
             remote,
             confirmed: Arc::new(AtomicBool::new(false)),
-            completed: AtomicBool::new(false),
+            terminal: Mutex::new(TerminalState {
+                deadline: None,
+                outcome: TerminalOutcome::Pending,
+                path_claim: PathClaim::Pending,
+            }),
             kick: OnceLock::new(),
         }
     }
@@ -87,14 +164,143 @@ impl Flight {
         self.confirmed.clone()
     }
 
-    /// The client's finish tag was accepted.
-    pub(crate) fn complete(&self) {
-        self.completed.store(true, Ordering::Release);
+    /// Whether a client Handshake-level packet has decrypted and authenticated.
+    pub(crate) fn is_confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::Acquire)
     }
 
-    /// Whether the handshake of this flight completed.
-    pub(crate) fn is_complete(&self) -> bool {
-        self.completed.load(Ordering::Acquire)
+    /// Installs the listener's active deadline when transitioning `Pending -> Active`.
+    pub(crate) fn install_listener_deadline(&self, deadline: Instant) {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outcome == TerminalOutcome::Pending {
+            state.deadline = Some(match state.deadline {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+        }
+    }
+
+    /// Commits [`TerminalOutcome::Completed`] if the attempt is still pending and the
+    /// monotonic clock sampled inside the arbiter is strictly earlier than the effective
+    /// deadline (`now == deadline` fails).
+    pub(crate) fn try_complete(&self) -> Result<(), CompleteReject> {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outcome != TerminalOutcome::Pending {
+            return Err(CompleteReject::AlreadyTerminated);
+        }
+        let Some(deadline) = state.deadline else {
+            state.outcome = TerminalOutcome::Failed;
+            return Err(CompleteReject::MissingDeadline);
+        };
+        if Instant::now() >= deadline {
+            state.outcome = TerminalOutcome::Failed;
+            return Err(CompleteReject::DeadlineExceeded);
+        }
+        state.outcome = TerminalOutcome::Completed;
+        Ok(())
+    }
+
+    /// Reports whether the replay-cache entry for this active flight may still be consumed.
+    ///
+    /// Decouples cache usability from historical handshake success: once `now >= deadline`
+    /// (sampled inside the arbiter), cache consumption stops immediately (`false`) while
+    /// any already-committed [`TerminalOutcome::Completed`] stays intact.
+    pub(crate) fn is_cache_usable(&self) -> bool {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outcome == TerminalOutcome::Failed {
+            return false;
+        }
+        let now = Instant::now();
+        if state.deadline.is_none_or(|deadline| now >= deadline) {
+            if state.outcome == TerminalOutcome::Pending {
+                state.outcome = TerminalOutcome::Failed;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Deadline-triggered expiry check inside the arbiter.
+    pub(crate) fn try_expire(&self) -> TerminalOutcome {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outcome != TerminalOutcome::Pending {
+            return state.outcome;
+        }
+        let now = Instant::now();
+        if state.deadline.is_none_or(|deadline| now >= deadline) {
+            state.outcome = TerminalOutcome::Failed;
+        }
+        state.outcome
+    }
+
+    /// Non-deadline failure/termination commit (e.g. `established` ended without completion,
+    /// queue rejection, accept error). Preserves an already-committed [`TerminalOutcome::Completed`].
+    pub(crate) fn try_fail(&self) -> TerminalOutcome {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outcome == TerminalOutcome::Pending {
+            state.outcome = TerminalOutcome::Failed;
+        }
+        state.outcome
+    }
+
+    /// Synchronous server takeover inside the arbiter: defines `t_serve` by reading the
+    /// monotonic clock while holding `terminal`, checks any prior outcome and listener
+    /// deadline, installs `min(D_listener, t_serve + budget)`, and returns the effective
+    /// absolute deadline for the confirmation task to wait on.
+    pub(crate) fn takeover_by_server(&self, budget: Duration) -> ServerTakeover {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        match state.outcome {
+            TerminalOutcome::Completed => return ServerTakeover::AlreadyCompleted,
+            TerminalOutcome::Failed => return ServerTakeover::Failed,
+            TerminalOutcome::Pending => {}
+        }
+        let t_serve = Instant::now();
+        let Some(listener_deadline) = state.deadline else {
+            state.outcome = TerminalOutcome::Failed;
+            return ServerTakeover::Failed;
+        };
+        if t_serve >= listener_deadline {
+            state.outcome = TerminalOutcome::Failed;
+            return ServerTakeover::Failed;
+        }
+        let effective_deadline = t_serve
+            .checked_add(budget)
+            .map_or(listener_deadline, |server_deadline| {
+                listener_deadline.min(server_deadline)
+            });
+        if t_serve >= effective_deadline {
+            state.outcome = TerminalOutcome::Failed;
+            return ServerTakeover::Failed;
+        }
+        state.deadline = Some(effective_deadline);
+        ServerTakeover::Active { effective_deadline }
+    }
+
+    /// Marks an unread queued attempt as abandoned by [`crate::BudListener`]'s `Drop`.
+    /// Prevents any later path confirmation while preserving a previously committed
+    /// [`TerminalOutcome::Completed`].
+    pub(crate) fn abandon_in_queue(&self) -> TerminalOutcome {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.path_claim == PathClaim::Pending {
+            state.path_claim = PathClaim::Abandoned;
+        }
+        if state.outcome == TerminalOutcome::Pending {
+            state.outcome = TerminalOutcome::Failed;
+        }
+        state.outcome
+    }
+
+    /// Atomically claims multi-port path confirmation eligibility when the handshake has
+    /// committed [`TerminalOutcome::Completed`] and the attempt has not been abandoned in
+    /// the accept queue.
+    pub(crate) fn try_claim_path_confirm(&self) -> bool {
+        let mut state = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outcome == TerminalOutcome::Completed && state.path_claim == PathClaim::Pending {
+            state.path_claim = PathClaim::Claimed;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -117,14 +323,14 @@ pub(crate) struct Record<'a> {
     pub(crate) message: &'a [u8],
     /// Its `ts`.
     pub(crate) timestamp: u32,
-    /// The number of the Initial packet that carried it.
+    /// The full 62-bit packet number of the Initial packet that carried it.
     pub(crate) number: u64,
     pub(crate) flight: Arc<Flight>,
     pub(crate) verified: Box<Verified>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FlightState {
+enum FlightState {
     /// Verified by the socket filter, not yet seen by the accept loop.
     Pending,
     /// Accepted; the handshake is in progress.
@@ -135,18 +341,20 @@ pub(crate) enum FlightState {
 }
 
 struct Entry {
+    /// Unique monotonic attempt identifier so stale callbacks never affect a later attempt
+    /// under the same ephemeral key.
+    id: u64,
     dcid: [u8; INITIAL_DCID_LEN],
+    /// The user whose key opened message 1: the one the entry counts against.
+    uid: [u8; UID_LEN],
     state: FlightState,
-    /// When the flight was verified.
-    recorded: Instant,
     /// `ts` of message 1.
     timestamp: u32,
     /// `H(message 1)`: what QUIC sends again is the same message, byte for byte.
     message_hash: [u8; crypto::HASH_LEN],
-    /// One more than the highest number of an Initial packet that carried the
-    /// flight so far. QUIC sends a flight again under a new number; the same number
-    /// again is the same datagram again, which anybody can send.
-    initial_next: u64,
+    /// Highest Initial packet number accepted for this first flight so far (`<= 2^62 - 1`).
+    /// Ordering only; never implies handshake completion or address authentication.
+    largest_initial_pn: u64,
     /// Present until the entry is [`FlightState::Finished`].
     flight: Option<Arc<Flight>>,
     verified: Option<Box<Verified>>,
@@ -162,8 +370,16 @@ impl Entry {
         })
     }
 
-    /// The handshake is over, or will not begin: what is left blocks replays, and
-    /// holds no secret (the handshake state wipes its own as it is dropped).
+    /// Whether first-flight Initial retransmissions are closed for this entry.
+    fn initial_closed(&self) -> bool {
+        self.flight
+            .as_ref()
+            .is_none_or(|flight| flight.is_confirmed())
+    }
+
+    /// The handshake is over, or will not begin: what is left blocks replays (keeping
+    /// `by_dcid` until [`Inner::expire`] removes the tombstone), and holds no secret
+    /// (the handshake state wipes its own as it is dropped).
     fn close(&mut self) {
         self.state = FlightState::Finished;
         self.verified = None;
@@ -171,37 +387,112 @@ impl Entry {
     }
 }
 
+/// What the cache holds for one user.
+#[derive(Default)]
+struct UserCount {
+    /// Entries of the user's flights.
+    entries: usize,
+    /// Those of them whose handshake is not over: pending or active.
+    in_flight: usize,
+}
+
+/// The flight of `entry` is over, or will not begin: it no longer counts as
+/// in flight, nor as waiting if it did. Once only: an entry that is over already is
+/// left as it is, so that a late or second [`ReplayCache::finish`] changes nothing.
+fn end_handshake(
+    entry: &mut Entry,
+    pending: &mut usize,
+    users: &mut HashMap<[u8; UID_LEN], UserCount>,
+) {
+    if entry.state == FlightState::Finished {
+        return;
+    }
+    if entry.state == FlightState::Pending {
+        debug_assert!(*pending > 0);
+        *pending = pending.saturating_sub(1);
+    }
+    if let Some(count) = users.get_mut(&entry.uid) {
+        debug_assert!(count.in_flight > 0);
+        count.in_flight = count.in_flight.saturating_sub(1);
+    }
+    entry.close();
+}
+
+/// Checks whether an active entry is still within its effective deadline (sampling
+/// inside `Flight::terminal`). Closes the entry directly on expiry via [`end_handshake`]
+/// while retaining the DCID tombstone index until [`Inner::expire`].
+fn check_active_usable(
+    entry: &mut Entry,
+    pending: &mut usize,
+    users: &mut HashMap<[u8; UID_LEN], UserCount>,
+) -> bool {
+    match entry.state {
+        FlightState::Pending => true,
+        FlightState::Active => {
+            let usable = entry
+                .flight
+                .as_ref()
+                .is_some_and(|flight| flight.is_cache_usable());
+            if !usable {
+                end_handshake(entry, pending, users);
+            }
+            usable
+        }
+        FlightState::Finished => false,
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    next_id: u64,
     by_ephemeral: HashMap<[u8; 32], Entry>,
     by_dcid: HashMap<[u8; INITIAL_DCID_LEN], [u8; 32]>,
-    /// Every entry with the time from which its lifetime counts, oldest first.
+    /// Every entry with the time from which its tombstone lifetime counts, oldest first.
     order: VecDeque<(Instant, [u8; 32])>,
-    /// The flights in the order they were recorded, for the ones among them that
-    /// still wait to be accepted. One that was accepted leaves when it comes first.
-    waiting: VecDeque<(Instant, [u8; 32])>,
+    /// Pending flights in monotonic deadline order: `(t_rec + PENDING_LIFETIME, id, ephemeral)`.
+    waiting: VecDeque<(Instant, u64, [u8; 32])>,
+    /// Active flights in monotonic listener-deadline order: `(t_acc + active_lifetime, id, ephemeral)`.
+    active: VecDeque<(Instant, u64, [u8; 32])>,
     /// Entries that are [`FlightState::Pending`].
     pending: usize,
+    /// The users with entries, and what they hold. A user is here exactly while
+    /// some entry counts against the user: the counts of a user who was removed go
+    /// as that user's entries expire.
+    users: HashMap<[u8; UID_LEN], UserCount>,
 }
 
 impl Inner {
-    /// Ends the wait of every flight that was not accepted within [`PENDING_LIFETIME`].
-    /// Everything that reads a state does this first, so a flight that waited too long
-    /// is over from that moment on and not from the next time something is recorded.
+    /// Ends every `Pending` flight past [`PENDING_LIFETIME`] and every `Active` flight
+    /// past its listener active deadline.
     fn settle(&mut self, now: Instant) {
-        while let Some(&(recorded, ephemeral)) = self.waiting.front() {
+        while let Some(&(deadline, id, ephemeral)) = self.waiting.front() {
             let waits = self
                 .by_ephemeral
                 .get_mut(&ephemeral)
-                .filter(|entry| entry.state == FlightState::Pending && entry.recorded == recorded);
+                .filter(|entry| entry.id == id && entry.state == FlightState::Pending);
             if let Some(entry) = waits {
-                if now.saturating_duration_since(recorded) < PENDING_LIFETIME {
+                if now < deadline {
                     break;
                 }
-                entry.close();
-                self.pending -= 1;
+                end_handshake(entry, &mut self.pending, &mut self.users);
             }
             self.waiting.pop_front();
+        }
+        while let Some(&(deadline, id, ephemeral)) = self.active.front() {
+            let active = self
+                .by_ephemeral
+                .get_mut(&ephemeral)
+                .filter(|entry| entry.id == id && entry.state == FlightState::Active);
+            if let Some(entry) = active {
+                if now < deadline {
+                    break;
+                }
+                if let Some(flight) = &entry.flight {
+                    let _ = flight.try_expire();
+                }
+                end_handshake(entry, &mut self.pending, &mut self.users);
+            }
+            self.active.pop_front();
         }
     }
 
@@ -229,10 +520,15 @@ impl Inner {
                 self.order.push_back((now, ephemeral));
                 continue;
             }
-            if let Some(entry) = self.by_ephemeral.remove(&ephemeral) {
+            if let Some(mut entry) = self.by_ephemeral.remove(&ephemeral) {
                 self.by_dcid.remove(&entry.dcid);
-                if entry.state == FlightState::Pending {
-                    self.pending -= 1;
+                end_handshake(&mut entry, &mut self.pending, &mut self.users);
+                if let Some(count) = self.users.get_mut(&entry.uid) {
+                    debug_assert!(count.entries > count.in_flight);
+                    count.entries = count.entries.saturating_sub(1);
+                    if count.entries == 0 {
+                        self.users.remove(&entry.uid);
+                    }
                 }
             }
         }
@@ -245,6 +541,34 @@ pub(crate) struct ReplayCache {
     capacity: usize,
     /// The most flights that wait to be accepted at one time.
     pending_capacity: usize,
+    /// The most entries one user has: [`crate::BudListenerConfig::replay_cache_per_user`],
+    /// at most `capacity`.
+    per_user: usize,
+    /// The most flights of one user in flight:
+    /// [`crate::BudListenerConfig::handshakes_per_user`], at most `per_user`.
+    in_flight_per_user: usize,
+    /// Listener-level active handshake budget (`<= MAX_ACTIVE_LIFETIME`).
+    active_lifetime: Duration,
+}
+
+/// What [`ReplayCache::insert`] did with a flight.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inserted {
+    /// On record.
+    Yes,
+    /// Packet number exceeds the 62-bit QUIC maximum.
+    Malformed,
+    /// Either key is on record already: a flight that came twice at once.
+    Duplicate,
+    /// Its user has as many entries as one user may have.
+    UserQuota,
+    /// Its user has as many handshakes in flight as one user may have.
+    UserInFlight,
+    /// The cache is full.
+    Full,
+    /// Too many flights wait to be accepted.
+    PendingFull,
 }
 
 /// What the socket filter should do with a first-flight datagram whose ephemeral key is
@@ -259,18 +583,30 @@ pub(crate) enum Seen {
     /// datagram of it does not have.
     Retransmission { fresh: bool },
     /// A replay (different connection id, another address, another message under the
-    /// same key, or the handshake is over).
+    /// same key, Initial retransmissions closed, or the handshake is over).
     Replay,
 }
 
 impl ReplayCache {
     /// A cache of at most `capacity` entries, of which at most `pending_capacity` wait
-    /// to be accepted.
-    pub(crate) fn new(capacity: usize, pending_capacity: usize) -> Self {
+    /// to be accepted, with at most `per_user` entries and `in_flight_per_user`
+    /// handshakes in flight for one user, and active handshakes bounded by
+    /// `active_lifetime` (capped at [`MAX_ACTIVE_LIFETIME`]).
+    pub(crate) fn new(
+        capacity: usize,
+        pending_capacity: usize,
+        per_user: usize,
+        in_flight_per_user: usize,
+        active_lifetime: Duration,
+    ) -> Self {
+        let per_user = per_user.min(capacity);
         Self {
             inner: Mutex::new(Inner::default()),
             capacity,
             pending_capacity,
+            per_user,
+            in_flight_per_user: in_flight_per_user.min(per_user),
+            active_lifetime: active_lifetime.min(MAX_ACTIVE_LIFETIME),
         }
     }
 
@@ -278,9 +614,35 @@ impl ReplayCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Returns the expected next Initial packet number for `dcid` from `remote` while
+    /// first-flight retransmissions remain open, or `0` otherwise (avoiding cross-IP
+    /// packet-number oracles).
+    pub(crate) fn expected_initial_pn(
+        &self,
+        dcid: &[u8; INITIAL_DCID_LEN],
+        remote: SocketAddr,
+    ) -> u64 {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.settle(Instant::now());
+        let Some(&ephemeral) = inner.by_dcid.get(dcid) else {
+            return 0;
+        };
+        let Some(entry) = inner.by_ephemeral.get_mut(&ephemeral) else {
+            return 0;
+        };
+        if !check_active_usable(entry, &mut inner.pending, &mut inner.users)
+            || !entry.begun_by(remote)
+            || entry.initial_closed()
+        {
+            return 0;
+        }
+        entry.largest_initial_pn + 1
+    }
+
     /// Classifies a first-flight datagram by its ephemeral key, its connection id, the
     /// address it came from, `message`, the message 1 it carries, and `number`, the
-    /// packet number it came under (which is noted for a retransmission).
+    /// expanded 62-bit packet number it came under (which is noted for a retransmission).
     pub(crate) fn check(
         &self,
         ephemeral: &[u8; 32],
@@ -288,93 +650,135 @@ impl ReplayCache {
         remote: SocketAddr,
         message: &[u8],
         number: u64,
-        now: Instant,
     ) -> Seen {
-        let mut inner = self.lock();
-        inner.settle(now);
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.settle(Instant::now());
         match inner.by_ephemeral.get_mut(ephemeral) {
             None => Seen::New,
-            // The message is compared as well: the fields before it are all readable
-            // by whoever holds the server public key, who could send them with
-            // anything behind them. QUIC sends the same message again.
-            Some(entry)
+            Some(entry) => {
+                if !check_active_usable(entry, &mut inner.pending, &mut inner.users) {
+                    return Seen::Replay;
+                }
+                // The message is compared as well: the fields before it are all readable
+                // by whoever holds the server public key, who could send them with
+                // anything behind them. QUIC sends the same message again.
                 if entry.dcid == *dcid
                     && entry.begun_by(remote)
-                    && crypto::ct_eq(&crypto::hash(&[message]), &entry.message_hash) =>
-            {
-                let fresh = number >= entry.initial_next;
-                if fresh {
-                    entry.initial_next = number.saturating_add(1);
+                    && !entry.initial_closed()
+                    && crypto::ct_eq(&crypto::hash(&[message]), &entry.message_hash)
+                {
+                    let fresh = number > entry.largest_initial_pn;
+                    if fresh {
+                        entry.largest_initial_pn = number;
+                    }
+                    Seen::Retransmission { fresh }
+                } else {
+                    Seen::Replay
                 }
-                Seen::Retransmission { fresh }
             }
-            Some(_) => Seen::Replay,
         }
     }
 
-    /// Records a freshly verified first flight. Returns `false`, recording nothing, when
-    /// the cache is full, when too many flights wait to be accepted, or when either key
-    /// is already present. `wall` is the clock that judges timestamps.
-    pub(crate) fn insert(&self, record: Record<'_>, now: Instant, wall: Option<u32>) -> bool {
+    /// Records a freshly verified first flight and counts it against its user, both in
+    /// one step: this is the one place where a flight is charged to a user, after
+    /// message 1 opened under the user's key and everything in it was found right.
+    /// Records nothing when either key is already present, when the user has as many
+    /// entries or handshakes in flight as one user may have, when the cache is full or
+    /// when too many flights wait to be accepted, and says which. `wall` is the clock
+    /// that judges timestamps.
+    pub(crate) fn insert(&self, record: Record<'_>, wall: Option<u32>) -> Inserted {
         let mut inner = self.lock();
+        let now = Instant::now();
         inner.settle(now);
         inner.expire(now, wall);
-        if inner.by_ephemeral.len() >= self.capacity
-            || inner.pending >= self.pending_capacity
-            || inner.by_ephemeral.contains_key(&record.ephemeral)
+        if record.number > MAX_QUIC_PACKET_NUMBER {
+            return Inserted::Malformed;
+        }
+        if inner.by_ephemeral.contains_key(&record.ephemeral)
             || inner.by_dcid.contains_key(&record.dcid)
         {
-            return false;
+            return Inserted::Duplicate;
         }
+        let uid = record.verified.handshake.uid;
+        let (entries, in_flight) = inner
+            .users
+            .get(&uid)
+            .map_or((0, 0), |count| (count.entries, count.in_flight));
+        if entries >= self.per_user {
+            return Inserted::UserQuota;
+        }
+        if in_flight >= self.in_flight_per_user {
+            return Inserted::UserInFlight;
+        }
+        if inner.by_ephemeral.len() >= self.capacity {
+            return Inserted::Full;
+        }
+        if inner.pending >= self.pending_capacity {
+            return Inserted::PendingFull;
+        }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        let pending_deadline = now + PENDING_LIFETIME;
+        debug_assert!(
+            inner
+                .waiting
+                .back()
+                .is_none_or(|(back_deadline, _, _)| *back_deadline <= pending_deadline)
+        );
+        let count = inner.users.entry(uid).or_default();
+        count.entries += 1;
+        count.in_flight += 1;
         inner.by_dcid.insert(record.dcid, record.ephemeral);
         inner.order.push_back((now, record.ephemeral));
-        inner.waiting.push_back((now, record.ephemeral));
+        inner
+            .waiting
+            .push_back((pending_deadline, id, record.ephemeral));
         inner.pending += 1;
         inner.by_ephemeral.insert(
             record.ephemeral,
             Entry {
+                id,
                 dcid: record.dcid,
+                uid,
                 state: FlightState::Pending,
-                recorded: now,
                 timestamp: record.timestamp,
                 message_hash: crypto::hash(&[record.message]),
-                initial_next: record.number.saturating_add(1),
+                largest_initial_pn: record.number,
                 flight: Some(record.flight),
                 verified: Some(record.verified),
             },
         );
-        true
+        Inserted::Yes
     }
 
     /// Whether a first flight under `dcid` was verified from `remote` and its
     /// handshake is still in progress. Until it is over, that address is the only one
     /// from which anything is taken for the flight: its retransmissions, its 0-RTT
     /// packets, and the first flight a reply table takes for a client.
-    pub(crate) fn begun_by(
-        &self,
-        dcid: &[u8; INITIAL_DCID_LEN],
-        remote: SocketAddr,
-        now: Instant,
-    ) -> bool {
-        let mut inner = self.lock();
-        inner.settle(now);
-        inner
-            .by_dcid
-            .get(dcid)
-            .and_then(|ephemeral| inner.by_ephemeral.get(ephemeral))
-            .is_some_and(|entry| entry.begun_by(remote))
+    pub(crate) fn begun_by(&self, dcid: &[u8; INITIAL_DCID_LEN], remote: SocketAddr) -> bool {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.settle(Instant::now());
+        let Some(&ephemeral) = inner.by_dcid.get(dcid) else {
+            return false;
+        };
+        let Some(entry) = inner.by_ephemeral.get_mut(&ephemeral) else {
+            return false;
+        };
+        check_active_usable(entry, &mut inner.pending, &mut inner.users) && entry.begun_by(remote)
     }
 
-    /// Called by the accept loop: moves the entry for `dcid` from pending to active and
-    /// returns it. Each verified flight can be accepted exactly once, and only within
-    /// [`PENDING_LIFETIME`] of its verification.
+    /// Called by the accept loop: moves the entry for `dcid` from pending to active,
+    /// installs the listener's active deadline on [`Flight`], and returns the attempt
+    /// identity, ephemeral key, flight handle, and absolute active deadline.
     pub(crate) fn begin_accept(
         &self,
         dcid: &[u8],
-        now: Instant,
-    ) -> Option<([u8; 32], Arc<Flight>)> {
+    ) -> Option<(u64, [u8; 32], Arc<Flight>, Instant)> {
         let dcid: [u8; INITIAL_DCID_LEN] = dcid.try_into().ok()?;
         let mut inner = self.lock();
+        let now = Instant::now();
         inner.settle(now);
         let ephemeral = *inner.by_dcid.get(&dcid)?;
         let entry = inner.by_ephemeral.get_mut(&ephemeral)?;
@@ -382,19 +786,35 @@ impl ReplayCache {
             return None;
         }
         let flight = entry.flight.clone()?;
+        let active_deadline = now + self.active_lifetime;
+        flight.install_listener_deadline(active_deadline);
+        let id = entry.id;
         entry.state = FlightState::Active;
-        inner.pending -= 1;
-        Some((ephemeral, flight))
+        debug_assert!(inner.pending > 0);
+        inner.pending = inner.pending.saturating_sub(1);
+        debug_assert!(
+            inner
+                .active
+                .back()
+                .is_none_or(|(back_deadline, _, _)| *back_deadline <= active_deadline)
+        );
+        inner.active.push_back((active_deadline, id, ephemeral));
+        Some((id, ephemeral, flight, active_deadline))
     }
 
-    /// Called by the handshake session: takes the verified state for `ephemeral`.
+    /// Called by the handshake session: takes the verified state for `ephemeral` if the
+    /// attempt is still active and within its effective deadline.
     pub(crate) fn take_verified(
         &self,
         ephemeral: &[u8; 32],
     ) -> Option<(Box<Verified>, Arc<Flight>)> {
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.settle(Instant::now());
         let entry = inner.by_ephemeral.get_mut(ephemeral)?;
-        if entry.state != FlightState::Active {
+        if entry.state != FlightState::Active
+            || !check_active_usable(entry, &mut inner.pending, &mut inner.users)
+        {
             return None;
         }
         let flight = entry.flight.clone()?;
@@ -402,22 +822,27 @@ impl ReplayCache {
         Some((verified, flight))
     }
 
-    /// Marks the handshake of `ephemeral` as over. The entry keeps blocking replays until
-    /// it expires.
-    pub(crate) fn finish(&self, ephemeral: &[u8; 32]) {
-        let mut inner = self.lock();
+    /// Marks the handshake of `(attempt_id, ephemeral)` as over. No-op if the entry is
+    /// absent, already finished, or belongs to a different attempt id. Does not sweep
+    /// other entries.
+    pub(crate) fn finish(&self, attempt_id: u64, ephemeral: &[u8; 32]) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         let Some(entry) = inner.by_ephemeral.get_mut(ephemeral) else {
             return;
         };
-        let waited = entry.state == FlightState::Pending;
-        entry.close();
-        if waited {
-            inner.pending -= 1;
+        if entry.id != attempt_id {
+            return;
         }
+        end_handshake(entry, &mut inner.pending, &mut inner.users);
     }
 
-    /// Number of remembered first flights.
-    pub(crate) fn len(&self) -> usize {
-        self.lock().by_ephemeral.len()
+    /// The number of remembered first flights and of the users they belong to. Read
+    /// as they are, and nothing else done under the lock, which the socket filter
+    /// takes for every first flight: entries that expired since the last flight was
+    /// recorded are still counted, and go when the next one is.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let inner = self.lock();
+        (inner.by_ephemeral.len(), inner.users.len())
     }
 }

@@ -11,7 +11,8 @@
 //! layouts and the key schedule are specified in `PROTOCOL.md`.
 
 use crate::crypto::{self, HASH_LEN, TAG_LEN};
-use crate::keys::{ServerKeys, UID_LEN, UserKey};
+use crate::keys::{ServerKeys, UID_LEN};
+use crate::users::Resolved;
 use crate::{BUD_VERSION, Error, Result};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -70,9 +71,6 @@ pub(crate) enum Binding<'a> {
     /// replayed or relayed, and needs no timestamp: the field is zero.
     #[cfg_attr(not(feature = "h3"), allow(dead_code))]
     H3 { ekm: &'a [u8; 32], path: &'a [u8] },
-}
-
-impl Binding<'_> {
 }
 
 /// The TLS exporter label of [`Binding::H3`]; the context is empty, the length 32.
@@ -255,6 +253,9 @@ pub(crate) struct ServerHandshake {
     sym: Symmetric,
     client_ephemeral: [u8; 32],
     early_secret: [u8; HASH_LEN],
+    /// The user id from the hint: a user's, since message 1 opened under that user's
+    /// key. What the replay cache counts a flight against.
+    pub(crate) uid: [u8; UID_LEN],
     /// The flags from the hint.
     pub(crate) flags: u16,
     /// The decrypted message 1 payload.
@@ -262,41 +263,26 @@ pub(crate) struct ServerHandshake {
 }
 
 impl ServerHandshake {
-    /// Verifies message 1: one X25519 operation, then the hint and the payload AEADs.
+    /// Verifies message 1 under `binding`: one X25519 operation, then the hint and the
+    /// payload AEADs.
     ///
-    /// `lookup` maps the user id from the hint to that user's key. This function does not
-    /// check the timestamp window or replays; the caller does that before paying for the
-    /// X25519 operation.
+    /// The timestamp field of the message is not looked at: under [`Binding::Stealth`]
+    /// the caller checks the timestamp window and replays before paying for the X25519
+    /// operation and passes the timestamp in `binding`; under [`Binding::H3`] the caller
+    /// checks that it is zero.
     ///
-    /// `stand_in` is the key that takes the place of a user's when `lookup` finds
-    /// nobody, so that an unknown user id costs what a known one with a wrong key
-    /// costs. It has to be a secret of the server: random, and never told to anybody.
-    /// The AEAD checks the tag first and decrypts only when it is right, so under a
-    /// key the sender knows (a constant, say) a message 1 could be made that opens for
-    /// an id nobody has and fails for every id somebody has, and the time of the
-    /// decryption would tell the two apart again.
-    pub(crate) fn read(
+    /// `resolve` maps the user id from the hint to that user's key, or to a secret
+    /// random stand-in key of the server when nobody has that id, chosen at the same
+    /// cost ([`crate::users::UserIndex::resolve`]). Both are used the same way, and what
+    /// `resolve` found is only looked at once the payload's AEAD has run, so an unknown
+    /// user id costs what a known one with a wrong key costs. Returns the handshake and
+    /// the user's index from `resolve`.
+    pub(crate) fn read_resolved(
         server: &ServerKeys,
         message: &Message1<'_>,
-        stand_in: &[u8; 32],
-        lookup: impl FnOnce(&[u8; UID_LEN]) -> Option<UserKey>,
-    ) -> Result<Self> {
-        let binding = Binding::Stealth {
-            timestamp: message.timestamp,
-        };
-        Self::read_with(server, message, stand_in, binding, lookup)
-    }
-
-    /// [`ServerHandshake::read`] under any binding. The timestamp field of the message
-    /// is not looked at: under [`Binding::Stealth`] the caller passes it in the binding,
-    /// under [`Binding::H3`] the caller checks that it is zero.
-    pub(crate) fn read_with(
-        server: &ServerKeys,
-        message: &Message1<'_>,
-        stand_in: &[u8; 32],
         binding: Binding<'_>,
-        lookup: impl FnOnce(&[u8; UID_LEN]) -> Option<UserKey>,
-    ) -> Result<Self> {
+        resolve: impl FnOnce(&[u8; UID_LEN]) -> Resolved,
+    ) -> Result<(Self, u32)> {
         let mut sym = Symmetric::new(server.public_bytes(), &binding);
         // e
         sym.mix_hash(&message.ephemeral);
@@ -317,14 +303,11 @@ impl ServerHandshake {
         // nothing the sender can make: what the answer to "is there such a user" costs
         // must not depend on the answer, or whoever holds the server public key reads
         // it off the time a server takes for a first flight.
-        let user_key = lookup(&uid);
-        let mut k2 = sym.mix_key_and_hash(match &user_key {
-            Some(key) => key.as_bytes(),
-            None => stand_in,
-        });
+        let resolved = resolve(&uid);
+        let mut k2 = sym.mix_key_and_hash(&resolved.key_bytes()[..]);
         let payload = crypto::open(&k2, &sym.h, message.sealed);
         k2.zeroize();
-        if user_key.is_none() {
+        if !bool::from(resolved.found) {
             // Whatever the opening said: nobody has this id.
             return Err(Error::UnknownUser);
         }
@@ -332,13 +315,15 @@ impl ServerHandshake {
         sym.mix_hash(message.sealed);
 
         let early_secret = sym.derive(LABEL_EARLY);
-        Ok(Self {
+        let handshake = Self {
             sym,
             client_ephemeral: message.ephemeral,
             early_secret,
+            uid,
             flags,
             payload,
-        })
+        };
+        Ok((handshake, resolved.user))
     }
 
     /// The client's ephemeral public key, which identifies this handshake attempt.
