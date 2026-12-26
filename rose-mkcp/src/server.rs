@@ -18,11 +18,17 @@ mod tests;
 
 const DEFAULT_MTU: usize = 1350;
 const DEFAULT_TTI_MS: u64 = 20;
-const DEFAULT_RCV_WND: u32 = 256;
-const DEFAULT_SND_WND: u32 = 256;
+/// Segments per direction, about 2.7 MB. A peer acknowledges only once per TTI (50 ms in
+/// Xray-core), so a connection moves at most one window every 50 ms plus the round trip.
+const DEFAULT_RCV_WND: u32 = 2048;
+const DEFAULT_SND_WND: u32 = 2048;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_MAX_SESSIONS: usize = 2048;
-const DEFAULT_MAX_SESSIONS_PER_IP: usize = 64;
+/// Every proxied connection is a session of its own, and an Xray-core client keeps one open
+/// for about five seconds after its application has closed it. The limits have to leave room
+/// for those, or a busy browser cannot connect at all. Behind a relay every user shares one
+/// address, so a single address may take half of the sessions.
+const DEFAULT_MAX_SESSIONS: usize = 8192;
+const DEFAULT_MAX_SESSIONS_PER_IP: usize = 4096;
 const MAX_TTI: Duration = Duration::from_secs(5);
 /// Linger period for closed `(peer, conv)` entries so late in-flight packets
 /// cannot respawn ghost duplicate sessions (matching Xray-core's 8s linger).
@@ -255,6 +261,7 @@ impl MkcpServer {
         F: Fn(MkcpStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        rose_core::configure_udp_socket(&socket, rose_core::DEFAULT_UDP_SOCKET_BUFFER_SIZE);
         let handler = Arc::new(handler);
         let sessions: Arc<Mutex<SessionTable>> =
             Arc::new(Mutex::new(SessionTable::new(self.state.max_sessions)));

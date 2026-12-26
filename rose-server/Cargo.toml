@@ -17,43 +17,36 @@ default = ["agent"]
 agent = ["dep:rose-agent"]
 
 [dependencies]
-rose-agent = { version = "0.1.0", path = "../rose-agent", optional = true }
-rose-anytls = { version = "0.1.0", path = "../rose-anytls" }
-rose-bud = { version = "0.1.0", path = "../rose-bud" }
-rose-core = { version = "0.1.0", path = "../rose-core", features = ["tls", "quic"] }
-rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo" }
-rose-grpc = { version = "0.1.0", path = "../rose-grpc" }
-rose-h2 = { version = "0.1.0", path = "../rose-h2" }
-rose-http = { version = "0.1.0", path = "../rose-http" }
-rose-httpupgrade = { version = "0.1.0", path = "../rose-httpupgrade" }
-rose-hysteria = { version = "0.1.0", path = "../rose-hysteria" }
-rose-hysteria2 = { version = "0.1.0", path = "../rose-hysteria2" }
-rose-masque = { version = "0.1.0", path = "../rose-masque" }
-rose-mixed = { version = "0.1.0", path = "../rose-mixed" }
-rose-mkcp = { version = "0.1.0", path = "../rose-mkcp" }
-rose-naive = { version = "0.1.0", path = "../rose-naive" }
-rose-obfs = { version = "0.1.0", path = "../rose-obfs" }
-rose-quic = { version = "0.1.0", path = "../rose-quic" }
-rose-runtime = { version = "0.1.0", path = "../rose-runtime", features = ["full"] }
-rose-shadowsocks = { version = "0.1.0", path = "../rose-shadowsocks" }
-rose-shadowtls = { version = "0.1.0", path = "../rose-shadowtls" }
-rose-snell = { version = "0.1.0", path = "../rose-snell" }
-rose-socks = { version = "0.1.0", path = "../rose-socks" }
-rose-trojan = { version = "0.1.0", path = "../rose-trojan" }
-rose-tuic = { version = "0.1.0", path = "../rose-tuic" }
-rose-vless = { version = "0.1.0", path = "../rose-vless" }
-rose-vmess = { version = "0.1.0", path = "../rose-vmess" }
-rose-ws = { version = "0.1.0", path = "../rose-ws" }
-rose-xhttp = { version = "0.1.0", path = "../rose-xhttp" }
-sha2 = "0.10"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+rose-agent = { workspace = true, optional = true }
+rose-anytls.workspace = true
+rose-bud.workspace = true
+rose-core = { workspace = true, default-features = true, features = ["tls", "quic"] }
+rose-dokodemo.workspace = true
+rose-grpc.workspace = true
+rose-h2.workspace = true
+rose-http = { workspace = true, default-features = true }
+rose-httpupgrade.workspace = true
+rose-hysteria.workspace = true
+rose-hysteria2.workspace = true
+rose-masque.workspace = true
+rose-mixed.workspace = true
+rose-mkcp.workspace = true
+rose-naive.workspace = true
+rose-obfs.workspace = true
+rose-quic.workspace = true
+rose-runtime = { workspace = true, features = ["full"] }
+rose-shadowsocks.workspace = true
+rose-shadowtls.workspace = true
+rose-snell.workspace = true
+rose-socks = { workspace = true, default-features = true }
+rose-trojan.workspace = true
+rose-tuic.workspace = true
+rose-vless.workspace = true
+rose-vmess.workspace = true
+rose-ws.workspace = true
+rose-xhttp.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-panic = "abort"
+libc.workspace = true

@@ -1,7 +1,7 @@
 #[cfg(test)]
-use aes::cipher::BlockEncrypt;
-use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
-use aes::Aes128;
+use aes_08::cipher::BlockEncrypt;
+use aes_08::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
+use aes_08::Aes128;
 use rose_core::Uuid;
 use sha2::{Digest, Sha256};
 

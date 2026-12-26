@@ -361,7 +361,7 @@ impl StreamTransport for TcpTransport {
 
                     #[cfg(feature = "tls")]
                     let (boxed, meta) = match security {
-                        TcpSecurity::Plain => (BoxedStream::new(stream), base_meta),
+                        TcpSecurity::Plain => (BoxedStream::from_tcp(stream), base_meta),
                         TcpSecurity::Tls(cfg) => {
                             let Ok(tls_stream) = with_optional_timeout(
                                 handshake_timeout,
@@ -403,7 +403,7 @@ impl StreamTransport for TcpTransport {
                     };
 
                     #[cfg(not(feature = "tls"))]
-                    let (boxed, meta) = (BoxedStream::new(stream), base_meta);
+                    let (boxed, meta) = (BoxedStream::from_tcp(stream), base_meta);
 
                     let _ = protocol.serve_stream(boxed, meta).await;
                 });

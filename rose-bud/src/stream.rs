@@ -69,7 +69,19 @@ where
         if read >= size / 2 && size < MAX_READ {
             size *= 2;
         }
-        send.write_chunk(buffer.split().freeze()).await?;
+        // quinn lets a write to a cancelled stream wait while the connection's window is
+        // used up, so the cancellation is watched here as well.
+        let stopped = send.stopped();
+        tokio::select! {
+            biased;
+            written = send.write_chunk(buffer.split().freeze()) => written?,
+            _ = stopped => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "the client cancelled the stream",
+                ));
+            }
+        }
     }
 }
 

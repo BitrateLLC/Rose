@@ -9,8 +9,8 @@ use crate::tls::{
     RECORD_HANDSHAKE,
 };
 use crate::{Endpoint, Error, Result};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use crate::aes_gcm::aead::{Aead, KeyInit, Payload};
+use crate::aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};

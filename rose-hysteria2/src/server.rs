@@ -14,7 +14,7 @@ use bytes::Bytes;
 use rose_core::quic::quinn::{self, Connection, Endpoint as QuicEndpoint, TransportConfig};
 use rose_core::quic::{
     apply_congestion_control, build_endpoint_config, build_server_config, BrutalControllerFactory,
-    BrutalHandle, CongestionControl,
+    BrutalHandle, CongestionControl, RelaySend,
 };
 use rose_core::tls::TlsConfig;
 use rose_core::{
@@ -673,8 +673,9 @@ impl<D: Dialer + 'static> Hysteria2Server<D> {
             let _ = r_write.shutdown().await;
         };
         let download = async {
+            let mut send = RelaySend::new(send);
             let _ = tokio::io::copy(&mut r_read, &mut send).await;
-            let _ = send.finish();
+            let _ = send.shutdown().await;
         };
         let _ = tokio::join!(upload, download);
     }

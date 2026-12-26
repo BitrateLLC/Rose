@@ -324,12 +324,10 @@ impl<W: AsyncWrite + Unpin> Ss2022StreamWriter<W> {
         // A zero-length payload has no chunk of its own: Xray-core and sing-box go
         // straight on to the next length chunk, so a lone tag here would be read as one.
         if !first_payload.is_empty() {
-            let mut sealed_payload = first_payload.to_vec();
             cipher
-                .encrypt_in_place(&self.nonce, &mut sealed_payload)
+                .seal_into(&self.nonce, first_payload, &mut self.pending)
                 .map_err(|_| io::Error::other("SS-2022 initial payload encrypt failed"))?;
             increment_nonce_le(&mut self.nonce);
-            self.pending.extend_from_slice(&sealed_payload);
         }
         self.cipher = Some(cipher);
         Ok(())
@@ -369,20 +367,16 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Ss2022StreamWriter<W> {
         let chunk = &buf[..buf.len().min(MAX_CHUNK_PAYLOAD)];
 
         if let Some(cipher) = this.cipher.as_ref() {
-            let mut len_buf = (chunk.len() as u16).to_be_bytes().to_vec();
+            let len = (chunk.len() as u16).to_be_bytes();
             cipher
-                .encrypt_in_place(&this.nonce, &mut len_buf)
+                .seal_into(&this.nonce, &len, &mut this.pending)
                 .map_err(|_| io::Error::other("SS-2022 length encrypt failed"))?;
             increment_nonce_le(&mut this.nonce);
 
-            let mut body_buf = chunk.to_vec();
             cipher
-                .encrypt_in_place(&this.nonce, &mut body_buf)
+                .seal_into(&this.nonce, chunk, &mut this.pending)
                 .map_err(|_| io::Error::other("SS-2022 payload encrypt failed"))?;
             increment_nonce_le(&mut this.nonce);
-
-            this.pending.extend_from_slice(&len_buf);
-            this.pending.extend_from_slice(&body_buf);
         } else {
             this.queue_response_header(chunk)?;
         }

@@ -44,6 +44,16 @@ async fn dokodemo_forwards_tcp_fixed_target_and_port_map() {
     client.read_exact(&mut out).await.unwrap();
     assert_eq!(&out, b"dokodemo tcp");
 
+    // Long enough for the relay to change from copying to splicing on both directions.
+    let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let (mut reader, mut writer) = client.into_split();
+    let mut received = vec![0u8; payload.len()];
+    let (sent, read) =
+        tokio::join!(writer.write_all(&payload), reader.read_exact(&mut received));
+    sent.unwrap();
+    read.unwrap();
+    assert!(received == payload);
+
     task.abort();
 }
 

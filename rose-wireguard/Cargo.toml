@@ -9,16 +9,15 @@ keywords = ["wireguard", "vpn", "noise", "proxy", "tokio"]
 categories = ["network-programming", "asynchronous", "cryptography"]
 
 [dependencies]
-base64ct = { version = "1", features = ["alloc"] }
-blake2 = "0.10"
-chacha20poly1305 = "0.10"
-getrandom = "0.4"
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-subtle = "2"
-thiserror = "2"
-tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-zeroize = "1"
+base64ct.workspace = true
+blake2.workspace = true
+getrandom.workspace = true
+rose-core = { workspace = true, features = ["chacha20poly1305"] }
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+x25519-dalek.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -4,9 +4,9 @@ use crate::protocol::{
     OPTION_GLOBAL_PADDING,
 };
 use crate::{Error, Result};
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Nonce as AesNonce};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
+use rose_core::aes_gcm::aead::{AeadInPlace, KeyInit};
+use rose_core::aes_gcm::{Aes128Gcm, Nonce as AesNonce};
+use rose_core::chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use rose_core::udp::{PacketReader, PacketWriter};
 use std::io;
 use std::pin::Pin;
@@ -18,6 +18,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 mod tests;
 
 const MAX_WRITE_CHUNK_PLAIN: usize = 8192;
+/// Most plaintext framed by one `poll_write`.
+const MAX_WRITE: usize = 64 * 1024;
 const MAX_READ_CHUNK_WIRE: usize = 32 * 1024;
 const AEAD_TAG_LEN: usize = 16;
 
@@ -67,24 +69,36 @@ impl BodyCipher {
         }
     }
 
-    fn encrypt_in_place(&mut self, buf: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::None => Ok(()),
+    /// Seals `out[start..]` where it is and appends the tag.
+    fn seal_tail(&mut self, out: &mut Vec<u8>, start: usize) -> Result<()> {
+        let sealed = match self {
+            Self::None => return Ok(()),
             Self::Aes128Gcm { cipher, iv, count } => {
                 let nonce = make_vmess_nonce(*count, iv);
                 *count = count.wrapping_add(1);
-                cipher
-                    .encrypt_in_place(AesNonce::from_slice(&nonce), &[], buf)
-                    .map_err(|_| Error::Crypto)
+                cipher.encrypt_in_place_detached(
+                    AesNonce::from_slice(&nonce),
+                    &[],
+                    &mut out[start..],
+                )
             }
             Self::ChaCha20Poly1305 { cipher, iv, count } => {
                 let nonce = make_vmess_nonce(*count, iv);
                 *count = count.wrapping_add(1);
-                cipher
-                    .encrypt_in_place(ChaChaNonce::from_slice(&nonce), &[], buf)
-                    .map_err(|_| Error::Crypto)
+                cipher.encrypt_in_place_detached(
+                    ChaChaNonce::from_slice(&nonce),
+                    &[],
+                    &mut out[start..],
+                )
             }
-        }
+        };
+        let Ok(tag) = sealed else {
+            // Never leave plaintext behind in the send buffer.
+            out.truncate(start);
+            return Err(Error::Crypto);
+        };
+        out.extend_from_slice(&tag);
+        Ok(())
     }
 
     fn decrypt_in_place(&mut self, buf: &mut Vec<u8>) -> Result<()> {
@@ -653,16 +667,16 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         }
 
         let padding_len = self.size_codec.next_padding_len();
-        let mut body = Vec::with_capacity(payload.len() + self.cipher.overhead());
-        body.extend_from_slice(payload);
-        self.cipher.encrypt_in_place(&mut body)?;
-
-        let total_len = u16::try_from(body.len() + padding_len).map_err(|_| Error::InvalidChunk)?;
+        let sealed_len = payload.len() + self.cipher.overhead();
+        let total_len = u16::try_from(sealed_len + padding_len).map_err(|_| Error::InvalidChunk)?;
         if let Some(hdr) = self.pending_header.take() {
             self.pending.extend_from_slice(&hdr);
         }
         self.size_codec.encode_size(total_len, &mut self.pending)?;
-        self.pending.extend_from_slice(&body);
+        let start = self.pending.len();
+        self.pending.reserve(sealed_len + padding_len);
+        self.pending.extend_from_slice(payload);
+        self.cipher.seal_tail(&mut self.pending, start)?;
         if padding_len > 0 {
             let start = self.pending.len();
             self.pending.resize(start + padding_len, 0);
@@ -719,7 +733,7 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
             // payload: the size covers the AEAD tag, which must follow on the wire.
             let padding_len = self.size_codec.next_padding_len();
             let mut tag = Vec::with_capacity(self.cipher.overhead());
-            self.cipher.encrypt_in_place(&mut tag)?;
+            self.cipher.seal_tail(&mut tag, 0)?;
             let eof_len = u16::try_from(tag.len() + padding_len).map_err(|_| Error::InvalidChunk)?;
             self.size_codec.encode_size(eof_len, &mut self.pending)?;
             self.pending.extend_from_slice(&tag);
@@ -782,15 +796,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ChunkWriter<W> {
         if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
-        let chunk = if this.chunked {
-            &buf[..buf.len().min(MAX_WRITE_CHUNK_PLAIN)]
-        } else {
-            buf
-        };
-        this.encode_chunk_into_pending(chunk)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        // Several chunks go out in one write.
+        let accepted = buf.len().min(MAX_WRITE);
+        let chunk_len = if this.chunked { MAX_WRITE_CHUNK_PLAIN } else { accepted };
+        for chunk in buf[..accepted].chunks(chunk_len) {
+            this.encode_chunk_into_pending(chunk)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
         let _ = this.poll_drain_pending(cx)?;
-        Poll::Ready(Ok(chunk.len()))
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -1,7 +1,7 @@
 use crate::{Error, Result};
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
-use chacha20poly1305::ChaCha20Poly1305;
+use crate::aes_gcm::aead::{AeadInPlace, KeyInit};
+use crate::aes_gcm::{Aes128Gcm, Aes256Gcm};
+use crate::chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey as _};
 use ed25519_dalek::Signer as Ed25519Signer;
 use hkdf::Hkdf;
@@ -77,6 +77,9 @@ pub(crate) const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
 const SIG_ED25519: u16 = 0x0807;
 
 const MAX_PLAINTEXT_RECORD: usize = 16_384;
+/// Plaintext sealed per `poll_write`: two full records, which is one relay buffer, so a bulk
+/// relay hands both to the socket in a single write.
+const MAX_PLAINTEXT_PER_WRITE: usize = 2 * MAX_PLAINTEXT_RECORD;
 const MAX_CIPHERTEXT_RECORD: usize = 16_384 + 256;
 const MAX_CLIENT_HELLO_BYTES: usize = 65_536;
 
@@ -2120,13 +2123,7 @@ impl TrafficCipher {
         let nonce = self.next_nonce()?;
         let max_pad = MAX_PLAINTEXT_RECORD.saturating_sub(plaintext.len());
         let actual_pad = pad_len.min(max_pad);
-        let mut buf = Vec::with_capacity(plaintext.len() + 1 + actual_pad + 16);
-        buf.extend_from_slice(plaintext);
-        buf.push(inner_type);
-        if actual_pad > 0 {
-            buf.resize(buf.len() + actual_pad, 0);
-        }
-        let ct_len = buf.len() + 16;
+        let ct_len = plaintext.len() + 1 + actual_pad + 16;
         let header = [
             RECORD_APPLICATION_DATA,
             0x03,
@@ -2134,14 +2131,26 @@ impl TrafficCipher {
             (ct_len >> 8) as u8,
             (ct_len & 0xff) as u8,
         ];
-        let tag_result = match &self.key {
-            AeadKey::Aes128(cipher) => cipher.encrypt_in_place(&nonce.into(), &header, &mut buf),
-            AeadKey::Aes256(cipher) => cipher.encrypt_in_place(&nonce.into(), &header, &mut buf),
-            AeadKey::ChaCha20(cipher) => cipher.encrypt_in_place(&nonce.into(), &header, &mut buf),
-        };
-        tag_result.map_err(|_| Error::TlsHandshake("TLS record encryption failed".to_owned()))?;
+        // Sealed where it is sent from, so a record costs one copy and no allocation.
+        let record_start = out.len();
+        out.reserve(header.len() + ct_len);
         out.extend_from_slice(&header);
-        out.extend_from_slice(&buf);
+        let body_start = out.len();
+        out.extend_from_slice(plaintext);
+        out.push(inner_type);
+        out.resize(out.len() + actual_pad, 0);
+        let body = &mut out[body_start..];
+        let sealed = match &self.key {
+            AeadKey::Aes128(c) => c.encrypt_in_place_detached(&nonce.into(), &header, body),
+            AeadKey::Aes256(c) => c.encrypt_in_place_detached(&nonce.into(), &header, body),
+            AeadKey::ChaCha20(c) => c.encrypt_in_place_detached(&nonce.into(), &header, body),
+        };
+        let Ok(tag) = sealed else {
+            // Never leave plaintext behind in the send buffer.
+            out.truncate(record_start);
+            return Err(Error::TlsHandshake("TLS record encryption failed".to_owned()));
+        };
+        out.extend_from_slice(&tag);
         Ok(())
     }
 
@@ -2595,13 +2604,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
         }
 
         this.maybe_enqueue_key_update()?;
-        let chunk = &buf[..buf.len().min(MAX_PLAINTEXT_RECORD)];
-        this.cipher
-            .encrypt_record(RECORD_APPLICATION_DATA, chunk, &mut this.pending)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let accepted = &buf[..buf.len().min(MAX_PLAINTEXT_PER_WRITE)];
+        for chunk in accepted.chunks(MAX_PLAINTEXT_RECORD) {
+            this.cipher
+                .encrypt_record(RECORD_APPLICATION_DATA, chunk, &mut this.pending)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
 
         let _ = this.poll_drain_pending(cx)?;
-        Poll::Ready(Ok(chunk.len()))
+        Poll::Ready(Ok(accepted.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

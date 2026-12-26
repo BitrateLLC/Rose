@@ -346,11 +346,16 @@ impl StreamProtocol for SocksProtocol {
         meta: StreamMeta,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let (reader, writer) = stream.into_split();
-            self.server
-                .serve_stream(meta.peer_addr, meta.local_addr, reader, writer)
-                .await
-                .map_err(|err| Error::protocol("socks", err))
+            match stream.into_tcp() {
+                Ok(tcp) => self.server.serve_tcp(tcp, meta.peer_addr, meta.local_addr).await,
+                Err(stream) => {
+                    let (reader, writer) = stream.into_split();
+                    self.server
+                        .serve_stream(meta.peer_addr, meta.local_addr, reader, writer)
+                        .await
+                }
+            }
+            .map_err(|err| Error::protocol("socks", err))
         })
     }
 }
@@ -391,10 +396,11 @@ impl StreamProtocol for HttpProtocol {
         meta: StreamMeta,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.server
-                .serve_io(stream, meta.peer_addr)
-                .await
-                .map_err(|err| Error::protocol("http", err))
+            match stream.into_tcp() {
+                Ok(tcp) => self.server.serve_io(tcp, meta.peer_addr).await,
+                Err(stream) => self.server.serve_io(stream, meta.peer_addr).await,
+            }
+            .map_err(|err| Error::protocol("http", err))
         })
     }
 }
@@ -435,10 +441,13 @@ impl StreamProtocol for MixedProtocol {
         meta: StreamMeta,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.server
-                .serve_io(stream, meta.peer_addr, meta.local_addr)
-                .await
-                .map_err(|err| Error::protocol("mixed", err))
+            match stream.into_tcp() {
+                Ok(tcp) => self.server.serve_tcp(tcp, meta.peer_addr, meta.local_addr).await,
+                Err(stream) => {
+                    self.server.serve_io(stream, meta.peer_addr, meta.local_addr).await
+                }
+            }
+            .map_err(|err| Error::protocol("mixed", err))
         })
     }
 }
@@ -479,11 +488,16 @@ impl StreamProtocol for DokodemoProtocol {
         meta: StreamMeta,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let (reader, writer) = stream.into_split();
-            self.server
-                .serve_stream(meta.peer_addr, meta.local_addr, reader, writer)
-                .await
-                .map_err(|err| Error::protocol("dokodemo", err))
+            match stream.into_tcp() {
+                Ok(tcp) => self.server.serve_tcp(tcp, meta.peer_addr, meta.local_addr).await,
+                Err(stream) => {
+                    let (reader, writer) = stream.into_split();
+                    self.server
+                        .serve_stream(meta.peer_addr, meta.local_addr, reader, writer)
+                        .await
+                }
+            }
+            .map_err(|err| Error::protocol("dokodemo", err))
         })
     }
 }

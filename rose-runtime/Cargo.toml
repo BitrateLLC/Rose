@@ -82,33 +82,33 @@ all-transports = [
 full = ["tls", "all-protocols", "all-transports"]
 
 [dependencies]
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+rose-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
-rose-anytls = { version = "0.1.0", path = "../rose-anytls", optional = true }
-rose-bud = { version = "0.1.0", path = "../rose-bud", optional = true }
-rose-dokodemo = { version = "0.1.0", path = "../rose-dokodemo", optional = true }
-rose-grpc = { version = "0.1.0", path = "../rose-grpc", optional = true }
-rose-h2 = { version = "0.1.0", path = "../rose-h2", optional = true }
-rose-http = { version = "0.1.0", path = "../rose-http", optional = true }
-rose-httpupgrade = { version = "0.1.0", path = "../rose-httpupgrade", optional = true }
-rose-hysteria = { version = "0.1.0", path = "../rose-hysteria", optional = true }
-rose-hysteria2 = { version = "0.1.0", path = "../rose-hysteria2", optional = true }
-rose-masque = { version = "0.1.0", path = "../rose-masque", optional = true }
-rose-mixed = { version = "0.1.0", path = "../rose-mixed", optional = true }
-rose-mkcp = { version = "0.1.0", path = "../rose-mkcp", optional = true }
-rose-naive = { version = "0.1.0", path = "../rose-naive", optional = true }
-rose-obfs = { version = "0.1.0", path = "../rose-obfs", optional = true }
-rose-quic = { version = "0.1.0", path = "../rose-quic", optional = true }
-rose-shadowsocks = { version = "0.1.0", path = "../rose-shadowsocks", optional = true }
-rose-shadowtls = { version = "0.1.0", path = "../rose-shadowtls", optional = true }
-rose-snell = { version = "0.1.0", path = "../rose-snell", optional = true }
-rose-socks = { version = "0.1.0", path = "../rose-socks", optional = true }
-rose-trojan = { version = "0.1.0", path = "../rose-trojan", optional = true }
-rose-tuic = { version = "0.1.0", path = "../rose-tuic", optional = true }
-rose-vless = { version = "0.1.0", path = "../rose-vless", optional = true }
-rose-vmess = { version = "0.1.0", path = "../rose-vmess", optional = true }
-rose-wireguard = { version = "0.1.0", path = "../rose-wireguard", optional = true }
-rose-ws = { version = "0.1.0", path = "../rose-ws", optional = true }
-rose-xhttp = { version = "0.1.0", path = "../rose-xhttp", optional = true }
+rose-anytls = { workspace = true, optional = true }
+rose-bud = { workspace = true, optional = true }
+rose-dokodemo = { workspace = true, optional = true }
+rose-grpc = { workspace = true, optional = true }
+rose-h2 = { workspace = true, optional = true }
+rose-http = { workspace = true, default-features = true, optional = true }
+rose-httpupgrade = { workspace = true, optional = true }
+rose-hysteria = { workspace = true, optional = true }
+rose-hysteria2 = { workspace = true, optional = true }
+rose-masque = { workspace = true, optional = true }
+rose-mixed = { workspace = true, optional = true }
+rose-mkcp = { workspace = true, optional = true }
+rose-naive = { workspace = true, optional = true }
+rose-obfs = { workspace = true, optional = true }
+rose-quic = { workspace = true, optional = true }
+rose-shadowsocks = { workspace = true, optional = true }
+rose-shadowtls = { workspace = true, optional = true }
+rose-snell = { workspace = true, optional = true }
+rose-socks = { workspace = true, default-features = true, optional = true }
+rose-trojan = { workspace = true, optional = true }
+rose-tuic = { workspace = true, optional = true }
+rose-vless = { workspace = true, optional = true }
+rose-vmess = { workspace = true, optional = true }
+rose-wireguard = { workspace = true, optional = true }
+rose-ws = { workspace = true, optional = true }
+rose-xhttp = { workspace = true, optional = true }

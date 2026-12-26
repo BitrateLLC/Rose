@@ -4,7 +4,7 @@ use crate::protocol::{
     MAX_PAYLOAD_LEN, NONCE_LEN, SALT_LEN,
 };
 use crate::session::{InboundRecords, OutboundRecords};
-use aes_gcm::{
+use rose_core::aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes128Gcm, Nonce,
 };

@@ -10,10 +10,8 @@ keywords = ["shadowsocks", "ss2022", "aead", "proxy", "tokio"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-aes = "0.8"
-aes-gcm = "0.10"
-chacha20poly1305 = "0.10"
-getrandom = "0.4"
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+aes_08.workspace = true
+getrandom.workspace = true
+rose-core = { workspace = true, features = ["aes-gcm", "chacha20poly1305"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

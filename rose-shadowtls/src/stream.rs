@@ -3,9 +3,10 @@ use crate::protocol::{
     CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC, MAX_TLS_RECORD_LEN,
     TLS_RECORD_HEADER_LEN,
 };
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
@@ -14,6 +15,11 @@ use tokio::net::TcpStream;
 const MAX_V2_DATA_CHUNK: usize = 16384;
 const MAX_V3_DATA_CHUNK: usize = 16384 - 4;
 const MAX_CONSECUTIVE_CCS: usize = 4;
+/// Holds one full record with room for most of the next.
+const READ_BUF_SIZE: usize = 32 * 1024;
+const _: () = assert!(READ_BUF_SIZE >= TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_LEN);
+/// Most plaintext framed by one `poll_write`.
+const MAX_WRITE: usize = 64 * 1024;
 
 #[allow(clippy::large_enum_variant)] // one per connection; boxing would add a pointer chase on every frame
 pub(crate) enum FrameMode {
@@ -53,10 +59,13 @@ enum WriteMode {
 pub struct ShadowTlsReader<R = ReadHalf<TcpStream>> {
     inner: R,
     mode: ReadMode,
-    /// Raw unread wire bytes carried over from the cancel-safe handshake RecordBuffer.
-    wire_buf: BytesMut,
-    /// Decoded plaintext ready to return to callers.
-    plain_buf: BytesMut,
+    /// Bytes read from the wire (`buf[start..end]` is not parsed yet); records are checked
+    /// and handed out in place. Empty while the connection is idle.
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+    /// Verified plaintext inside `buf` that callers have not taken yet.
+    plain: Range<usize>,
     ccs_streak: usize,
     eof: bool,
 }
@@ -89,18 +98,23 @@ where
                 (ReadMode::V3 { hmac_c }, WriteMode::V3 { hmac_s })
             }
         };
-        let mut plain_buf = BytesMut::from(initial_plaintext.as_slice());
-        let mut wire_buf = BytesMut::from(leftover_wire.as_slice());
-        if matches!(read_mode, ReadMode::V1Raw) && !wire_buf.is_empty() {
-            plain_buf.extend_from_slice(&wire_buf);
-            wire_buf.clear();
+        // What the handshake already read: plaintext first, then unparsed wire bytes. v1 has no
+        // framing, so there everything is plaintext.
+        let mut buf = initial_plaintext;
+        let mut plain_len = buf.len();
+        buf.extend_from_slice(&leftover_wire);
+        let end = buf.len();
+        if matches!(read_mode, ReadMode::V1Raw) {
+            plain_len = end;
         }
         Self {
             reader: ShadowTlsReader {
                 inner: r,
                 mode: read_mode,
-                wire_buf,
-                plain_buf,
+                buf,
+                start: plain_len,
+                end,
+                plain: 0..plain_len,
                 ccs_streak: 0,
                 eof: false,
             },
@@ -144,97 +158,45 @@ impl<R: AsyncRead + Unpin> AsyncRead for ShadowTlsReader<R> {
         }
         let this = self.get_mut();
         loop {
-            if !this.plain_buf.is_empty() {
-                let take = this.plain_buf.len().min(buf.remaining());
-                buf.put_slice(&this.plain_buf[..take]);
-                this.plain_buf.advance(take);
+            if !this.plain.is_empty() {
+                let take = this.plain.len().min(buf.remaining());
+                buf.put_slice(&this.buf[this.plain.start..this.plain.start + take]);
+                this.plain.start += take;
                 return Poll::Ready(Ok(()));
             }
             if this.eof {
                 return Poll::Ready(Ok(()));
             }
             if matches!(this.mode, ReadMode::V1Raw) {
+                this.buf = Vec::new();
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
-
-            // Try decoding a complete TLS ApplicationData record from `wire_buf`
-            if this.wire_buf.len() >= TLS_RECORD_HEADER_LEN {
-                let ctype = this.wire_buf[0];
-                let ver_maj = this.wire_buf[1];
-                let len = u16::from_be_bytes([this.wire_buf[3], this.wire_buf[4]]) as usize;
-                if ver_maj != 0x03 || len > MAX_TLS_RECORD_LEN {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid TLS record header in ShadowTLS data stream",
-                    )));
-                }
-                if this.wire_buf.len() >= TLS_RECORD_HEADER_LEN + len {
-                    this.wire_buf.advance(TLS_RECORD_HEADER_LEN);
-                    let payload = this.wire_buf.split_to(len);
-                    match ctype {
-                        CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
-                            this.ccs_streak += 1;
-                            if this.ccs_streak > MAX_CONSECUTIVE_CCS {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "excessive ChangeCipherSpec records",
-                                )));
-                            }
-                            continue;
-                        }
-                        CONTENT_TYPE_APPLICATION_DATA => {
-                            this.ccs_streak = 0;
-                            match &mut this.mode {
-                                ReadMode::V1Raw => unreachable!(),
-                                ReadMode::V2PlainAppData => {
-                                    if !payload.is_empty() {
-                                        this.plain_buf.extend_from_slice(&payload);
-                                    }
-                                    continue;
-                                }
-                                ReadMode::V3 { hmac_c } => {
-                                    if payload.len() < 4 {
-                                        return Poll::Ready(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "shadowtls v3 record shorter than 4-byte HMAC",
-                                        )));
-                                    }
-                                    let tag = [payload[0], payload[1], payload[2], payload[3]];
-                                    if !hmac_c.verify_v3_frame(&tag, &payload[4..]) {
-                                        return Poll::Ready(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            "shadowtls v3 HMAC verification failed",
-                                        )));
-                                    }
-                                    if payload.len() > 4 {
-                                        this.plain_buf.extend_from_slice(&payload[4..]);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        // Unauthenticated plaintext Alert (0x15) or unexpected type MUST fail loudly
-                        // so a MITM cannot silently truncate a ShadowTLS stream!
-                        other => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("unexpected TLS record type 0x{other:02x} in ShadowTLS data mode"),
-                            )));
-                        }
-                    }
-                }
+            if this.parse_record()? {
+                continue;
             }
 
             // Need more wire bytes from `inner`
-            let mut tmp = [0u8; 4096];
-            let mut rb = ReadBuf::new(&mut tmp);
+            if this.start > 0 {
+                this.buf.copy_within(this.start..this.end, 0);
+                this.end -= this.start;
+                this.start = 0;
+            }
+            if this.buf.len() < READ_BUF_SIZE {
+                this.buf.resize(READ_BUF_SIZE, 0);
+            }
+            let mut rb = ReadBuf::new(&mut this.buf[this.end..]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if this.end == 0 {
+                        this.buf = Vec::new();
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
                     if n == 0 {
-                        if this.wire_buf.is_empty() {
+                        if this.end == 0 {
                             this.eof = true;
                             return Poll::Ready(Ok(()));
                         }
@@ -243,11 +205,69 @@ impl<R: AsyncRead + Unpin> AsyncRead for ShadowTlsReader<R> {
                             "truncated TLS record at EOF",
                         )));
                     }
-                    this.wire_buf.extend_from_slice(rb.filled());
+                    this.end += n;
                 }
             }
         }
     }
+}
+
+impl<R> ShadowTlsReader<R> {
+    /// Parses the record at the front of `buf`, leaving its payload in `plain`. Returns `false`
+    /// when it has not arrived completely.
+    fn parse_record(&mut self) -> io::Result<bool> {
+        let wire = &self.buf[self.start..self.end];
+        if wire.len() < TLS_RECORD_HEADER_LEN {
+            return Ok(false);
+        }
+        let ctype = wire[0];
+        let len = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        if wire[1] != 0x03 || len > MAX_TLS_RECORD_LEN {
+            return Err(invalid_data("invalid TLS record header in ShadowTLS data stream"));
+        }
+        if wire.len() < TLS_RECORD_HEADER_LEN + len {
+            return Ok(false);
+        }
+        let body = self.start + TLS_RECORD_HEADER_LEN;
+        self.start = body + len;
+        match ctype {
+            CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
+                self.ccs_streak += 1;
+                if self.ccs_streak > MAX_CONSECUTIVE_CCS {
+                    return Err(invalid_data("excessive ChangeCipherSpec records"));
+                }
+            }
+            CONTENT_TYPE_APPLICATION_DATA => {
+                self.ccs_streak = 0;
+                self.plain = match &mut self.mode {
+                    ReadMode::V1Raw => unreachable!("v1 has no records"),
+                    ReadMode::V2PlainAppData => body..body + len,
+                    ReadMode::V3 { hmac_c } => {
+                        let Some((tag, data)) = self.buf[body..body + len].split_first_chunk()
+                        else {
+                            return Err(invalid_data("shadowtls v3 record shorter than 4-byte HMAC"));
+                        };
+                        if !hmac_c.verify_v3_frame(tag, data) {
+                            return Err(invalid_data("shadowtls v3 HMAC verification failed"));
+                        }
+                        body + tag.len()..body + len
+                    }
+                };
+            }
+            // Unauthenticated plaintext Alert (0x15) or unexpected type MUST fail loudly
+            // so a MITM cannot silently truncate a ShadowTLS stream!
+            other => {
+                return Err(invalid_data(format!(
+                    "unexpected TLS record type 0x{other:02x} in ShadowTLS data mode"
+                )));
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 impl<W: AsyncWrite + Unpin> ShadowTlsWriter<W> {
@@ -288,32 +308,28 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsWriter<W> {
         }
         match &mut this.mode {
             WriteMode::V1Raw => Pin::new(&mut this.inner).poll_write(cx, buf),
-            WriteMode::V2PlainAppData => {
-                let chunk_len = buf.len().min(MAX_V2_DATA_CHUNK);
-                this.write_buf.clear();
-                this.write_pos = 0;
-                this.write_buf
-                    .extend_from_slice(&[CONTENT_TYPE_APPLICATION_DATA, 0x03, 0x03]);
-                this.write_buf
-                    .extend_from_slice(&(chunk_len as u16).to_be_bytes());
-                this.write_buf.extend_from_slice(&buf[..chunk_len]);
+            mode => {
+                // `write_buf` is empty here. Several records go out in one write.
+                let accepted = buf.len().min(MAX_WRITE);
+                let max_chunk = match mode {
+                    WriteMode::V3 { .. } => MAX_V3_DATA_CHUNK,
+                    _ => MAX_V2_DATA_CHUNK,
+                };
+                for chunk in buf[..accepted].chunks(max_chunk) {
+                    let tag = match mode {
+                        WriteMode::V3 { hmac_s } => Some(hmac_s.sign_v3_frame(chunk)),
+                        _ => None,
+                    };
+                    let tag = tag.as_ref().map_or(&[][..], |tag| &tag[..]);
+                    this.write_buf
+                        .extend_from_slice(&[CONTENT_TYPE_APPLICATION_DATA, 0x03, 0x03]);
+                    this.write_buf
+                        .extend_from_slice(&((tag.len() + chunk.len()) as u16).to_be_bytes());
+                    this.write_buf.extend_from_slice(tag);
+                    this.write_buf.extend_from_slice(chunk);
+                }
                 let _ = this.poll_drain(cx)?;
-                Poll::Ready(Ok(chunk_len))
-            }
-            WriteMode::V3 { hmac_s } => {
-                let chunk_len = buf.len().min(MAX_V3_DATA_CHUNK);
-                let slice = &buf[..chunk_len];
-                let tag = hmac_s.sign_v3_frame(slice);
-                let total = (4 + chunk_len) as u16;
-                this.write_buf.clear();
-                this.write_pos = 0;
-                this.write_buf
-                    .extend_from_slice(&[CONTENT_TYPE_APPLICATION_DATA, 0x03, 0x03]);
-                this.write_buf.extend_from_slice(&total.to_be_bytes());
-                this.write_buf.extend_from_slice(&tag);
-                this.write_buf.extend_from_slice(slice);
-                let _ = this.poll_drain(cx)?;
-                Poll::Ready(Ok(chunk_len))
+                Poll::Ready(Ok(accepted))
             }
         }
     }
@@ -323,6 +339,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsWriter<W> {
         if this.poll_drain(cx)?.is_pending() {
             return Poll::Pending;
         }
+        // A flush means there is nothing more to send for now.
+        this.write_buf = BytesMut::new();
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -362,3 +380,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<IO> {
         Pin::new(&mut self.writer).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/stream.rs"]
+mod tests;

@@ -3,6 +3,7 @@
 
 use crate::splice::{self, SpliceOutcome, SpliceProbe, SpliceSink, SpliceSource, SpliceState};
 use socket2::{SockRef, TcpKeepalive};
+use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
@@ -168,6 +169,30 @@ fn touch_activity(started_at: Instant, last_activity_ms: &AtomicU64) {
     last_activity_ms.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
 }
 
+/// Bytes one direction copies in user space before it may switch to `splice(2)`.
+const SPLICE_AFTER: u64 = 64 * 1024;
+
+/// Size of a relay buffer, and the most that is gathered into one write.
+const RELAY_BUF_SIZE: usize = 64 * 1024;
+
+thread_local! {
+    /// The buffer relays on this thread read into. A relay keeps it only while the other side
+    /// has not taken everything yet, so an idle connection costs no buffer memory.
+    static SPARE_BUFFER: Cell<Option<Box<[u8]>>> = const { Cell::new(None) };
+}
+
+fn take_buffer() -> Box<[u8]> {
+    SPARE_BUFFER
+        .try_with(Cell::take)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![0u8; RELAY_BUF_SIZE].into_boxed_slice())
+}
+
+fn give_buffer(buffer: Box<[u8]>) {
+    let _ = SPARE_BUFFER.try_with(|spare| spare.set(Some(buffer)));
+}
+
 /// Poll-based tracked stream copy (modeled on `tokio::io::copy`) that flushes
 /// buffered writers whenever `reader` returns `Poll::Pending` or reaches EOF,
 /// preventing deadlocks with buffered TLS/Vision/VMess chunk writers.
@@ -176,11 +201,16 @@ struct CopyTracked<'a, R, W> {
     writer: &'a mut W,
     started_at: Instant,
     last_activity_ms: &'a AtomicU64,
-    buf: Vec<u8>,
+    /// Held only while it has unwritten bytes (`pos..cap`) or is being filled.
+    buf: Option<Box<[u8]>>,
     pos: usize,
     cap: usize,
     need_flush: bool,
     read_done: bool,
+    /// Failure seen while gathering, reported once the bytes read before it are delivered.
+    read_error: Option<io::Error>,
+    /// Gather reads that are ready at once into one write, instead of writing after every read.
+    gather: bool,
     shutting_down: bool,
     total: u64,
     /// Set when both ends of this direction may turn into raw TCP sockets.
@@ -195,7 +225,7 @@ impl<'a, R, W> CopyTracked<'a, R, W> {
         writer: &'a mut W,
         started_at: Instant,
         last_activity_ms: &'a AtomicU64,
-        buf_size: usize,
+        gather: bool,
         splice_probe: Option<SpliceProbe<R, W>>,
     ) -> Self {
         Self {
@@ -203,11 +233,13 @@ impl<'a, R, W> CopyTracked<'a, R, W> {
             writer,
             started_at,
             last_activity_ms,
-            buf: vec![0u8; buf_size],
+            buf: None,
             pos: 0,
             cap: 0,
             need_flush: false,
             read_done: false,
+            read_error: None,
+            gather,
             shutting_down: false,
             total: 0,
             splice_probe,
@@ -229,7 +261,8 @@ where
             return Poll::Ready(Ok(false));
         };
         if self.splice.is_none() {
-            if probe(&*self.reader, &*self.writer).is_none() {
+            // A pipe costs two descriptors and a few system calls: not worth it for a request.
+            if self.total < SPLICE_AFTER || probe(&*self.reader, &*self.writer).is_none() {
                 return Poll::Ready(Ok(false));
             }
             // Bytes already handed to the writer must leave before the socket is used directly.
@@ -282,6 +315,47 @@ where
     }
 }
 
+impl<R, W> CopyTracked<'_, R, W>
+where
+    R: AsyncRead + Unpin,
+{
+    /// Fills the empty buffer. When gathering, keeps reading for as long as the reader has data
+    /// at hand, so the records of an encrypted stream leave in one write instead of one each.
+    /// It never waits for more: `Pending` means nothing at all was read.
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(err) = self.read_error.take() {
+            return Poll::Ready(Err(err));
+        }
+        self.pos = 0;
+        self.cap = 0;
+        let buf = self.buf.get_or_insert_with(take_buffer);
+        loop {
+            let mut read_buf = ReadBuf::new(&mut buf[self.cap..]);
+            match Pin::new(&mut *self.reader).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        self.read_done = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.cap += n;
+                    touch_activity(self.started_at, self.last_activity_ms);
+                }
+                Poll::Ready(Err(err)) if self.cap == 0 => return Poll::Ready(Err(err)),
+                Poll::Ready(Err(err)) => {
+                    self.read_error = Some(err);
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending if self.cap == 0 => return Poll::Pending,
+                Poll::Pending => return Poll::Ready(Ok(())),
+            }
+            if !self.gather || self.cap == buf.len() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
 impl<R, W> Future for CopyTracked<'_, R, W>
 where
     R: AsyncRead + Unpin,
@@ -291,6 +365,23 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        let result = this.poll_copy(cx);
+        if this.pos == this.cap
+            && let Some(buffer) = this.buf.take()
+        {
+            give_buffer(buffer);
+        }
+        result
+    }
+}
+
+impl<R, W> CopyTracked<'_, R, W>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    fn poll_copy(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        let this = self;
         if this.shutting_down {
             let _ = ready!(Pin::new(&mut *this.writer).poll_shutdown(cx));
             return Poll::Ready(Ok(this.total));
@@ -301,19 +392,8 @@ where
                 this.read_done = true;
             }
             if this.pos == this.cap && !this.read_done {
-                let mut read_buf = ReadBuf::new(&mut this.buf);
-                match Pin::new(&mut *this.reader).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let n = read_buf.filled().len();
-                        if n == 0 {
-                            this.read_done = true;
-                        } else {
-                            this.pos = 0;
-                            this.cap = n;
-                            touch_activity(this.started_at, this.last_activity_ms);
-                        }
-                    }
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                match this.poll_fill(cx) {
+                    Poll::Ready(res) => res?,
                     Poll::Pending => {
                         if this.need_flush {
                             ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
@@ -325,9 +405,11 @@ where
                 }
             }
 
-            while this.pos < this.cap {
+            while this.pos < this.cap
+                && let Some(buf) = &this.buf
+            {
                 let n = ready!(Pin::new(&mut *this.writer)
-                    .poll_write(cx, &this.buf[this.pos..this.cap]))?;
+                    .poll_write(cx, &buf[this.pos..this.cap]))?;
                 if n == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -431,9 +513,11 @@ where
     TR: AsyncRead + Unpin,
     TW: AsyncWrite + Unpin,
 {
-    // 32 KiB fits a full 16,406-byte TLS 1.3 Application Data record cleanly in
-    // one read (also preventing record-straddling in VLESS Vision padding).
-    const BUF_SIZE: usize = 32 * 1024;
+    // The upload writes to a raw socket, where fewer and larger writes are cheaper, so it
+    // gathers. The download is already read from a raw socket in large pieces, and its writer
+    // frames what it is given, so it passes every read on as it came. The buffer fits several
+    // full 16,406-byte TLS 1.3 records (also preventing record-straddling in VLESS Vision
+    // padding).
     let started_at = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
 
@@ -445,7 +529,7 @@ where
         &mut target_write,
         started_at,
         &up_activity,
-        BUF_SIZE,
+        true,
         upload_splice,
     );
     let download = CopyTracked::new(
@@ -453,7 +537,7 @@ where
         &mut client_write,
         started_at,
         &down_activity,
-        BUF_SIZE,
+        false,
         download_splice,
     );
 
@@ -549,6 +633,10 @@ impl<IO> FirstRequestDeadlineIo<IO> {
             deadline: timeout.map(|d| Box::pin(tokio::time::sleep(d))),
             first_request_seen,
         }
+    }
+
+    pub fn into_inner(self) -> IO {
+        self.inner
     }
 }
 
@@ -775,6 +863,101 @@ mod tests {
         .expect_err("relay must propagate reader errors immediately");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Hands out one step per read, like a stream of decrypted records.
+    struct ScriptedReader(std::collections::VecDeque<Step>);
+
+    enum Step {
+        Data(usize),
+        Pending,
+        Fail,
+    }
+
+    impl AsyncRead for ScriptedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.0.pop_front() {
+                None => Poll::Ready(Ok(())),
+                Some(Step::Pending) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(Step::Fail) => Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
+                Some(Step::Data(len)) => {
+                    let n = len.min(buf.remaining());
+                    buf.put_slice(&vec![n as u8; n]);
+                    if n < len {
+                        self.0.push_front(Step::Data(len - n));
+                    }
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
+
+    /// Records the size of every write.
+    #[derive(Clone, Default)]
+    struct WriteSizes(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    impl AsyncWrite for WriteSizes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().push(data.len());
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn upload_write_sizes(steps: Vec<Step>) -> (io::Result<()>, Vec<usize>) {
+        let sizes = WriteSizes::default();
+        let result = relay_tcp_with_timeouts(
+            ScriptedReader(steps.into()),
+            tokio::io::sink(),
+            tokio::io::empty(),
+            sizes.clone(),
+            RelayTimeouts::default(),
+        )
+        .await;
+        let sizes = sizes.0.lock().unwrap().clone();
+        (result, sizes)
+    }
+
+    #[tokio::test]
+    async fn upload_gathers_ready_records_but_never_waits_for_more() {
+        const RECORD: usize = 16 * 1024;
+        // Six records at hand: one full 64 KiB write, then the rest.
+        let bulk = (0..6).map(|_| Step::Data(RECORD)).collect();
+        let (result, sizes) = upload_write_sizes(bulk).await;
+        result.unwrap();
+        assert_eq!(sizes, [4 * RECORD, 2 * RECORD]);
+
+        // A small message goes out as soon as the reader has nothing else.
+        let chat = vec![Step::Data(100), Step::Pending, Step::Data(200), Step::Data(300)];
+        let (result, sizes) = upload_write_sizes(chat).await;
+        result.unwrap();
+        assert_eq!(sizes, [100, 500]);
+    }
+
+    #[tokio::test]
+    async fn upload_delivers_gathered_bytes_before_reporting_a_read_error() {
+        let steps = vec![Step::Data(100), Step::Data(200), Step::Fail];
+        let (result, sizes) = upload_write_sizes(steps).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(sizes, [300]);
     }
 }
 

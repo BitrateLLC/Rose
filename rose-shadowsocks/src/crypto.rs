@@ -1,9 +1,9 @@
 use crate::{Error, Result};
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use aes::{Aes128, Aes256};
-use aes_gcm::aead::AeadInPlace;
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
-use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
+use aes_08::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes_08::{Aes128, Aes256};
+use rose_core::aes_gcm::aead::AeadInPlace;
+use rose_core::aes_gcm::{Aes128Gcm, Aes256Gcm};
+use rose_core::chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 
 #[cfg(test)]
 #[path = "../tests/unit/crypto.rs"]
@@ -118,6 +118,31 @@ impl AeadCipher {
             Self::ChaCha20(c) => c.encrypt_in_place(nonce.into(), b"", buf),
         };
         res.map_err(|_| Error::Crypto)
+    }
+
+    /// Appends the sealed `plaintext` and its tag to `out`, where it is sent from.
+    pub(crate) fn seal_into(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let start = out.len();
+        out.reserve(plaintext.len() + AEAD_TAG_LEN);
+        out.extend_from_slice(plaintext);
+        let body = &mut out[start..];
+        let sealed = match self {
+            Self::Aes128(c) => c.encrypt_in_place_detached(nonce.into(), b"", body),
+            Self::Aes256(c) => c.encrypt_in_place_detached(nonce.into(), b"", body),
+            Self::ChaCha20(c) => c.encrypt_in_place_detached(nonce.into(), b"", body),
+        };
+        let Ok(tag) = sealed else {
+            // Never leave plaintext behind in the send buffer.
+            out.truncate(start);
+            return Err(Error::Crypto);
+        };
+        out.extend_from_slice(&tag);
+        Ok(())
     }
 
     pub(crate) fn decrypt_in_place(&self, nonce: &[u8; NONCE_LEN], buf: &mut Vec<u8>) -> Result<()> {

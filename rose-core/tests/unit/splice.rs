@@ -144,7 +144,8 @@ async fn splices_large_transfers_both_ways_intact() {
     assert_eq!(hook.down.load(Ordering::SeqCst), DOWN as u64);
     assert!(hook.closed.load(Ordering::SeqCst));
     if cfg!(any(target_os = "linux", target_os = "android")) {
-        assert!(spliced_bytes_total() - before >= (UP + DOWN) as u64);
+        // Each direction copies its first bytes in user space.
+        assert!(spliced_bytes_total() - before >= (UP + DOWN - (1 << 20)) as u64);
     }
 }
 

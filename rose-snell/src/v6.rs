@@ -8,7 +8,7 @@ use crate::salt_cache::SaltReplayCache;
 use crate::session::{self, InboundRecords, OutboundRecords};
 use crate::v6_profile::Profile;
 use crate::{Dialer, Endpoint, Error, Result};
-use aes_gcm::{aead::AeadInPlace, Aes128Gcm, Nonce};
+use rose_core::aes_gcm::{aead::AeadInPlace, Aes128Gcm, Nonce};
 use rose_core::{configure_tcp_stream, with_optional_timeout, DefaultDialer};
 use std::io;
 use std::net::SocketAddr;

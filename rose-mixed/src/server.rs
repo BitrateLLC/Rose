@@ -249,7 +249,7 @@ impl MixedServer {
 
     async fn serve_connection_with_permit(
         &self,
-        mut client: TcpStream,
+        client: TcpStream,
         permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<()> {
         let peer = client.peer_addr().ok();
@@ -269,40 +269,59 @@ impl MixedServer {
                 .await;
         }
 
-        // Fast lock-free path for plain TCP connections (avoids BiLock on SOCKS)
+        self.serve_tcp_with_deadline(client, peer, local, permit, deadline)
+            .await
+    }
+
+    /// Serves a mixed SOCKS / HTTP session on a plain TCP connection whose addresses are
+    /// already known (for example from a PROXY protocol header). Bulk data is relayed without
+    /// copying it through user space.
+    pub async fn serve_tcp(
+        &self,
+        client: TcpStream,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+    ) -> Result<()> {
+        let deadline = self.state.handshake_timeout.map(|d| Instant::now() + d);
+        self.serve_tcp_with_deadline(client, peer, local, None, deadline)
+            .await
+    }
+
+    async fn serve_tcp_with_deadline(
+        &self,
+        client: TcpStream,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        // Only peeked, so the protocol server gets the untouched connection.
         let mut first = [0u8; 1];
-        with_deadline(deadline, async {
-            client.read_exact(&mut first).await.map_err(Error::from)
+        let peeked = with_deadline(deadline, async {
+            client.peek(&mut first).await.map_err(Error::from)
         })
         .await?;
+        if peeked == 0 {
+            return Err(Error::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
 
+        let remaining = remaining_until(deadline)?;
         match first[0] {
             VER_SOCKS4 | VER_SOCKS5 => {
-                let remaining = remaining_until(deadline)?;
                 let _permit = permit;
-                let (r, w) = client.into_split();
-                let reader = PrefixedReader {
-                    prefix: Some(first[0]),
-                    inner: r,
-                };
+                let (reader, writer) = client.into_split();
                 self.state
                     .socks
-                    .serve_stream_with_timeout(peer, local, reader, w, remaining)
+                    .serve_halves(peer, local, reader, writer, remaining)
                     .await
                     .map_err(Error::from)
             }
-            _ => {
-                let remaining = remaining_until(deadline)?;
-                let prefixed = PrefixedStream {
-                    prefix: Some(first[0]),
-                    inner: client,
-                };
-                self.state
-                    .http
-                    .serve_io_with_permit_and_timeout(prefixed, peer, permit, remaining)
-                    .await
-                    .map_err(Error::from)
-            }
+            _ => self
+                .state
+                .http
+                .serve_io_with_permit_and_timeout(client, peer, permit, remaining)
+                .await
+                .map_err(Error::from),
         }
     }
 
@@ -390,29 +409,6 @@ where
             Err(_) => Err(Error::Io(io::Error::from(io::ErrorKind::TimedOut))),
         },
         None => fut.await,
-    }
-}
-
-struct PrefixedReader<R> {
-    prefix: Option<u8>,
-    inner: R,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if let Some(byte) = self.prefix.take() {
-            if buf.remaining() == 0 {
-                self.prefix = Some(byte);
-                return Poll::Ready(Ok(()));
-            }
-            buf.put_slice(&[byte]);
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 

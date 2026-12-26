@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
 
 /// Supertrait for any type-erasable asynchronous bidirectional byte stream.
 pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -12,14 +13,42 @@ impl<T> AsyncIo for T where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 /// Type-erased async stream passed across [`StreamTransport`](crate::StreamTransport),
 /// [`StreamUpgrade`](crate::StreamUpgrade), and [`StreamProtocol`](crate::StreamProtocol) boundaries.
 pub struct BoxedStream {
-    inner: Box<dyn AsyncIo>,
+    inner: Inner,
+}
+
+enum Inner {
+    /// Kept as it is, so protocols that relay plain TCP can use the socket directly.
+    Tcp(TcpStream),
+    Other(Box<dyn AsyncIo>),
 }
 
 impl BoxedStream {
     /// Wraps any `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream.
     pub fn new<IO: AsyncIo>(io: IO) -> Self {
         Self {
-            inner: Box::new(io),
+            inner: Inner::Other(Box::new(io)),
+        }
+    }
+
+    /// Wraps a plain TCP connection, which [`Self::into_tcp`] gives back.
+    pub fn from_tcp(stream: TcpStream) -> Self {
+        Self {
+            inner: Inner::Tcp(stream),
+        }
+    }
+
+    /// The TCP connection itself, if nothing is layered on top of it.
+    pub fn into_tcp(self) -> std::result::Result<TcpStream, Self> {
+        match self.inner {
+            Inner::Tcp(stream) => Ok(stream),
+            inner => Err(Self { inner }),
+        }
+    }
+
+    fn io(&mut self) -> Pin<&mut dyn AsyncIo> {
+        match &mut self.inner {
+            Inner::Tcp(stream) => Pin::new(stream),
+            Inner::Other(stream) => Pin::new(&mut **stream),
         }
     }
 
@@ -35,7 +64,7 @@ impl AsyncRead for BoxedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_read(cx, buf)
+        self.io().poll_read(cx, buf)
     }
 }
 
@@ -45,15 +74,15 @@ impl AsyncWrite for BoxedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.inner).poll_write(cx, buf)
+        self.io().poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_flush(cx)
+        self.io().poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
+        self.io().poll_shutdown(cx)
     }
 }
 

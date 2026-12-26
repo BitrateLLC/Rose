@@ -14,17 +14,17 @@ default = ["tls"]
 tls = ["rose-core/tls"]
 
 [dependencies]
-bytes = "1"
-http = "1"
-http-body = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http2", "server"] }
-hyper-util = { version = "0.1", features = ["http2", "tokio"] }
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rose-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-ed25519-dalek = "2"
-hyper = { version = "1", features = ["client", "http2"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek.workspace = true
+hyper = { workspace = true, features = ["client"] }
+x25519-dalek.workspace = true

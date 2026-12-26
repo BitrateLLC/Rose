@@ -53,7 +53,10 @@ async fn hysteria_v1_tcp_and_udp_relay_with_xplus_obfs() {
         alpn: vec!["hysteria".into()],
         server_names: vec!["localhost".into()],
     };
-    let cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), tls)
+    let cfg = ServerConfig::new(Endpoint::new("127.0.0.1", 0), tls);
+    // A default server must not slow clients down.
+    assert_eq!((cfg.send_bps, cfg.recv_bps), (0, 0));
+    let cfg = cfg
         .with_users(vec![HysteriaUser::new("alice", b"hy1-secret".to_vec())])
         .with_obfs("xplus-password");
     let server = HysteriaServer::new(cfg).unwrap();
@@ -198,4 +201,12 @@ async fn hysteria_v1_tcp_and_udp_relay_with_xplus_obfs() {
 
     conn.close(0u32.into(), b"done");
     srv_task.abort();
+}
+
+#[test]
+fn an_unset_rate_leaves_the_other_side_in_charge() {
+    assert_eq!(min_limited(0, 5_000), 5_000);
+    assert_eq!(min_limited(5_000, 0), 5_000);
+    assert_eq!(min_limited(3_000, 5_000), 3_000);
+    assert_eq!(min_limited(0, 0), 0);
 }

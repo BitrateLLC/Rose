@@ -164,10 +164,30 @@ async fn shadowtls_v3_auth_data_exchange_and_probe_fallback() {
         let mut hmac_sr = HmacSha1::new(b"hunter2");
         hmac_sr.update(&server_random);
         let sr_tag = [hs_app.payload[0], hs_app.payload[1], hs_app.payload[2], hs_app.payload[3]];
-        assert!(hmac_sr.verify_v3_frame(&sr_tag, &hs_app.payload[4..]));
+        hmac_sr.update(&hs_app.payload[4..]);
+        assert_eq!(hmac_sr.digest4(), sr_tag);
         let mut plain_hs = hs_app.payload[4..].to_vec();
         apply_xor_mask(&mut plain_hs, &v3_xor_key(b"hunter2", &server_random));
         assert_eq!(&plain_hs, b"fake-encrypted-cert-and-finished");
+
+        // A real server sends several encrypted records. The mock echoes the client's
+        // Finished as a second one, whose tag covers both payloads but not the first tag.
+        let finished = TlsRecord {
+            content_type: CONTENT_TYPE_APPLICATION_DATA,
+            version: [0x03, 0x03],
+            payload: b"tls13-client-finished".to_vec(),
+        };
+        write_tls_record(&mut client, &finished).await.unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < finished.encode().len() {
+            let rec = rb.read_record(&mut client).await.unwrap();
+            hmac_sr.update(&rec.payload[4..]);
+            assert_eq!(hmac_sr.digest4(), rec.payload[..4]);
+            let mut plain = rec.payload[4..].to_vec();
+            apply_xor_mask(&mut plain, &v3_xor_key(b"hunter2", &server_random));
+            echoed.extend_from_slice(&TlsRecord { payload: plain, ..rec }.encode());
+        }
+        assert_eq!(echoed, finished.encode());
 
         let mut hmac_c = HmacSha1::new(b"hunter2");
         hmac_c.update(&server_random);

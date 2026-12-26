@@ -167,3 +167,42 @@ async fn socks5_udp_associate_and_socks4a_connect() {
         h.await.unwrap().unwrap();
     }
 }
+
+/// Long enough for the relay to change from copying to splicing on both directions.
+#[tokio::test]
+async fn long_transfers_arrive_unchanged_in_both_directions() {
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = echo_listener.accept().await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+    });
+
+    let server = SocksServer::new(ServerConfig::new(Endpoint::new("127.0.0.1", 0))).unwrap();
+    let (client, peer) = spawn_tcp_pair().await;
+    let relay = tokio::spawn(async move { server.serve_connection(peer).await });
+    let (mut reader, mut writer) = client.into_split();
+    writer.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    reader.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+
+    // The payload starts right behind the request, before the reply.
+    let mut request = vec![5, 1, 0];
+    encode_socks5_destination(&Destination::from(echo_addr), &mut request).unwrap();
+    let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    request.extend_from_slice(&payload);
+    let send = tokio::spawn(async move {
+        writer.write_all(&request).await.unwrap();
+        writer.shutdown().await.unwrap();
+    });
+    let mut reply = [0u8; 10];
+    reader.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..3], &[5, 0, 0]);
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).await.unwrap();
+    assert!(received == payload);
+    send.await.unwrap();
+    relay.await.unwrap().unwrap();
+}

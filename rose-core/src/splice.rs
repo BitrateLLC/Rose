@@ -16,13 +16,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use tokio::io::Interest;
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Bytes moved into a pipe per `splice(2)` call; the kernel caps it at the pipe capacity
-/// (64 KiB by default).
-const SPLICE_CHUNK: usize = 1 << 16;
+/// (64 KiB unless it could be raised).
+const SPLICE_CHUNK: usize = 1 << 18;
+/// The same while a rate limit is in effect, so that it lets data through in small steps.
+const LIMITED_SPLICE_CHUNK: usize = 1 << 16;
 
 static SPLICED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -79,6 +81,49 @@ impl SpliceSink for OwnedWriteHalf {
     }
 }
 
+/// A stream half that is never a raw socket, for code that takes either kind.
+pub struct Unspliced<T>(pub T);
+
+impl<T> SpliceSource for Unspliced<T> {
+    fn splice_source(&self) -> Option<SpliceEnd<'_>> {
+        None
+    }
+}
+
+impl<T> SpliceSink for Unspliced<T> {
+    fn splice_sink(&self) -> Option<SpliceEnd<'_>> {
+        None
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Unspliced<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Unspliced<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 /// Finds the raw sockets of one relay direction, if both of its ends are raw right now.
 pub(crate) type SpliceProbe<R, W> =
     for<'x> fn(&'x R, &'x W) -> Option<(SpliceEnd<'x>, SpliceEnd<'x>)>;
@@ -106,6 +151,8 @@ pub(crate) struct SpliceState {
     in_pipe: usize,
     moved: u64,
     eof: bool,
+    /// A traffic meter has asked for a delay on this transfer.
+    limited: bool,
     read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -117,6 +164,7 @@ impl SpliceState {
             in_pipe: 0,
             moved: 0,
             eof: false,
+            limited: false,
             read_sleep: None,
             write_sleep: None,
         })
@@ -165,6 +213,7 @@ impl SpliceState {
                             guard.hook.on_uplink(n as u64);
                             let delay = guard.hook.reserve_uplink(n);
                             if !delay.is_zero() {
+                                self.limited = true;
                                 self.write_sleep = Some(Box::pin(tokio::time::sleep(delay)));
                             }
                         }
@@ -187,8 +236,9 @@ impl SpliceState {
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok(())) => {}
             }
+            let chunk = if self.limited { LIMITED_SPLICE_CHUNK } else { SPLICE_CHUNK };
             let res = src.stream.try_io(Interest::READABLE, || {
-                sys::splice_in(src.stream, &self.pipe, SPLICE_CHUNK)
+                sys::splice_in(src.stream, &self.pipe, chunk)
             });
             match res {
                 Ok(0) => self.eof = true,
@@ -200,6 +250,7 @@ impl SpliceState {
                         guard.hook.on_downlink(n as u64);
                         let delay = guard.hook.reserve_downlink(n);
                         if !delay.is_zero() {
+                            self.limited = true;
                             self.read_sleep = Some(Box::pin(tokio::time::sleep(delay)));
                         }
                     }
@@ -257,12 +308,22 @@ mod sys {
                 return Err(io::Error::last_os_error());
             }
             // SAFETY: `pipe2` succeeded, so both descriptors are open and owned by us.
-            unsafe {
-                Ok(Self {
+            let pipe = unsafe {
+                Self {
                     read: OwnedFd::from_raw_fd(fds[0]),
                     write: OwnedFd::from_raw_fd(fds[1]),
-                })
+                }
+            };
+            // Best effort: an unprivileged user may only have so much pipe capacity in total.
+            // SAFETY: plain `fcntl` on a descriptor we own.
+            unsafe {
+                libc::fcntl(
+                    pipe.write.as_raw_fd(),
+                    libc::F_SETPIPE_SZ,
+                    super::SPLICE_CHUNK as libc::c_int,
+                );
             }
+            Ok(pipe)
         }
     }
 

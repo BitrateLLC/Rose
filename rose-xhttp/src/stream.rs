@@ -141,8 +141,7 @@ impl AsyncWrite for XhttpWriteHalf {
 /// drop cleanup hook so session state is released immediately on disconnect.
 pub(crate) struct DuplexBody {
     reader: DuplexStream,
-    /// Reusable read buffer: only the bytes handed out are re-zeroed, and polls that
-    /// return `Pending` allocate nothing.
+    /// Reusable read buffer while data keeps coming: only the bytes handed out are re-zeroed.
     buf: BytesMut,
     on_drop: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
@@ -190,7 +189,12 @@ impl Body for DuplexBody {
         }
         let mut read_buf = ReadBuf::new(&mut this.buf[..STREAM_BODY_CHUNK_SIZE]);
         match Pin::new(&mut this.reader).poll_read(cx, &mut read_buf) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                // Sessions outlive the connection they carry by a while; an idle one must
+                // not hold on to a full chunk.
+                this.buf = BytesMut::new();
+                Poll::Pending
+            }
             Poll::Ready(Ok(())) => {
                 let n = read_buf.filled().len();
                 if n == 0 {

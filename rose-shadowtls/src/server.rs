@@ -896,7 +896,10 @@ impl ShadowTlsServer {
                                 // ciphertext across records!). rec.payload.len() <= 16640, so +4 <= 16644 <= u16::MAX.
                                 let mut masked = rec.payload;
                                 apply_xor_mask(&mut masked, &xor_key);
-                                let tag = hmac_sr.sign_v3_frame(&masked);
+                                // Unlike data frames, these tags chain the payloads only, not
+                                // the tags before them.
+                                hmac_sr.update(&masked);
+                                let tag = hmac_sr.digest4();
                                 let mut wrapped = Vec::with_capacity(4 + masked.len());
                                 wrapped.extend_from_slice(&tag);
                                 wrapped.extend_from_slice(&masked);

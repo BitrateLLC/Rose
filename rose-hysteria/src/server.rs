@@ -5,7 +5,7 @@ use crate::protocol::{
 use crate::udp::{UdpDropCounters, UdpDropStats, UdpManager};
 use crate::{Dialer, Endpoint, Error, Result, SessionContext, TlsConfig, XPlusObfs, XPlusUdpSocket};
 use rose_core::quic::{
-    self, quinn, BrutalControllerFactory, BrutalHandle, CongestionControl,
+    self, quinn, BrutalControllerFactory, BrutalHandle, CongestionControl, RelaySend,
 };
 use rose_core::{
     configure_std_udp_socket, configure_udp_socket, with_optional_timeout, DefaultDialer,
@@ -26,7 +26,6 @@ mod tests;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_BPS: u64 = 100 * 1024 * 1024 / 8; // 100 Mbps
 
 /// A configured Hysteria v1 user (auth string / payload).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,9 +54,11 @@ pub struct ServerConfig {
     pub allow_anonymous: bool,
     /// Optional XPlus UDP obfuscation password.
     pub obfs: Option<String>,
-    /// Advertised maximum upload speed (bytes/sec, server -> client).
+    /// Maximum send rate per client (bytes/sec, server -> client). `0`, the default, means no
+    /// limit: the rate the client asks for is used.
     pub send_bps: u64,
-    /// Advertised maximum download speed (bytes/sec, client -> server).
+    /// Maximum receive rate per client (bytes/sec, client -> server). `0`, the default, means
+    /// no limit.
     pub recv_bps: u64,
     /// Optional custom async dialer / destination policy hook.
     pub dialer: Option<Arc<dyn Dialer>>,
@@ -76,8 +77,8 @@ impl ServerConfig {
             users: Vec::new(),
             allow_anonymous: false,
             obfs: None,
-            send_bps: DEFAULT_BPS,
-            recv_bps: DEFAULT_BPS,
+            send_bps: 0,
+            recv_bps: 0,
             dialer: None,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             connect_timeout: None,
@@ -95,6 +96,25 @@ impl ServerConfig {
     pub fn with_obfs(mut self, obfs: impl Into<String>) -> Self {
         self.obfs = Some(obfs.into());
         self
+    }
+
+    pub fn with_send_bps(mut self, send_bps: u64) -> Self {
+        self.send_bps = send_bps;
+        self
+    }
+
+    pub fn with_recv_bps(mut self, recv_bps: u64) -> Self {
+        self.recv_bps = recv_bps;
+        self
+    }
+}
+
+/// Like the official server, `0` on either side means "no limit": take the client's rate,
+/// capped by ours only when ours is configured.
+fn min_limited(a: u64, b: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
     }
 }
 
@@ -356,12 +376,6 @@ async fn handle_connection(
         return Err(Error::AuthenticationFailed);
     };
 
-    // Like the official server, `0` on either side means "no limit": take the client's
-    // rate, capped by ours only when ours is configured.
-    let min_limited = |a: u64, b: u64| match (a, b) {
-        (0, x) | (x, 0) => x,
-        (x, y) => x.min(y),
-    };
     let negotiated_send = min_limited(state.send_bps, hello.recv_bps);
     let negotiated_recv = min_limited(state.recv_bps, hello.send_bps);
 
@@ -556,17 +570,16 @@ async fn handle_stream(
             }
         }
     };
+    let mut send = RelaySend::new(send);
     let u2c = async {
         let mut buf = [0u8; 16 * 1024];
         loop {
             let n = up_r.read(&mut buf).await?;
             if n == 0 {
-                let _ = send.finish();
+                let _ = send.shutdown().await;
                 return Ok::<(), io::Error>(());
             }
-            send.write_all(&buf[..n])
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            send.write_all(&buf[..n]).await?;
         }
     };
     let _ = tokio::try_join!(c2u, u2c);

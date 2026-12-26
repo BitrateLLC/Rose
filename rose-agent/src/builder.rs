@@ -212,6 +212,16 @@ pub fn build_node(spec: &NodeSpec, base_dialer: Arc<dyn Dialer>) -> Result<Built
             if let Some(obfs) = opt_str(obj, "obfs", &path)? {
                 cfg = cfg.with_obfs(obfs);
             }
+            if let Some(bps) = opt_u64(obj, "send_bps", &path)? {
+                cfg = cfg.with_send_bps(bps);
+            } else if let Some(up_mbps) = opt_u64(obj, "up_mbps", &path)? {
+                cfg = cfg.with_send_bps(up_mbps.saturating_mul(125_000));
+            }
+            if let Some(bps) = opt_u64(obj, "recv_bps", &path)? {
+                cfg = cfg.with_recv_bps(bps);
+            } else if let Some(down_mbps) = opt_u64(obj, "down_mbps", &path)? {
+                cfg = cfg.with_recv_bps(down_mbps.saturating_mul(125_000));
+            }
             cfg.dialer = Some(dialer);
             if let Some(mc) = max_connections {
                 cfg.max_connections = Some(mc);

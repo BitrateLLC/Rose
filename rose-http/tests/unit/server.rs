@@ -152,3 +152,36 @@ async fn https_proxy_connect_over_tls13() {
     assert_eq!(out, b"https:secure-connect");
     echo.await.unwrap();
 }
+
+/// Long enough for the relay to change from copying to splicing on both directions.
+#[tokio::test]
+async fn long_connect_transfers_arrive_unchanged_in_both_directions() {
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = echo_listener.accept().await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+    });
+
+    let server = HttpProxyServer::new(ServerConfig::new(Endpoint::new("127.0.0.1", 0))).unwrap();
+    let (client, peer) = spawn_tcp_pair().await;
+    tokio::spawn(async move { server.serve_connection(peer).await });
+    let (mut reader, mut writer) = client.into_split();
+
+    // The payload starts right behind the request, so the HTTP parser reads some of it.
+    let mut request =
+        format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n").into_bytes();
+    let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    request.extend_from_slice(&payload);
+    let send = tokio::spawn(async move {
+        writer.write_all(&request).await.unwrap();
+        writer.shutdown().await.unwrap();
+    });
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).await.unwrap();
+    let body = received.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(received.starts_with(b"HTTP/1.1 200"));
+    assert!(received[body..] == payload);
+    send.await.unwrap();
+}

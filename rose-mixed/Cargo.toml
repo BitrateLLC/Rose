@@ -13,11 +13,11 @@ default = ["tls"]
 tls = ["rose-core/tls"]
 
 [dependencies]
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-rose-http = { version = "0.1.0", path = "../rose-http", default-features = false }
-rose-socks = { version = "0.1.0", path = "../rose-socks", default-features = false }
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+rose-core.workspace = true
+rose-http.workspace = true
+rose-socks.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

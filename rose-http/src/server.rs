@@ -6,9 +6,10 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyper::upgrade::Upgraded;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use rose_core::{with_optional_timeout, DefaultDialer};
+use rose_core::{with_optional_timeout, DefaultDialer, FirstRequestDeadlineIo, MeteredTcpStream};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
@@ -16,7 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -329,7 +330,7 @@ impl HttpProxyServer {
             .keep_alive_timeout(Duration::from_secs(10));
 
         let wrapped =
-            rose_core::FirstRequestDeadlineIo::new(io, initial_handshake_timeout, first_request_seen);
+            FirstRequestDeadlineIo::new(io, initial_handshake_timeout, first_request_seen);
         builder
             .serve_connection_with_upgrades(TokioIo::new(wrapped), service)
             .await
@@ -378,13 +379,7 @@ async fn handle_request(
         tokio::spawn(async move {
             let _hold_permit = permit;
             if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                let io = TokioIo::new(upgraded);
-                let _ = rose_core::relay_bidirectional_with_timeouts(
-                    io,
-                    target,
-                    rose_core::RelayTimeouts::default(),
-                )
-                .await;
+                let _ = relay_tunnel(upgraded, target).await;
             }
         });
         return plain_response(StatusCode::OK, "");
@@ -438,6 +433,34 @@ async fn handle_request(
             resp.map(|b| b.boxed())
         }
         Err(_) => plain_response(StatusCode::BAD_GATEWAY, "upstream request failed"),
+    }
+}
+
+/// Relays an accepted `CONNECT` tunnel. HTTP/1.1 over plain TCP gives the socket itself back,
+/// so bulk data need not be copied through user space; an HTTP/2 stream or a TLS connection is
+/// relayed as an ordinary stream.
+async fn relay_tunnel(upgraded: Upgraded, mut target: MeteredTcpStream) -> io::Result<()> {
+    let timeouts = rose_core::RelayTimeouts::default();
+    match auto::upgrade::downcast::<TokioIo<FirstRequestDeadlineIo<TcpStream>>>(upgraded) {
+        Ok(parts) => {
+            // What the client sent right behind its request is already read.
+            target.write_all(&parts.read_buf).await?;
+            let client = parts.io.into_inner().into_inner();
+            let (client_read, client_write) = client.into_split();
+            let (target_read, target_write) = target.into_split();
+            rose_core::relay_tcp_with_splice(
+                client_read,
+                client_write,
+                target_read,
+                target_write,
+                timeouts,
+            )
+            .await
+        }
+        Err(upgraded) => {
+            rose_core::relay_bidirectional_with_timeouts(TokioIo::new(upgraded), target, timeouts)
+                .await
+        }
     }
 }
 

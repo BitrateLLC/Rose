@@ -9,12 +9,12 @@ keywords = ["proxy", "obfs", "simple-obfs", "shadowsocks", "tokio"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-base64ct = { version = "1", features = ["alloc"] }
-bytes = "1"
-getrandom = "0.4"
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+base64ct.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+rose-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

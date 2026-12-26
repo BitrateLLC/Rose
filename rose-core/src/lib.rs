@@ -7,6 +7,10 @@
 //! helpers.
 
 pub mod address;
+#[cfg(feature = "aes-gcm")]
+pub mod aes_gcm;
+#[cfg(feature = "chacha20poly1305")]
+pub mod chacha20poly1305;
 pub mod dns;
 pub mod drain;
 pub mod error;
@@ -43,7 +47,7 @@ pub use proxy_protocol::{
 #[cfg(feature = "tls")]
 pub use reality::{parse_short_id, RealityConfig};
 pub use replay::GenerationalReplayFilter;
-pub use splice::{spliced_bytes_total, SpliceEnd, SpliceSink, SpliceSource};
+pub use splice::{spliced_bytes_total, SpliceEnd, SpliceSink, SpliceSource, Unspliced};
 pub use tcp::{
     configure_tcp_stream, connect_first, connect_tcp_host, relay_bidirectional_with_timeouts,
     relay_tcp_with_splice,

@@ -13,13 +13,12 @@ default = ["tls"]
 tls = ["rose-core/tls"]
 
 [dependencies]
-aes-gcm = "0.10"
-bytes = "1"
-getrandom = "0.4"
-rose-core = { version = "0.1.0", path = "../rose-core", default-features = false }
-sha2 = "0.10"
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+bytes.workspace = true
+getrandom.workspace = true
+rose-core = { workspace = true, features = ["aes-gcm"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

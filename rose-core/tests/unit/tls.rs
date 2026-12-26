@@ -433,3 +433,43 @@ fn malformed_mlkem_key_share_is_rejected() {
     let parsed = parse_client_hello_handshake(ch, Vec::new()).unwrap();
     assert!(negotiate_key_share(&parsed, None).is_err());
 }
+
+/// A bulk write is sealed as several full records in one go; the peer must read back exactly
+/// what was written, whatever the write sizes were.
+#[tokio::test]
+async fn large_writes_split_into_full_records_and_read_back() {
+    for suite in [
+        CipherSuite::Aes128GcmSha256,
+        CipherSuite::Aes256GcmSha384,
+        CipherSuite::ChaCha20Poly1305Sha256,
+    ] {
+        let secret = vec![7u8; suite.hash_alg().len()];
+        let flag = || Arc::new(AtomicBool::new(false));
+        let mut writer =
+            TlsWriter::new(Vec::new(), TrafficCipher::new(suite, secret.clone()), flag(), flag());
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 31 >> 3) as u8).collect();
+
+        assert_eq!(writer.write(&data).await.unwrap(), MAX_PLAINTEXT_PER_WRITE);
+        let mut offset = MAX_PLAINTEXT_PER_WRITE;
+        for len in [1, 16_384, 16_385, 32_769, 70_000] {
+            writer.write_all(&data[offset..offset + len]).await.unwrap();
+            offset += len;
+        }
+
+        let wire = std::mem::take(&mut writer.inner);
+        let record_len = 5 + MAX_PLAINTEXT_RECORD + 17;
+        let lens = [record_len, record_len, 5 + 1 + 17];
+        let mut pos = 0;
+        for len in lens {
+            let body = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+            assert_eq!(5 + body, len, "{suite:?}");
+            pos += len;
+        }
+
+        let mut reader =
+            TlsReader::new(wire.as_slice(), TrafficCipher::new(suite, secret), flag(), flag());
+        let mut back = Vec::new();
+        reader.read_to_end(&mut back).await.unwrap();
+        assert!(back == data[..offset], "{suite:?}");
+    }
+}

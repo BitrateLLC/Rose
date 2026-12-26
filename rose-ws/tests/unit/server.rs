@@ -239,3 +239,20 @@ async fn early_data_in_the_path_is_opt_in() {
     assert!(status.starts_with("HTTP/1.1 101"), "{status}");
     assert_eq!(early, b"early!");
 }
+
+#[test]
+fn unmasking_matches_the_rfc_for_every_offset_and_length() {
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let masked: Vec<u8> = (0..40u8).map(|b| b.wrapping_mul(13)).collect();
+    for offset in 0..9 {
+        for len in 0..masked.len() {
+            let mut data = masked[..len].to_vec();
+            crate::stream::unmask(&mut data, mask, offset);
+            // RFC 6455 section 5.3: octet i is XORed with mask octet i modulo 4.
+            let expected: Vec<u8> = (0..len)
+                .map(|i| masked[i] ^ mask[(offset + i) % 4])
+                .collect();
+            assert_eq!(data, expected, "offset {offset}, length {len}");
+        }
+    }
+}

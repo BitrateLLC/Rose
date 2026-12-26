@@ -1,4 +1,5 @@
 use rose_core::quic::quinn::{RecvStream, SendStream};
+use rose_core::quic::RelaySend;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -17,14 +18,16 @@ pub struct QuicReader {
 }
 
 pub struct QuicWriter {
-    inner: SendStream,
+    inner: RelaySend,
 }
 
 impl QuicStream {
     pub(crate) fn new(send: SendStream, recv: RecvStream, peer: SocketAddr) -> Self {
         Self {
             reader: QuicReader { inner: recv },
-            writer: QuicWriter { inner: send },
+            writer: QuicWriter {
+                inner: RelaySend::new(send),
+            },
             peer,
         }
     }
@@ -54,16 +57,15 @@ impl AsyncWrite for QuicWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // Call the AsyncWrite trait method explicitly so io::ErrorKind is preserved.
-        <SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.inner), cx, buf)
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        <SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.inner), cx)
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        <SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.inner), cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

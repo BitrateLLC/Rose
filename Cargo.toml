@@ -1,0 +1,87 @@
+[workspace]
+resolver = "3"
+members = ["rose-*"]
+
+# Every dependency's version is set here. A crate refers to it with `name.workspace = true` and
+# lists only the extra features it needs itself.
+[workspace.dependencies]
+rose-agent = { version = "0.1.0", path = "rose-agent" }
+rose-anytls = { version = "0.1.0", path = "rose-anytls" }
+rose-bud = { version = "0.1.0", path = "rose-bud" }
+rose-core = { version = "0.1.0", path = "rose-core", default-features = false }
+rose-dokodemo = { version = "0.1.0", path = "rose-dokodemo" }
+rose-grpc = { version = "0.1.0", path = "rose-grpc" }
+rose-h2 = { version = "0.1.0", path = "rose-h2" }
+rose-http = { version = "0.1.0", path = "rose-http", default-features = false }
+rose-httpupgrade = { version = "0.1.0", path = "rose-httpupgrade" }
+rose-hysteria = { version = "0.1.0", path = "rose-hysteria" }
+rose-hysteria2 = { version = "0.1.0", path = "rose-hysteria2" }
+rose-masque = { version = "0.1.0", path = "rose-masque" }
+rose-mixed = { version = "0.1.0", path = "rose-mixed" }
+rose-mkcp = { version = "0.1.0", path = "rose-mkcp" }
+rose-naive = { version = "0.1.0", path = "rose-naive" }
+rose-obfs = { version = "0.1.0", path = "rose-obfs" }
+rose-quic = { version = "0.1.0", path = "rose-quic" }
+rose-runtime = { version = "0.1.0", path = "rose-runtime" }
+rose-shadowsocks = { version = "0.1.0", path = "rose-shadowsocks" }
+rose-shadowtls = { version = "0.1.0", path = "rose-shadowtls" }
+rose-snell = { version = "0.1.0", path = "rose-snell" }
+rose-socks = { version = "0.1.0", path = "rose-socks", default-features = false }
+rose-trojan = { version = "0.1.0", path = "rose-trojan" }
+rose-tuic = { version = "0.1.0", path = "rose-tuic" }
+rose-vless = { version = "0.1.0", path = "rose-vless" }
+rose-vmess = { version = "0.1.0", path = "rose-vmess" }
+rose-wireguard = { version = "0.1.0", path = "rose-wireguard" }
+rose-ws = { version = "0.1.0", path = "rose-ws" }
+rose-xhttp = { version = "0.1.0", path = "rose-xhttp" }
+
+aead = { version = "0.5", features = ["alloc"] }
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+argon2 = "0.5"
+base64ct = { version = "1", features = ["alloc"] }
+blake2 = "0.10"
+bytes = "1"
+chacha20 = { version = "0.10", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+ctr = "0.10"
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
+futures-core = "0.3"
+getrandom = "0.4"
+graviola = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["http2", "tokio"] }
+libc = "0.2"
+ml-kem = { version = "0.3", default-features = false, features = ["zeroize"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+quinn-proto = { version = "0.11", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-pki-types = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+socket2 = "0.6"
+subtle = "2"
+thiserror = "2"
+tokio = "1.44"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1"
+
+# rose-bud is on the newer releases above; the other crates still need these.
+aes_08 = { package = "aes", version = "0.8" }
+chacha20_09 = { package = "chacha20", version = "0.9" }
+chacha20poly1305_010 = { package = "chacha20poly1305", version = "0.10" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

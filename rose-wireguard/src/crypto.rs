@@ -1,7 +1,7 @@
 use blake2::digest::{FixedOutput, Mac as DigestMac, Update};
 use blake2::{Blake2s256, Blake2sMac, Digest};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
+use rose_core::chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use rose_core::chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;

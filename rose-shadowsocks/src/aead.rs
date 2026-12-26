@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub(crate) const MAX_CHUNK_PAYLOAD: usize = 0x3fff;
+/// Most plaintext framed by one `poll_write`.
+const MAX_WRITE: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ClassicAeadUser {
@@ -341,25 +343,24 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
         }
         this.ensure_initialized()?;
 
-        let chunk = &buf[..buf.len().min(MAX_CHUNK_PAYLOAD)];
+        // Several chunks go out in one write.
+        let accepted = buf.len().min(MAX_WRITE);
         let cipher = this.cipher.as_ref().expect("initialized");
+        for chunk in buf[..accepted].chunks(MAX_CHUNK_PAYLOAD) {
+            let len = (chunk.len() as u16).to_be_bytes();
+            cipher
+                .seal_into(&this.nonce, &len, &mut this.pending)
+                .map_err(|_| io::Error::other("AEAD length encrypt failed"))?;
+            increment_nonce_le(&mut this.nonce);
 
-        let mut len_buf = (chunk.len() as u16).to_be_bytes().to_vec();
-        cipher
-            .encrypt_in_place(&this.nonce, &mut len_buf)
-            .map_err(|_| io::Error::other("AEAD length encrypt failed"))?;
-        increment_nonce_le(&mut this.nonce);
+            cipher
+                .seal_into(&this.nonce, chunk, &mut this.pending)
+                .map_err(|_| io::Error::other("AEAD payload encrypt failed"))?;
+            increment_nonce_le(&mut this.nonce);
+        }
 
-        let mut body_buf = chunk.to_vec();
-        cipher
-            .encrypt_in_place(&this.nonce, &mut body_buf)
-            .map_err(|_| io::Error::other("AEAD payload encrypt failed"))?;
-        increment_nonce_le(&mut this.nonce);
-
-        this.pending.extend_from_slice(&len_buf);
-        this.pending.extend_from_slice(&body_buf);
         let _ = this.poll_drain_pending(cx)?;
-        Poll::Ready(Ok(chunk.len()))
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -478,3 +479,7 @@ pub(crate) fn encode_udp_packet(
     out.extend_from_slice(&plain);
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/aead.rs"]
+mod tests;

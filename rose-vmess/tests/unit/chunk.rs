@@ -7,7 +7,8 @@ async fn roundtrips_all_security_and_option_combinations() {
     let iv = [0x34u8; 16];
     let resp_hdr = [0xab; 38];
 
-    let payload: Vec<u8> = (0..18_000).map(|i| (i % 251) as u8).collect();
+    // Long enough to need several writes of several chunks each.
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
     let cases = [
         (Security::Aes128Gcm, OPTION_CHUNK_STREAM),
         (

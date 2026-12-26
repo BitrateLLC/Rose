@@ -3,15 +3,15 @@
 
 use crate::tls::{ServerSigningKey, TlsConfig};
 use crate::{Error, Result};
-use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
-use aes::{Aes128, Aes256};
-use aes_gcm::aead::AeadInPlace;
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce};
+use aes_08::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
+use aes_08::{Aes128, Aes256};
+use crate::aes_gcm::aead::AeadInPlace;
+use crate::aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce};
 use bytes::BytesMut;
-use chacha20::ChaChaCore;
-use chacha20::cipher::consts::U10;
-use chacha20::cipher::{Block as CipherBlock, KeyIvInit, StreamCipherCore, StreamCipherSeekCore};
-use chacha20poly1305::ChaCha20Poly1305;
+use chacha20_09::ChaChaCore;
+use chacha20_09::cipher::consts::U10;
+use chacha20_09::cipher::{Block as CipherBlock, KeyIvInit, StreamCipherCore, StreamCipherSeekCore};
+use crate::chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::Signer as EdSigner;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -50,9 +50,13 @@ use rustls::{
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::any::Any;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
+use tokio::io::AsyncWrite;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 pub use quinn;
@@ -385,6 +389,63 @@ impl quinn::congestion::Controller for BrutalController {
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
+    }
+}
+
+/// The send half of a relayed stream: a write fails as soon as the peer cancels the stream.
+///
+/// `quinn` checks the connection's flow control before it checks for `STOP_SENDING`, so a
+/// write to a cancelled stream keeps waiting for as long as the connection's window is used
+/// up. When the cancelled streams themselves hold that window, nobody resets them and every
+/// other stream of the connection stands still with them.
+pub struct RelaySend {
+    inner: quinn::SendStream,
+    /// Resolves when the peer cancels the stream; made when a write first has to wait.
+    cancelled: Option<Pin<Box<dyn Future<Output = io::Error> + Send + Sync>>>,
+}
+
+impl RelaySend {
+    pub fn new(inner: quinn::SendStream) -> Self {
+        Self {
+            inner,
+            cancelled: None,
+        }
+    }
+}
+
+impl AsyncWrite for RelaySend {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        // The trait method keeps the `io::ErrorKind`; quinn has an inherent one of this name.
+        if let Poll::Ready(result) = AsyncWrite::poll_write(Pin::new(&mut this.inner), cx, buf) {
+            return Poll::Ready(result);
+        }
+        let inner = &this.inner;
+        let cancelled = this.cancelled.get_or_insert_with(|| {
+            let stopped = inner.stopped();
+            Box::pin(async move {
+                match stopped.await {
+                    Ok(Some(code)) => quinn::WriteError::Stopped(code).into(),
+                    Ok(None) => io::ErrorKind::BrokenPipe.into(),
+                    Err(error) => error.into(),
+                }
+            })
+        });
+        let error = ready!(cancelled.as_mut().poll(cx));
+        this.cancelled = None;
+        Poll::Ready(Err(error))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
     }
 }
 
@@ -903,7 +964,7 @@ impl QuinnSession for PureTlsSession {
                 GcmNonce::from_slice(&RETRY_INTEGRITY_NONCE_V1),
                 aad,
                 &mut empty,
-                aes_gcm::Tag::from_slice(tag),
+                crate::aes_gcm::Tag::from_slice(tag),
             )
             .is_ok()
     }
@@ -1074,7 +1135,7 @@ impl QuinnAeadKey for PureTokenAead {
         let (ct, tag_bytes) = data.split_at_mut(ct_len);
         let nonce = GcmNonce::from_slice(&[0u8; 12]);
         self.0
-            .decrypt_in_place_detached(nonce, additional_data, ct, aes_gcm::Tag::from_slice(tag_bytes))
+            .decrypt_in_place_detached(nonce, additional_data, ct, crate::aes_gcm::Tag::from_slice(tag_bytes))
             .map_err(|_| CryptoError)?;
         Ok(&mut data[..ct_len])
     }
@@ -2084,7 +2145,7 @@ impl MessageEncrypter for PureTls13RecordCrypto {
                 let nonce = RustlsNonce::new(iv, seq);
                 let tag = cipher
                     .encrypt_in_place_detached(
-                        chacha20poly1305::Nonce::from_slice(&nonce.0),
+                        crate::chacha20poly1305::Nonce::from_slice(&nonce.0),
                         &aad,
                         payload.as_mut(),
                     )
@@ -2126,7 +2187,7 @@ impl MessageDecrypter for PureTls13RecordCrypto {
                         GcmNonce::from_slice(&nonce.0),
                         &aad,
                         ct,
-                        aes_gcm::Tag::from_slice(tag_bytes),
+                        crate::aes_gcm::Tag::from_slice(tag_bytes),
                     )
                     .map_err(|_| RustlsError::DecryptError)?;
             }
@@ -2137,7 +2198,7 @@ impl MessageDecrypter for PureTls13RecordCrypto {
                         GcmNonce::from_slice(&nonce.0),
                         &aad,
                         ct,
-                        aes_gcm::Tag::from_slice(tag_bytes),
+                        crate::aes_gcm::Tag::from_slice(tag_bytes),
                     )
                     .map_err(|_| RustlsError::DecryptError)?;
             }
@@ -2145,10 +2206,10 @@ impl MessageDecrypter for PureTls13RecordCrypto {
                 let nonce = RustlsNonce::new(iv, seq);
                 cipher
                     .decrypt_in_place_detached(
-                        chacha20poly1305::Nonce::from_slice(&nonce.0),
+                        crate::chacha20poly1305::Nonce::from_slice(&nonce.0),
                         &aad,
                         ct,
-                        chacha20poly1305::Tag::from_slice(tag_bytes),
+                        crate::chacha20poly1305::Tag::from_slice(tag_bytes),
                     )
                     .map_err(|_| RustlsError::DecryptError)?;
             }
@@ -2246,7 +2307,7 @@ impl RustlsPacketKey for PureQuicPacketKey {
                 let nonce = RustlsNonce::new(iv, packet_number);
                 let tag = cipher
                     .encrypt_in_place_detached(
-                        chacha20poly1305::Nonce::from_slice(&nonce.0),
+                        crate::chacha20poly1305::Nonce::from_slice(&nonce.0),
                         header,
                         payload,
                     )
@@ -2275,7 +2336,7 @@ impl RustlsPacketKey for PureQuicPacketKey {
                         GcmNonce::from_slice(&nonce.0),
                         header,
                         ct,
-                        aes_gcm::Tag::from_slice(tag_bytes),
+                        crate::aes_gcm::Tag::from_slice(tag_bytes),
                     )
                     .map_err(|_| RustlsError::DecryptError)?;
             }
@@ -2286,7 +2347,7 @@ impl RustlsPacketKey for PureQuicPacketKey {
                         GcmNonce::from_slice(&nonce.0),
                         header,
                         ct,
-                        aes_gcm::Tag::from_slice(tag_bytes),
+                        crate::aes_gcm::Tag::from_slice(tag_bytes),
                     )
                     .map_err(|_| RustlsError::DecryptError)?;
             }
@@ -2294,10 +2355,10 @@ impl RustlsPacketKey for PureQuicPacketKey {
                 let nonce = RustlsNonce::new(iv, packet_number);
                 cipher
                     .decrypt_in_place_detached(
-                        chacha20poly1305::Nonce::from_slice(&nonce.0),
+                        crate::chacha20poly1305::Nonce::from_slice(&nonce.0),
                         header,
                         ct,
-                        chacha20poly1305::Tag::from_slice(tag_bytes),
+                        crate::chacha20poly1305::Tag::from_slice(tag_bytes),
                     )
                     .map_err(|_| RustlsError::DecryptError)?;
             }
@@ -2341,12 +2402,12 @@ impl PureHeaderKey {
         let mut mask = [0u8; 5];
         match self {
             Self::Aes128(cipher) => {
-                let mut block = aes::Block::clone_from_slice(sample);
+                let mut block = aes_08::Block::clone_from_slice(sample);
                 cipher.encrypt_block(&mut block);
                 mask.copy_from_slice(&block[..5]);
             }
             Self::Aes256(cipher) => {
-                let mut block = aes::Block::clone_from_slice(sample);
+                let mut block = aes_08::Block::clone_from_slice(sample);
                 cipher.encrypt_block(&mut block);
                 mask.copy_from_slice(&block[..5]);
             }
@@ -2754,6 +2815,60 @@ mod tests {
             .decrypt_in_place(&sample, &mut first, &mut pn)
             .unwrap();
         assert_eq!((first, pn), (0x42, [0x00, 0xbf, 0xf4]));
+    }
+
+    /// A cancelled stream must not wait for a window that other streams hold.
+    #[tokio::test]
+    async fn relay_send_notices_a_cancelled_stream_while_the_connection_window_is_full() {
+        use tokio::io::AsyncWriteExt;
+
+        let endpoint = |server| {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let runtime = quinn::default_runtime().unwrap();
+            quinn::Endpoint::new(build_endpoint_config(), server, socket, runtime).unwrap()
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let tls = TlsConfig {
+            certificate_chain: vec![crate::tls::build_test_ed25519_cert(&key)],
+            signing_key: ServerSigningKey::Ed25519(key),
+            alpn: vec!["h3".into()],
+            server_names: Vec::new(),
+        };
+        let transport = quinn::TransportConfig::default();
+        let server =
+            endpoint(Some(build_server_config(&tls, Some(&["h3"]), transport).unwrap()));
+        let mut transport = quinn::TransportConfig::default();
+        transport.receive_window(quinn::VarInt::from_u32(64 * 1024));
+        let mut client = endpoint(None);
+        client.set_default_client_config(
+            build_insecure_client_config_for_test(&["h3"], transport).unwrap(),
+        );
+        let connecting = client.connect(server.local_addr().unwrap(), "localhost").unwrap();
+        let (accepted, connected) =
+            tokio::join!(async { server.accept().await.unwrap().await }, connecting);
+        let (accepted, connected) = (accepted.unwrap(), connected.unwrap());
+
+        let open = async || {
+            let (mut send, recv) = connected.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
+            let (relay, _) = accepted.accept_bi().await.unwrap();
+            (RelaySend::new(relay), recv, send)
+        };
+        // The client never reads the first stream, which takes the whole window.
+        let (mut held, _held_recv, _held_send) = open().await;
+        let (mut cancelled, mut recv, _send) = open().await;
+        let chunk = [0u8; 16 * 1024];
+        let wait = std::time::Duration::from_millis(200);
+        while tokio::time::timeout(wait, held.write_all(&chunk)).await.is_ok() {}
+        assert!(tokio::time::timeout(wait, cancelled.write(&chunk)).await.is_err());
+
+        recv.stop(0u32.into()).unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), cancelled.write(&chunk))
+            .await
+            .expect("the write still waits for the window")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[tokio::test]

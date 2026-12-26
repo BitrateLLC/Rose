@@ -1,5 +1,5 @@
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes128Gcm, Nonce};
+use rose_core::aes_gcm::aead::{Aead, KeyInit};
+use rose_core::aes_gcm::{Aes128Gcm, Nonce};
 use sha2::{Digest, Sha256};
 
 /// Xray-core mKCP packet encryption mode.

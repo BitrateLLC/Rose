@@ -7,6 +7,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
 const DATA_CHANNEL_CAPACITY: usize = 16;
+/// Most payload queued as one frame, which bounds what a slow client can hold in the channel.
+const MAX_DATA_FRAME: usize = 32 * 1024;
 const CTRL_CHANNEL_CAPACITY: usize = 8;
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 
@@ -85,6 +87,7 @@ impl AsyncWrite for WsWriter {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let buf = &buf[..buf.len().min(MAX_DATA_FRAME)];
         if let Some(fut) = self.pending_permit.as_mut() {
             match fut.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -277,10 +280,8 @@ impl WsStream {
                             };
                             match read_res {
                                 Ok(_) => {
-                                    for b in chunk.iter_mut() {
-                                        *b ^= header.mask[offset & 3];
-                                        offset += 1;
-                                    }
+                                    unmask(&mut chunk, header.mask, offset);
+                                    offset += take;
                                     remaining -= take;
                                     if in_tx.send(Ok(chunk.freeze())).await.is_err() {
                                         failed = true;
@@ -310,9 +311,7 @@ impl WsStream {
                                 let _ = in_tx.send(Err(err)).await;
                                 break;
                             }
-                            for (i, b) in payload.iter_mut().enumerate() {
-                                *b ^= header.mask[i & 3];
-                            }
+                            unmask(&mut payload, header.mask, 0);
                         }
                         match header.opcode {
                             0x8 => {
@@ -545,6 +544,21 @@ fn encode_server_frame_into(first_byte: u8, payload: &[u8], out: &mut BytesMut) 
     }
     if !payload.is_empty() {
         out.extend_from_slice(payload);
+    }
+}
+
+/// Removes the mask from `data`, which begins `offset` bytes into its frame's payload.
+/// Works on whole words, which the compiler turns into vector instructions.
+pub(crate) fn unmask(data: &mut [u8], mut mask: [u8; 4], offset: usize) {
+    mask.rotate_left(offset & 3);
+    let word = u32::from_ne_bytes(mask);
+    let mut words = data.chunks_exact_mut(4);
+    for bytes in &mut words {
+        let plain = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) ^ word;
+        bytes.copy_from_slice(&plain.to_ne_bytes());
+    }
+    for (byte, mask) in words.into_remainder().iter_mut().zip(mask) {
+        *byte ^= mask;
     }
 }
 

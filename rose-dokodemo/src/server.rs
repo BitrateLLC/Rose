@@ -1,7 +1,7 @@
 use crate::{Address, Destination, Dialer, Endpoint, Error, Result, SessionContext};
 #[cfg(feature = "tls")]
 use rose_core::with_optional_timeout;
-use rose_core::DefaultDialer;
+use rose_core::{DefaultDialer, SpliceSink, SpliceSource, Unspliced};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -242,9 +242,22 @@ impl DokodemoServer {
             };
             let dest = self.resolve_destination(local, sni.as_deref())?;
             let (reader, writer) = tls_stream.split();
-            return self.forward_tcp(peer, local, dest, reader, writer).await;
+            return self
+                .forward_tcp(peer, local, dest, Unspliced(reader), Unspliced(writer))
+                .await;
         }
 
+        self.serve_tcp(client, peer, local).await
+    }
+
+    /// Forwards one plain TCP connection whose addresses are already known (for example from
+    /// a PROXY protocol header), without copying bulk data through user space.
+    pub async fn serve_tcp(
+        &self,
+        client: TcpStream,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+    ) -> Result<()> {
         let dest = self.resolve_destination(local, None)?;
         let (reader, writer) = client.into_split();
         self.forward_tcp(peer, local, dest, reader, writer).await
@@ -263,7 +276,8 @@ impl DokodemoServer {
         W: AsyncWrite + Unpin + Send,
     {
         let dest = self.resolve_destination(local, None)?;
-        self.forward_tcp(peer, local, dest, reader, writer).await
+        self.forward_tcp(peer, local, dest, Unspliced(reader), Unspliced(writer))
+            .await
     }
 
     fn resolve_destination(
@@ -306,8 +320,8 @@ impl DokodemoServer {
         writer: W,
     ) -> Result<()>
     where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send,
+        R: AsyncRead + SpliceSource + Unpin + Send,
+        W: AsyncWrite + SpliceSink + Unpin + Send,
     {
         let ctx = SessionContext { peer, user: None };
         let endpoint = destination.to_endpoint();
@@ -615,12 +629,12 @@ async fn relay_tcp<CR, CW, UR, UW>(
     upstream_r: UR,
     upstream_w: UW,
 ) where
-    CR: AsyncRead + Unpin,
-    CW: AsyncWrite + Unpin,
-    UR: AsyncRead + Unpin,
-    UW: AsyncWrite + Unpin,
+    CR: AsyncRead + SpliceSource + Unpin,
+    CW: AsyncWrite + SpliceSink + Unpin,
+    UR: AsyncRead + SpliceSource + Unpin,
+    UW: AsyncWrite + SpliceSink + Unpin,
 {
-    let _ = rose_core::relay_tcp_with_timeouts(
+    let _ = rose_core::relay_tcp_with_splice(
         client_r,
         client_w,
         upstream_r,

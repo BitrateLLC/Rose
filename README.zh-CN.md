@@ -217,6 +217,8 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-agent/Cargo.toml
 RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 ```
 
+编译出的程序在 `target/release/rose`。所有 crate 组成一个 Cargo workspace：依赖版本只写在根目录的 [`Cargo.toml`](./Cargo.toml)，各 crate 用 `name.workspace = true` 引用。
+
 ---
 
 ## CI 与发布

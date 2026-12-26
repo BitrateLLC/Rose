@@ -4,8 +4,8 @@ use crate::crypto::{
     KDF_SALT_RESP_LEN_IV, KDF_SALT_RESP_LEN_KEY,
 };
 use crate::{Error, Result};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Nonce};
+use rose_core::aes_gcm::aead::{Aead, KeyInit, Payload};
+use rose_core::aes_gcm::{Aes128Gcm, Nonce};
 use rose_core::address::decode_v2ray_destination;
 use rose_core::{Destination, GenerationalReplayFilter, Uuid};
 use sha2::{Digest, Sha256};

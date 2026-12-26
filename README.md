@@ -217,6 +217,8 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-agent/Cargo.toml
 RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 ```
 
+The binary is written to `target/release/rose`. All crates form one Cargo workspace: dependency versions are set only in the root [`Cargo.toml`](./Cargo.toml), and a crate refers to them with `name.workspace = true`.
+
 ---
 
 ## CI & Release

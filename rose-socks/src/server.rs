@@ -7,7 +7,7 @@ use crate::protocol::{
     VER_SOCKS4, VER_SOCKS5,
 };
 use crate::{Destination, Dialer, Endpoint, Error, Result, SessionContext};
-use rose_core::{with_optional_timeout, Address, DefaultDialer};
+use rose_core::{with_optional_timeout, Address, DefaultDialer, SpliceSink, SpliceSource, Unspliced};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -264,8 +264,21 @@ impl SocksServer {
             let (reader, writer) = tls_stream.split();
             return self.serve_stream(peer, local, reader, writer).await;
         }
+        self.serve_tcp(client, peer, local).await
+    }
+
+    /// Serves one SOCKS session on a plain TCP connection whose addresses are already known
+    /// (for example from a PROXY protocol header). Bulk data is relayed without copying it
+    /// through user space.
+    pub async fn serve_tcp(
+        &self,
+        client: TcpStream,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+    ) -> Result<()> {
         let (reader, writer) = client.into_split();
-        self.serve_stream(peer, local, reader, writer).await
+        self.serve_halves(peer, local, reader, writer, self.state.handshake_timeout)
+            .await
     }
 
     /// Serves one SOCKS session over an arbitrary split async stream.
@@ -289,13 +302,36 @@ impl SocksServer {
         &self,
         peer: Option<SocketAddr>,
         local: Option<SocketAddr>,
-        mut reader: R,
-        mut writer: W,
+        reader: R,
+        writer: W,
         handshake_timeout: Option<Duration>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
+    {
+        self.serve_halves(
+            peer,
+            local,
+            Unspliced(reader),
+            Unspliced(writer),
+            handshake_timeout,
+        )
+        .await
+    }
+
+    /// Serves one SOCKS session over stream halves that may turn out to be raw TCP sockets.
+    pub async fn serve_halves<R, W>(
+        &self,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+        mut reader: R,
+        mut writer: W,
+        handshake_timeout: Option<Duration>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + SpliceSource + Unpin + Send,
+        W: AsyncWrite + SpliceSink + Unpin + Send,
     {
         // Single overall handshake deadline covering version + auth + request + reply.
         let deadline = handshake_timeout.map(|d| Instant::now() + d);
@@ -329,8 +365,8 @@ impl SocksServer {
         mut writer: W,
     ) -> Result<()>
     where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send,
+        R: AsyncRead + SpliceSource + Unpin + Send,
+        W: AsyncWrite + SpliceSink + Unpin + Send,
     {
         let (user, destination) = with_deadline(deadline, read_socks4_request(&mut reader)).await?;
 
@@ -369,8 +405,8 @@ impl SocksServer {
         mut writer: W,
     ) -> Result<()>
     where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send,
+        R: AsyncRead + SpliceSource + Unpin + Send,
+        W: AsyncWrite + SpliceSink + Unpin + Send,
     {
         let (user, command) = with_deadline(deadline, async {
             let methods = read_socks5_methods(&mut reader).await?;
@@ -566,11 +602,11 @@ async fn relay_tcp<R, W>(
     target: rose_core::MeteredTcpStream,
 ) -> Result<()>
 where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    R: AsyncRead + SpliceSource + Unpin + Send,
+    W: AsyncWrite + SpliceSink + Unpin + Send,
 {
     let (target_read, target_write) = target.into_split();
-    rose_core::relay_tcp_with_timeouts(
+    rose_core::relay_tcp_with_splice(
         client_read,
         client_write,
         target_read,
