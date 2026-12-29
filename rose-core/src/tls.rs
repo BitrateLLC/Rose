@@ -2365,7 +2365,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for TlsReader<R> {
                 out.put_slice(&this.plaintext[this.plaintext_pos..this.plaintext_pos + n]);
                 this.plaintext_pos += n;
                 if this.plaintext_pos == this.plaintext.len() {
-                    this.plaintext.clear();
+                    // The next record brings its own buffer, so an idle connection keeps none.
+                    this.plaintext = Vec::new();
                     this.plaintext_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -2624,6 +2625,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TlsWriter<W> {
         if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
+        // Relays flush when they run out of data: keep no buffer while the connection is idle.
+        this.pending = Vec::new();
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 

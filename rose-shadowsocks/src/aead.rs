@@ -186,7 +186,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for AeadStreamReader<R> {
                 out.put_slice(&this.plain[this.plain_pos..this.plain_pos + n]);
                 this.plain_pos += n;
                 if this.plain_pos == this.plain.len() {
-                    this.plain.clear();
+                    // The next chunk brings its own buffer, so an idle connection keeps none.
+                    this.plain = Vec::new();
                     this.plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -368,6 +369,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadStreamWriter<W> {
         if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
+        // Relays flush when they run out of data: keep no buffer while the connection is idle.
+        this.pending = Vec::new();
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 

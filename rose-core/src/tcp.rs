@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 /// Default TCP keepalive idle time before probes begin (matches sing-box / Xray best practices).
 pub const DEFAULT_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(120);
@@ -155,6 +155,19 @@ fn alternate_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         out.extend(other.next());
     }
     out
+}
+
+/// Connections the kernel may queue on a listener until they are accepted; the system limit
+/// (`net.core.somaxconn` on Linux) caps it.
+const LISTEN_BACKLOG: i32 = 4096;
+
+/// Binds a TCP listener with a queue of [`LISTEN_BACKLOG`] connections. The default of 128
+/// overflows when many clients reconnect at once, and the kernel then resets some of them.
+pub async fn bind_tcp_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(addr).await?;
+    // A second `listen` only changes the queue length; the listener works without it.
+    let _ = SockRef::from(&listener).listen(LISTEN_BACKLOG);
+    Ok(listener)
 }
 
 /// Configures `SO_LINGER(0)` on `stream` so dropping it immediately sends TCP RST
@@ -969,6 +982,25 @@ mod connect_tests {
 
     fn addrs(list: &[&str]) -> Vec<SocketAddr> {
         list.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    /// Nothing is accepted here, so every connection has to fit in the kernel's queue. One that
+    /// does not is retried after a second at the earliest.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn listener_queues_a_burst_of_connections() {
+        const BURST: usize = 300;
+        let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        if limit.trim().parse::<usize>().unwrap() < BURST {
+            return;
+        }
+        let listener = bind_tcp_listener("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        for i in 0..BURST {
+            let connect = tokio::time::timeout(Duration::from_millis(900), TcpStream::connect(addr));
+            queued.push(connect.await.unwrap_or_else(|_| panic!("connection {i} waits")).unwrap());
+        }
     }
 
     #[test]

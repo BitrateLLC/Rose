@@ -1,5 +1,5 @@
 use super::*;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CLIENT_SALT: [u8; 16] = [7; 16];
 const PSK: [u8; 16] = [9; 16];
@@ -73,4 +73,28 @@ async fn chunks_after_an_empty_header_continue_at_nonce_one() {
     nonce[0] = 2;
     cipher.decrypt_in_place(&nonce, &mut body).unwrap();
     assert_eq!((len.as_slice(), body.as_slice()), (&[0, 5][..], &b"hello"[..]));
+}
+
+/// Idle connections are the common case, so they must not hold on to the last chunk's buffers.
+#[tokio::test]
+async fn idle_streams_keep_no_buffers() {
+    let method = Method::Blake3Aes128Gcm;
+    let mut wire = Vec::new();
+    let mut writer =
+        Ss2022StreamWriter::new(&mut wire, method, PSK.to_vec(), CLIENT_SALT.to_vec());
+    writer.queue_response_header(&[]).unwrap();
+    writer.write_all(&[5; 60_000]).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(writer.pending.capacity(), 0);
+
+    let key = derive_ss2022_session_subkey(&PSK, &wire[..method.salt_len()], method.key_len());
+    let cipher = AeadCipher::new(method, &key).unwrap();
+    let (_, chunks) = open_header(&wire);
+    let mut nonce = [0; NONCE_LEN];
+    nonce[0] = 1;
+    let mut reader = Ss2022StreamReader::new(chunks, cipher, nonce, Vec::new());
+    let mut out = vec![0; 60_000];
+    reader.read_exact(&mut out).await.unwrap();
+    assert!(out.iter().all(|&b| b == 5));
+    assert_eq!(reader.plain.capacity(), 0);
 }

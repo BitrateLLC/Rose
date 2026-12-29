@@ -103,8 +103,11 @@ impl SnellServer {
     }
 
     pub async fn run(&self) -> Result<()> {
-        let listener =
-            TcpListener::bind((self.config.listen.host.as_str(), self.config.listen.port)).await?;
+        let listener = rose_core::bind_tcp_listener((
+            self.config.listen.host.as_str(),
+            self.config.listen.port,
+        ))
+        .await?;
         self.run_listener(listener).await
     }
 

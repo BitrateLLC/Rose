@@ -20,6 +20,7 @@ async fn long_writes_are_framed_as_several_valid_chunks() {
         let mut writer = AeadStreamWriter::new(&mut wire, method, user.master_key.clone());
         writer.write_all(&plain).await.unwrap();
         writer.flush().await.unwrap();
+        assert_eq!(writer.pending.capacity(), 0, "idle writer");
 
         let (_, mut reader) = accept_tcp(
             &wire[..],
@@ -33,6 +34,7 @@ async fn long_writes_are_framed_as_several_valid_chunks() {
         .unwrap();
         let mut out = Vec::new();
         reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(reader.plain.capacity(), 0, "idle reader");
         assert!(out == plain[header..], "{method:?}");
     }
 }

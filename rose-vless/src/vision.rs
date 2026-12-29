@@ -480,6 +480,15 @@ impl<R: DirectAsyncRead> VisionReader<R> {
         }
     }
 
+    /// Frees both buffers: once unpadding is over and its last byte is handed out, neither is
+    /// used again.
+    fn release_buffers(&mut self) {
+        self.raw_buf = Vec::new();
+        self.raw_pos = 0;
+        self.out_buf = Vec::new();
+        self.out_pos = 0;
+    }
+
     fn finish_block(&mut self) {
         match self.current_command {
             COMMAND_PADDING_CONTINUE => {
@@ -544,11 +553,15 @@ impl<R: DirectAsyncRead> AsyncRead for VisionReader<R> {
                 if this.out_pos == this.out_buf.len() {
                     this.out_buf.clear();
                     this.out_pos = 0;
+                    if !this.within_padding {
+                        this.release_buffers();
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }
 
             if !this.within_padding {
+                this.release_buffers();
                 let before = out.filled().len();
                 match Pin::new(&mut this.inner).poll_read(cx, out) {
                     Poll::Pending => return Poll::Pending,
@@ -801,6 +814,8 @@ impl<W: DirectAsyncWrite> AsyncWrite for VisionWriter<W> {
         if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
+        // Relays flush when they run out of data: keep no buffer while the connection is idle.
+        this.pending_write = Vec::new();
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 

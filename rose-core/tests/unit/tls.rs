@@ -456,6 +456,9 @@ async fn large_writes_split_into_full_records_and_read_back() {
             offset += len;
         }
 
+        writer.flush().await.unwrap();
+        assert_eq!(writer.pending.capacity(), 0, "idle writer");
+
         let wire = std::mem::take(&mut writer.inner);
         let record_len = 5 + MAX_PLAINTEXT_RECORD + 17;
         let lens = [record_len, record_len, 5 + 1 + 17];
@@ -471,5 +474,6 @@ async fn large_writes_split_into_full_records_and_read_back() {
         let mut back = Vec::new();
         reader.read_to_end(&mut back).await.unwrap();
         assert!(back == data[..offset], "{suite:?}");
+        assert_eq!(reader.plaintext.capacity(), 0, "idle reader");
     }
 }

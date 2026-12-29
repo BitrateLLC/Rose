@@ -245,8 +245,11 @@ impl H2TransportServer {
         F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let listener =
-            TcpListener::bind((self.state.listen.host.as_str(), self.state.listen.port)).await?;
+        let listener = rose_core::bind_tcp_listener((
+            self.state.listen.host.as_str(),
+            self.state.listen.port,
+        ))
+        .await?;
         self.run_listener(listener, handler).await
     }
 

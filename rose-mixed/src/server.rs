@@ -208,8 +208,11 @@ impl MixedServer {
     }
 
     pub async fn run(&self) -> Result<()> {
-        let listener =
-            TcpListener::bind((self.state.listen.host.as_str(), self.state.listen.port)).await?;
+        let listener = rose_core::bind_tcp_listener((
+            self.state.listen.host.as_str(),
+            self.state.listen.port,
+        ))
+        .await?;
         self.run_listener(listener).await
     }
 

@@ -277,8 +277,11 @@ impl ShadowTlsServer {
 
     /// Runs the ShadowTLS server and forwards every authenticated session to `detour`.
     pub async fn run_detour(&self, detour: Destination) -> Result<()> {
-        let listener =
-            TcpListener::bind((self.state.listen.host.as_str(), self.state.listen.port)).await?;
+        let listener = rose_core::bind_tcp_listener((
+            self.state.listen.host.as_str(),
+            self.state.listen.port,
+        ))
+        .await?;
         self.run_listener_detour(listener, detour).await
     }
 

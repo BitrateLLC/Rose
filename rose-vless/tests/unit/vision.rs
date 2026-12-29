@@ -210,6 +210,7 @@ async fn vision_writer_pads_tls13_handshake_then_switches_to_direct() {
     writer.write_all(app2).await.unwrap();
     writer.flush().await.unwrap();
     assert_eq!(writer.inner_mut().direct_bytes, app2);
+    assert_eq!(writer.pending_write.capacity(), 0);
 
     let encrypted = writer.inner_mut().encrypted.clone();
     let direct_flag = Arc::new(AtomicBool::new(false));
@@ -235,6 +236,7 @@ async fn vision_writer_pads_tls13_handshake_then_switches_to_direct() {
     expected.extend_from_slice(app1);
     assert_eq!(decoded, expected);
     assert!(direct_flag.load(Ordering::Acquire));
+    assert_eq!(reader.raw_buf.capacity() + reader.out_buf.capacity(), 0);
 }
 
 #[tokio::test]

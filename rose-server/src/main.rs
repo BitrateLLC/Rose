@@ -531,6 +531,23 @@ fn build_agent_from_cli(
     Ok((agent_cfg, ws_cfg))
 }
 
+/// Hands memory that connections have freed back to the system once a minute. glibc on its own
+/// only returns the end of its heap, so one long-lived connection there keeps the peak of a
+/// burst resident.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_freed_memory() {
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // SAFETY: `malloc_trim` may be called at any time, from any thread.
+            unsafe { libc::malloc_trim(0) };
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_freed_memory() {}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cmd = match parse_args(std::env::args()) {
@@ -614,6 +631,7 @@ async fn main() -> ExitCode {
                 println!("  * {s}");
             }
 
+            return_freed_memory();
             let handle = loaded.runtime.start();
             let mut fatal_inbound_error: Option<(String, String)> = None;
             tokio::select! {
@@ -694,6 +712,7 @@ async fn main() -> ExitCode {
                 let _ = shutdown_tx.send(true);
             });
 
+            return_freed_memory();
             let runner = rose_agent::AgentRunner::new(agent_cfg, provider);
             #[cfg(unix)]
             let runner = runner.with_upgrader(std::sync::Arc::new(

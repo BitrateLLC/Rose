@@ -306,7 +306,7 @@ impl ShadowsocksServer {
     /// Binds both TCP and UDP on `config.listen` and serves them concurrently.
     pub async fn run(&self) -> Result<()> {
         let addr = (self.state.listen.host.as_str(), self.state.listen.port);
-        let tcp_listener = TcpListener::bind(addr).await?;
+        let tcp_listener = rose_core::bind_tcp_listener(addr).await?;
         let udp_socket = UdpSocket::bind(addr).await?;
         let tcp_srv = self.clone();
         let udp_srv = self.clone();
@@ -318,8 +318,11 @@ impl ShadowsocksServer {
     }
 
     pub async fn run_tcp(&self) -> Result<()> {
-        let listener =
-            TcpListener::bind((self.state.listen.host.as_str(), self.state.listen.port)).await?;
+        let listener = rose_core::bind_tcp_listener((
+            self.state.listen.host.as_str(),
+            self.state.listen.port,
+        ))
+        .await?;
         self.run_tcp_listener(listener).await
     }
 

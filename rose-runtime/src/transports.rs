@@ -54,7 +54,7 @@ enum TcpSource {
 impl TcpSource {
     async fn take_or_bind(&self) -> Result<TcpListener> {
         match self {
-            Self::Bind(ep) => Ok(TcpListener::bind((ep.host.as_str(), ep.port)).await?),
+            Self::Bind(ep) => Ok(rose_core::bind_tcp_listener((ep.host.as_str(), ep.port)).await?),
             Self::Prebound(slot) => slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

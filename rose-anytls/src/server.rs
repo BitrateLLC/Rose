@@ -247,7 +247,7 @@ impl<D: Dialer + 'static> AnyTlsServer<D> {
 
     /// Binds to `config.listen` and serves incoming AnyTLS connections forever.
     pub async fn serve(&self) -> Result<()> {
-        let listener = TcpListener::bind(self.listen.to_string()).await?;
+        let listener = rose_core::bind_tcp_listener(self.listen.to_string()).await?;
         self.serve_listener(listener).await
     }
 

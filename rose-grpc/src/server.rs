@@ -219,7 +219,7 @@ impl GrpcServer {
         F: Fn(SocketAddr, GrpcStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let listener = TcpListener::bind(self.listen.to_string()).await?;
+        let listener = rose_core::bind_tcp_listener(self.listen.to_string()).await?;
         self.serve_listener_with(listener, handler).await
     }
 
