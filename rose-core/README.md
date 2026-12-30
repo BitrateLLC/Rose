@@ -21,4 +21,4 @@ cargo test
 
 ## 许可
 
-按 [GPL-3.0-or-later](LICENSE) 分发。
+按 [GPL-3.0-only](LICENSE) 分发。

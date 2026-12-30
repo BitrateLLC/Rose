@@ -13,4 +13,4 @@ An async Tokio Rust server library for the **NaiveProxy** protocol over HTTP/1.1
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

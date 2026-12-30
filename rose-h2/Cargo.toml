@@ -2,7 +2,7 @@
 name = "rose-h2"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-only"
 description = "100% pure-Rust async Tokio V2Ray HTTP/2 (h2/h2c) and HTTP streaming transport server for the Rose ecosystem"
 repository = "https://github.com/example/rose"
 keywords = ["proxy", "http2", "h2", "transport", "tokio"]

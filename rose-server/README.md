@@ -133,4 +133,4 @@ Clients check the certificate against the roots of their system, other CA certif
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

@@ -52,4 +52,4 @@ cargo test
 
 ## 许可与来源
 
-本 crate 按 [GPL-3.0-or-later](LICENSE) 分发。协议与混淆实现参考和移植自 [SagerNet/sing-snell](https://github.com/SagerNet/sing-snell/tree/6dfe590430a8606dd314df961af87e715695eb91)（Copyright © 2022 nekohasekai <contact-sagernet@sekai.icu>）。以 Cargo 依赖打包并分发下游程序时，请检查 GPL 兼容性及源码分发义务。
+本 crate 按 [GPL-3.0-only](LICENSE) 分发。协议与混淆实现参考和移植自 [SagerNet/sing-snell](https://github.com/SagerNet/sing-snell/tree/6dfe590430a8606dd314df961af87e715695eb91)（Copyright © 2022 nekohasekai <contact-sagernet@sekai.icu>）。以 Cargo 依赖打包并分发下游程序时，请检查 GPL 兼容性及源码分发义务。

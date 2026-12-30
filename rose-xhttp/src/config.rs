@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Configuration and request metadata extraction adapted from Xray-core
 // (transport/internet/splithttp/config.go).

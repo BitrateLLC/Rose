@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 // Wire format adapted from SagerNet/sing-snell, Copyright (C) 2022 nekohasekai
 // <contact-sagernet@sekai.icu>, GPL-3.0-or-later. See address.go,
 // snellv5/packet.go, and snellv6/packet.go at:

@@ -12,4 +12,4 @@ Pluggable, feature-gated assembly runtime, dynamic plugin registry, and routing 
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

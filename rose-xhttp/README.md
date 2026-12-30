@@ -49,4 +49,4 @@ cargo test
 
 ## 许可
 
-本项目基于 [GPL-3.0-or-later](LICENSE) 开源，协议实现参考并改编自 [Xray-core](https://github.com/XTLS/Xray-core)。
+本项目基于 [GPL-3.0-only](LICENSE) 开源，协议实现参考并改编自 [Xray-core](https://github.com/XTLS/Xray-core)。

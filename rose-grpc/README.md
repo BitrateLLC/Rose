@@ -13,4 +13,4 @@ An async Tokio Rust server library for the **gRPC (Gun & Multi)** HTTP/2 transpo
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

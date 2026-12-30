@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Bloom-filter salt replay cache adapted from SagerNet/sing-snell
 // (snellv5/server.go), matching snell-server v5.0.1.

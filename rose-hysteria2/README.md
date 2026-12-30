@@ -14,4 +14,4 @@ An async Tokio 100% pure-Rust server library for the **Hysteria 2** QUIC proxy p
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

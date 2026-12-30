@@ -13,4 +13,4 @@ An async Tokio 100% pure-Rust server library for the **TUIC v5** QUIC proxy prot
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

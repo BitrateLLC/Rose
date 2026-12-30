@@ -20,4 +20,4 @@ Pluggable control-plane agent crate for the Rose pure-Rust proxy ecosystem.
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

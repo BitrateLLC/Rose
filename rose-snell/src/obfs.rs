@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Adapted from SagerNet/sing-snell, pinned at
 // https://raw.githubusercontent.com/SagerNet/sing-snell/6dfe590430a8606dd314df961af87e715695eb91/obfs.go
 // Copyright 2022 nekohasekai <contact-sagernet@sekai.icu>.
 // The upstream implementation is GPL-3.0-or-later; this adaptation is
-// distributed under the same license.
+// distributed under GPL-3.0-only.
 
 use std::io;
 use std::pin::Pin;

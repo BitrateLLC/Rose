@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // XPadding generation and validation adapted from Xray-core
 // (transport/internet/splithttp/xpadding.go).

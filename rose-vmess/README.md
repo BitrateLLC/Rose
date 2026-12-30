@@ -37,4 +37,4 @@ cargo test
 
 ## 许可
 
-本 crate 按 [GPL-3.0-or-later](LICENSE) 分发。
+本 crate 按 [GPL-3.0-only](LICENSE) 分发。

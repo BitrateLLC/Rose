@@ -234,4 +234,4 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 
 ## 开源协议
 
-本项目基于 **GNU General Public License v3.0 or later（`GPL-3.0-or-later`）** 协议开源。
+本项目基于 **GNU General Public License v3.0（`GPL-3.0-only`）** 协议开源。

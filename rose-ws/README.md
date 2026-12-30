@@ -11,4 +11,4 @@ An async Tokio Rust pure-Rust **RFC 6455 WebSocket** transport server library co
 
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-only

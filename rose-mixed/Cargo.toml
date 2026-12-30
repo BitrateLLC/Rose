@@ -2,7 +2,7 @@
 name = "rose-mixed"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-only"
 description = "Async Tokio Mixed inbound proxy server (SOCKS4/4a + SOCKS5 + HTTP/HTTPS on one port) for the Rose ecosystem"
 repository = "https://github.com/example/rose"
 keywords = ["proxy", "mixed", "socks5", "http", "tokio"]

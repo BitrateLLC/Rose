@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Async min-heap packet reassembly queue and stream-up bridge adapted from
 // Xray-core (transport/internet/splithttp/upload_queue.go).
