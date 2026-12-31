@@ -286,7 +286,7 @@ async fn agent_ws_panel_full_lifecycle_dynamic_nodes_user_hot_reload_and_metrics
             r#"{{
                 "type": "sync_nodes",
                 "revision": 1,
-                "routing": {{ "rules": [{{ "port": 25, "action": "reject" }}] }},
+                "routing": {{ "block_private": false, "rules": [{{ "port": 25, "action": "reject" }}] }},
                 "nodes": [{{
                     "node_id": 101,
                     "tag": "socks-101",
@@ -680,6 +680,7 @@ async fn agent_reconnect_orders_hello_first_no_double_count_and_preserves_delete
             r#"{{
                 "type": "sync_nodes",
                 "revision": 1,
+                "routing": {{ "block_private": false }},
                 "nodes": [{{
                     "node_id": {snowflake},
                     "tag": "socks-sf",
@@ -819,7 +820,7 @@ async fn agent_cancel_safe_fragmented_frames_and_graceful_shutdown_final_flush()
         // Send sync_nodes split across TWO fragmented RFC 6455 frames AND dribbled in tiny chunks
         // while the agent's ping timer is firing (exercises select! cancel safety).
         let sync_full = format!(
-            r#"{{"type":"sync_nodes","revision":1,"nodes":[{{"node_id":77,"tag":"s77","type":"socks","listen":"127.0.0.1","port":{free_port},"users":[{{"username":"u","password":"p"}}]}}]}}"#
+            r#"{{"type":"sync_nodes","revision":1,"routing":{{"block_private":false}},"nodes":[{{"node_id":77,"tag":"s77","type":"socks","listen":"127.0.0.1","port":{free_port},"users":[{{"username":"u","password":"p"}}]}}]}}"#
         );
         let bytes = sync_full.as_bytes();
         let mid = bytes.len() / 2;
@@ -1015,7 +1016,7 @@ async fn agent_inplace_node_rebuild_merges_flushed_traffic_without_duplicate_nod
         let _hello = mock_ws_read_text(&mut ws).await;
 
         let sync1 = format!(
-            r#"{{"type":"sync_nodes","revision":1,"nodes":[{{"node_id":555,"tag":"n555","type":"socks","listen":"127.0.0.1","port":{port1},"users":[{{"username":"alice","password":"pw"}}]}}]}}"#
+            r#"{{"type":"sync_nodes","revision":1,"routing":{{"block_private":false}},"nodes":[{{"node_id":555,"tag":"n555","type":"socks","listen":"127.0.0.1","port":{port1},"users":[{{"username":"alice","password":"pw"}}]}}]}}"#
         );
         mock_ws_send_text(&mut ws, &sync1).await;
         let r0 = json::parse(&mock_ws_read_text(&mut ws).await).unwrap();
@@ -1517,4 +1518,148 @@ async fn agent_hands_upgrades_over_and_reports_their_outcome() {
         .unwrap();
     let _ = shutdown_tx.send(true);
     runner_task.await.unwrap();
+}
+
+fn routed(routing: &str) -> rose_agent::DynamicRouterDialer {
+    let routing = json::parse(routing).unwrap();
+    rose_agent::DynamicRouterDialer::new(rose_agent::builder::build_routing(&routing).unwrap())
+}
+
+fn user_context() -> SessionContext {
+    SessionContext {
+        peer: None,
+        user: Some("alice".into()),
+    }
+}
+
+fn is_denied<T>(result: rose_core::Result<T>) -> bool {
+    matches!(result, Err(rose_core::Error::PolicyDenied(_)))
+}
+
+#[tokio::test]
+async fn users_cannot_reach_the_hosts_own_network_by_default() {
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let ctx = user_context();
+    for dialer in [
+        rose_agent::DynamicRouterDialer::default(),
+        routed("{}"),
+        routed(r#"{"rules":[]}"#),
+        routed(r#"{"block_private":true,"domain_strategy":"as_is"}"#),
+        routed(r#"{"domain_strategy":"ip_on_demand","rules":[{"cidr":"203.0.113.0/24"}]}"#),
+    ] {
+        for host in [
+            "127.0.0.1",
+            "127.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "localhost",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.100.100.200",
+            "169.254.169.254",
+            "fd00:ec2::254",
+        ] {
+            let dst = Endpoint::new(host, port);
+            assert!(is_denied(dialer.connect_tcp(&ctx, &dst).await), "{host}");
+            assert!(is_denied(dialer.connect_tcp_metered(&ctx, &dst).await), "{host}");
+            assert!(is_denied(dialer.resolve_udp(&ctx, &dst).await), "{host}");
+        }
+        let smtp = Endpoint::new("192.0.2.1", 25);
+        assert!(is_denied(dialer.connect_tcp(&ctx, &smtp).await));
+        let public = Endpoint::new("192.0.2.1", 53);
+        assert_eq!(dialer.resolve_udp(&ctx, &public).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_panel_may_open_private_networks_and_its_rules_still_hold() {
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let ctx = user_context();
+    let here = Endpoint::new("127.0.0.1", port);
+
+    let open = routed(r#"{"block_private":false}"#);
+    open.connect_tcp(&ctx, &here).await.unwrap();
+
+    let rules = r#"{"block_private":false,"rules":[{"cidr":"127.0.0.0/8"}]}"#;
+    assert!(is_denied(routed(rules).connect_tcp(&ctx, &here).await));
+
+    let wrong = json::parse(r#"{"block_private":"no"}"#).unwrap();
+    assert!(rose_agent::builder::build_routing(&wrong).is_err());
+
+    // A hot reload reaches the nodes that forward to a fixed target as well.
+    let dialer = rose_agent::DynamicRouterDialer::default();
+    let forward = dialer.for_fixed_targets();
+    assert!(is_denied(dialer.connect_tcp(&ctx, &here).await));
+    forward.connect_tcp(&ctx, &here).await.unwrap();
+    let rules = json::parse(rules).unwrap();
+    dialer.replace(rose_agent::builder::build_routing(&rules).unwrap());
+    assert!(is_denied(forward.connect_tcp(&ctx, &here).await));
+}
+
+async fn connect_when_ready(port: u16) -> TcpStream {
+    for _ in 0..100 {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nothing listens on port {port}");
+}
+
+/// Relays go through `dokodemo` nodes, and the landing behind one may be on a private network.
+#[tokio::test]
+async fn only_a_node_with_a_fixed_target_forwards_to_a_private_address() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let mut ports = Vec::new();
+    for _ in 0..2 {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ports.push(probe.local_addr().unwrap().port());
+    }
+    let (forward, socks) = (ports[0], ports[1]);
+    let desired = format!(
+        r#"{{"revision":1,"nodes":[
+            {{"node_id":1,"tag":"fwd","type":"dokodemo","listen":"127.0.0.1","port":{forward},
+              "target":"{echo_addr}"}},
+            {{"node_id":2,"tag":"socks","type":"socks","listen":"127.0.0.1","port":{socks},
+              "users":[{{"username":"u","password":"p"}}]}}
+        ]}}"#
+    );
+    let desired = rose_agent::DesiredState::from_json(&json::parse(&desired).unwrap()).unwrap();
+    let handle = rose_runtime::Runtime::new().start();
+    let router = rose_agent::DynamicRouterDialer::default();
+    let mut reconciler = rose_agent::Reconciler::new(handle, router, None);
+    reconciler.apply_desired_state(desired, false).await.unwrap();
+
+    let mut client = connect_when_ready(forward).await;
+    client.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping");
+
+    let mut client = connect_when_ready(socks).await;
+    client.write_all(&[5, 1, 2]).await.unwrap();
+    client.read_exact(&mut [0u8; 2]).await.unwrap();
+    client.write_all(&[1, 1, b'u', 1, b'p']).await.unwrap();
+    client.read_exact(&mut [0u8; 2]).await.unwrap();
+    let [hi, lo] = echo_addr.port().to_be_bytes();
+    client
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 2];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_ne!(reply[1], 0, "the request must be refused");
 }

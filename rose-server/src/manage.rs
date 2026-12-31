@@ -17,6 +17,12 @@ pub const SERVICE_FILE: &str = "/etc/systemd/system/rose.service";
 /// Units that let the panel upgrade this host; see `remote_upgrade.rs`.
 const REMOTE_UPGRADE_UNITS: &[&str] = &["rose-upgrade.path", "rose-upgrade.service"];
 
+/// The Ed25519 key official releases are signed with (64 hex digits), built in from the
+/// repository variable of that name. A build without one can only check hashes, which
+/// whoever replaces a release's files can replace as well.
+#[cfg(unix)]
+const RELEASE_PUBLIC_KEY: Option<&str> = option_env!("ROSE_RELEASE_PUBLIC_KEY");
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpgradeArgs {
     pub version: Option<String>,
@@ -274,6 +280,32 @@ pub fn parse_sha256_entry(sums_content: &str, archive_name: &str) -> Option<Stri
         }
     }
     None
+}
+
+#[cfg(any(unix, test))]
+/// Checks `signature` over the checksum file `sums` against `public_key` (64 hex digits).
+fn verify_release_signature(
+    public_key: &str,
+    sums: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    let public_key = public_key.trim();
+    let mut key = [0u8; 32];
+    if public_key.len() != 64 || !public_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the release key built into this binary is not 64 hex digits".to_owned());
+    }
+    for (byte, pair) in key.iter_mut().zip(public_key.as_bytes().chunks(2)) {
+        *byte = std::str::from_utf8(pair)
+            .ok()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .ok_or("the release key built into this binary is invalid")?;
+    }
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&key)
+        .map_err(|e| format!("the release key built into this binary is invalid: {e}"))?;
+    let signature = ed25519_dalek::Signature::from_slice(signature)
+        .map_err(|_| "the release signature is malformed".to_owned())?;
+    key.verify_strict(sums, &signature)
+        .map_err(|_| "the release signature does not match its checksum file".to_owned())
 }
 
 #[cfg(not(unix))]
@@ -606,9 +638,11 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     }
 
     // Verify SHA-256 checksum (fail closed if checksum manifest is missing/unreachable).
+    let release_key = RELEASE_PUBLIC_KEY.filter(|key| !key.trim().is_empty());
     let sums_path = tmp.path().join("SHA256SUMS.txt");
     let sums_ok = http_download(&format!("{base_url}/SHA256SUMS.txt"), &sums_path).is_ok()
-        || http_download(&format!("{base_url}/{archive_name}.sha256"), &sums_path).is_ok();
+        || (release_key.is_none()
+            && http_download(&format!("{base_url}/{archive_name}.sha256"), &sums_path).is_ok());
     if !sums_ok {
         return Err(format!(
             "failed to download SHA256 checksum manifest for release {target_tag}; aborting upgrade"
@@ -616,6 +650,23 @@ pub fn run_upgrade(args: UpgradeArgs, current_version: &str) -> Result<(), Strin
     }
     let sums_raw = std::fs::read_to_string(&sums_path)
         .map_err(|e| format!("failed to read checksum file: {e}"))?;
+    match release_key {
+        Some(key) if args.repo == DEFAULT_REPO => {
+            let sig_path = tmp.path().join("SHA256SUMS.txt.sig");
+            http_download(&format!("{base_url}/SHA256SUMS.txt.sig"), &sig_path).map_err(|e| {
+                format!("release {target_tag} has no signature; aborting upgrade ({e})")
+            })?;
+            let signature = std::fs::read(&sig_path)
+                .map_err(|e| format!("failed to read the release signature: {e}"))?;
+            verify_release_signature(key, sums_raw.as_bytes(), &signature)?;
+            println!("[INFO] Release signature verified: {target_tag}");
+        }
+        Some(_) => eprintln!(
+            "[WARN] {} is not the official repository; its release signature is not checked",
+            args.repo
+        ),
+        None => {}
+    }
     let expected = parse_sha256_entry(&sums_raw, &archive_name)
         .ok_or_else(|| format!("checksum entry for '{archive_name}' not found"))?;
     let actual = compute_file_sha256(&archive_path)?;
@@ -1062,5 +1113,29 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// Made with the `openssl` commands the release workflow and the README use.
+    #[test]
+    fn release_signatures_cover_the_whole_checksum_file() {
+        let key = "25c5c5ae80913d2c504b94a228e5022c318a9b016eca2a9d53eb9b037676e442";
+        let sums = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  rose-v0.2.0-linux-amd64.tar.gz\n";
+        let signature: Vec<u8> = "38aa4111eea716eb56cddf6bdc52d3f2703aaaf3bc6907ccb135e9ecb1e3fc40d0348906a756428531e77bf6a30ea61519281caafbb6eb85fce82d67975f6c0d"
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+        assert_eq!(verify_release_signature(key, sums, &signature), Ok(()));
+
+        let mut other = sums.to_vec();
+        other[0] = b'1';
+        assert!(verify_release_signature(key, &other, &signature).is_err());
+        let mut forged = signature.clone();
+        forged[0] ^= 1;
+        assert!(verify_release_signature(key, sums, &forged).is_err());
+        assert!(verify_release_signature(key, sums, &signature[..63]).is_err());
+        assert!(verify_release_signature(key, sums, b"").is_err());
+        assert!(verify_release_signature("", sums, &signature).is_err());
+        assert!(verify_release_signature(&"0".repeat(64), sums, &signature).is_err());
     }
 }

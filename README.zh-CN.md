@@ -185,14 +185,14 @@ sudo install -o root -g root -m 0644 rose.service /etc/systemd/system/rose.servi
 
 - **`sync_nodes`**：下发完整期望状态（`revision`、可选 `routing`、`nodes[]`）。配置未变的节点不受影响；仅用户变更时自动走零停机热更新；结构变更时平滑重建；被删除的节点先冲刷尾部流量再停止。每次同步成功后原子落盘到 `snapshot.json`，面板离线重启时可本地恢复节点。
 - **`update_users`**：针对指定 `node_id` 零停机热更新用户列表及限速/设备数策略（`speed_limit_bps`、`device_limit`）。
-- **`update_routing`**：零停机热更新全局 ACL / 路由规则。
+- **`update_routing`**：零停机热更新全局 ACL / 路由规则。无论规则怎么写，用户默认都不能访问本机、内网、链路本地地址（含云厂商元数据）和 25 端口；在 `routing` 里写 `"block_private": false` 可以放开。写了 `target` 的 `dokodemo` 节点不受这项限制，但仍受规则约束。
 - **`ack`**：确认收到指定 `batch_id` 的流量上报。
 - **`force_report`**：立即触发一次 `report_metrics` 上报。
 - **`upgrade`**（`id`、`version`）：要求该机器升级到更新的官方版本，Agent 用 `upgrade_status` 回报进度。
 
 #### 从面板升级
 
-Agent 只写入一个请求文件，再由 `rose-upgrade.path` / `rose-upgrade.service`（`install.sh` 与 `rose upgrade` 会在 Agent 机器上自动安装）以 root 身份在独立单元中执行 `rose upgrade`。请求只带版本号，不带下载地址：安装包始终来自官方仓库、经 `SHA256SUMS.txt` 校验，且不能低于当前版本。新版本无法保持运行时会恢复原来的程序。
+Agent 只写入一个请求文件，再由 `rose-upgrade.path` / `rose-upgrade.service`（`install.sh` 与 `rose upgrade` 会在 Agent 机器上自动安装）以 root 身份在独立单元中执行 `rose upgrade`。请求只带版本号，不带下载地址：安装包始终来自官方仓库、经 `SHA256SUMS.txt`（以及它的签名，见[发布签名](#发布签名)）校验，且不能低于当前版本。新版本无法保持运行时会恢复原来的程序。
 
 - 更早版本装的机器需要手动执行一次 `sudo rose upgrade && sudo rose upgrade`：第一遍装上新版本，第二遍由新版本装好上述单元。
 - 不想让面板升级某台机器：`sudo systemctl disable --now rose-upgrade.path`。
@@ -229,6 +229,18 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rose-server/Cargo.toml
 - [`.github/workflows/release.yml`](./.github/workflows/release.yml)：每次打 `v*` 标签先运行全部 30 个 crate 测试，再构建并发布以下 4 个 Linux 成品压缩包（含 ELF 架构校验、OpenSSL 零依赖检查与 `SHA256SUMS.txt`）：
   - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz`（完整版：同时支持独立模式与面板 Agent 模式）
   - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz`（纯独立版：`--no-default-features`，编译期完全裁剪 `rose-agent`）
+
+### 发布签名
+
+`SHA256SUMS.txt` 和安装包放在同一个 Release 里，单独使用只能发现下载损坏。配置签名密钥后，`rose upgrade`（包括面板发起的升级）还会拒绝没有用该密钥签名的版本。只需配置一次：
+
+```bash
+openssl genpkey -algorithm ed25519 -out rose-release.pem
+gh secret set ROSE_RELEASE_SIGNING_KEY < rose-release.pem
+gh variable set ROSE_RELEASE_PUBLIC_KEY --body "$(openssl pkey -in rose-release.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')"
+```
+
+请把 `rose-release.pem` 离线妥善保存。下一个 `v*` 标签会把公钥编译进程序并发布 `SHA256SUMS.txt.sig`；机器装上这个版本后，从再下一次升级开始校验签名。内置公钥的机器不能再用 `rose upgrade` 安装未签名的版本（包括旧版本），这类版本仍可用 `install.sh` 安装。密钥丢失或更换后，内置旧公钥的机器需要用 `install.sh` 重装一次。
 
 ---
 

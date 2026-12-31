@@ -45,6 +45,7 @@ rose-vless.workspace = true
 rose-vmess.workspace = true
 rose-ws.workspace = true
 rose-xhttp.workspace = true
+ed25519-dalek.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 

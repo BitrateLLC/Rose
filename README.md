@@ -185,14 +185,14 @@ When running in `agent` mode, Rose opens a persistent outbound `wss://` (TLS 1.3
 
 - **`sync_nodes`**: Full desired state (`revision`, optional `routing`, `nodes[]`). Unchanged nodes are untouched; user-only changes hot-reload in place with zero downtime; structural changes rebuild cleanly; removed nodes flush their final traffic delta before stopping. State is atomically cached to `snapshot.json` for panel-offline restarts.
 - **`update_users`**: Instant zero-downtime user & policy (`speed_limit_bps`, `device_limit`) hot-reload for a specific `node_id`.
-- **`update_routing`**: Zero-downtime global ACL / routing rule hot-reload.
+- **`update_routing`**: Zero-downtime global ACL / routing rule hot-reload. Whatever the rules, users cannot reach loopback, private or link-local addresses (cloud metadata included) or port 25; `"block_private": false` in `routing` lifts that. A `dokodemo` node with a `target` is exempt, but the rules apply to it.
 - **`ack`**: Acknowledges `batch_id` so the Agent commits that metrics batch.
 - **`force_report`**: Triggers an immediate `report_metrics` flush.
 - **`upgrade`** (`id`, `version`): Asks the host to move to a newer official release. The agent answers with `upgrade_status`.
 
 #### Upgrades from the panel
 
-The agent only writes a request file; `rose-upgrade.path` / `rose-upgrade.service` (installed by `install.sh` and `rose upgrade` on agent hosts) then run `rose upgrade` as root in their own unit. A request names a version, never a download address: releases always come from the official repository, are checked against `SHA256SUMS.txt`, and may not be older than the installed one. If the new release does not stay up, the previous binary is restored.
+The agent only writes a request file; `rose-upgrade.path` / `rose-upgrade.service` (installed by `install.sh` and `rose upgrade` on agent hosts) then run `rose upgrade` as root in their own unit. A request names a version, never a download address: releases always come from the official repository, are checked against `SHA256SUMS.txt` (and its signature, see [Signing releases](#signing-releases)), and may not be older than the installed one. If the new release does not stay up, the previous binary is restored.
 
 - Hosts installed with a release that predates this need `sudo rose upgrade && sudo rose upgrade` once: the first run installs the new release, the second lets it set up the units.
 - To keep the panel from upgrading a host: `sudo systemctl disable --now rose-upgrade.path`.
@@ -229,6 +229,18 @@ Pushes to `main` do not auto-trigger CI; `release.yml` runs automatically on `v*
 - [`.github/workflows/release.yml`](./.github/workflows/release.yml): Runs the full 30-crate test suite first, then builds and publishes four Linux release archives per tag with ELF architecture checks, OpenSSL-absence checks, and `SHA256SUMS.txt`:
   - `rose-<version>-linux-amd64.tar.gz` / `rose-<version>-linux-arm64.tar.gz` *(Full: Standalone + Panel Agent)*
   - `rose-standalone-<version>-linux-amd64.tar.gz` / `rose-standalone-<version>-linux-arm64.tar.gz` *(Standalone-only, built with `--no-default-features`)*
+
+### Signing releases
+
+`SHA256SUMS.txt` sits in the same release as the archives, so on its own it only catches damaged downloads. With a signing key, `rose upgrade` (and upgrades asked for by the panel) also refuses a release that was not signed with it. Set it up once:
+
+```bash
+openssl genpkey -algorithm ed25519 -out rose-release.pem
+gh secret set ROSE_RELEASE_SIGNING_KEY < rose-release.pem
+gh variable set ROSE_RELEASE_PUBLIC_KEY --body "$(openssl pkey -in rose-release.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')"
+```
+
+Keep `rose-release.pem` somewhere safe and offline. The next `v*` tag builds the public key into the binaries and publishes `SHA256SUMS.txt.sig`; a host checks signatures from the upgrade after that one. Hosts with the key built in cannot use `rose upgrade` for unsigned releases, older ones included; `install.sh` still installs those. If the key is lost or replaced, hosts that have the old one need `install.sh` once.
 
 ---
 

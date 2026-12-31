@@ -31,6 +31,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Callback invoking a concrete protocol server's atomic `update_users` method
 /// alongside updating [`NodeMetrics`] user policies (speed limit & device limit).
 pub type UserUpdater = Arc<dyn Fn(&[JsonValue]) -> Result<()> + Send + Sync>;
@@ -72,15 +74,89 @@ impl Inbound for DirectVlessInbound {
     }
 }
 
-/// Builds a [`RouterDialer`] from a panel `routing` JSON object.
-pub fn build_router(val: &JsonValue) -> Result<RouterDialer> {
-    let path = "routing";
-    let obj = expect_object(val, path)?;
-    let connect_timeout = opt_u64(obj, "connect_timeout_secs", path)?
+/// What a node's users may not reach unless the panel sets `"block_private": false`: the
+/// host itself, its network (cloud metadata included), and SMTP.
+const PRIVATE_NETWORKS: [&str; 15] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+const SMTP_PORT: u16 = 25;
+
+/// The routers made from one panel `routing` object.
+pub struct Routing {
+    /// For destinations that users choose.
+    pub users: RouterDialer,
+    /// For destinations that the administrator wrote into a node, which may be private.
+    pub fixed: RouterDialer,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        let timeout = Some(DEFAULT_CONNECT_TIMEOUT);
+        Self {
+            users: RouterDialer::new(block_private(timeout)),
+            fixed: RouterDialer::new(Arc::new(DefaultDialer::new(timeout))),
+        }
+    }
+}
+
+/// Dials anything but [`PRIVATE_NETWORKS`] and SMTP. A router of its own behind the panel's
+/// rules, so that it looks domains up whatever `domain_strategy` those use.
+fn block_private(connect_timeout: Option<Duration>) -> Arc<dyn Dialer> {
+    let guard = RouterDialer::new(Arc::new(DefaultDialer::new(connect_timeout)))
+        .with_dial_timeout(connect_timeout)
+        .with_domain_strategy(DomainStrategy::IpIfNonMatch)
+        .reject(PortRule::exact(SMTP_PORT));
+    Arc::new(PRIVATE_NETWORKS.iter().fold(guard, |guard, cidr| {
+        guard.reject(CidrRule::parse(cidr).expect("a valid CIDR"))
+    }))
+}
+
+/// Builds the routers for a panel `routing` JSON object.
+pub fn build_routing(val: &JsonValue) -> Result<Routing> {
+    let obj = expect_object(val, "routing")?;
+    let connect_timeout = opt_u64(obj, "connect_timeout_secs", "routing")?
         .map(Duration::from_secs)
-        .or(Some(Duration::from_secs(15)));
-    let mut router =
-        RouterDialer::new(Arc::new(DefaultDialer::new(connect_timeout))).with_dial_timeout(connect_timeout);
+        .or(Some(DEFAULT_CONNECT_TIMEOUT));
+    let direct = || Arc::new(DefaultDialer::new(connect_timeout));
+    let outbound = if opt_bool(obj, "block_private", "routing")?.unwrap_or(true) {
+        block_private(connect_timeout)
+    } else {
+        direct()
+    };
+    Ok(Routing {
+        users: build_router(obj, outbound, connect_timeout)?,
+        fixed: build_router(obj, direct(), connect_timeout)?,
+    })
+}
+
+/// Whether the administrator chose where this node's connections go.
+pub(crate) fn has_fixed_target(spec: &NodeSpec) -> bool {
+    let text = |key| spec.raw.get(key).and_then(JsonValue::as_str);
+    text("type").is_some_and(|t| t.eq_ignore_ascii_case("dokodemo")) && text("target").is_some()
+}
+
+/// Puts the panel's rules in front of `outbound`.
+fn build_router(
+    obj: &BTreeMap<String, JsonValue>,
+    outbound: Arc<dyn Dialer>,
+    connect_timeout: Option<Duration>,
+) -> Result<RouterDialer> {
+    let path = "routing";
+    let mut router = RouterDialer::new(outbound).with_dial_timeout(connect_timeout);
     if let Some(ds) = opt_str(obj, "domain_strategy", path)? {
         let strategy = DomainStrategy::parse(ds)
             .map_err(|e| Error::Config(format!("{path}.domain_strategy: {e}")))?;

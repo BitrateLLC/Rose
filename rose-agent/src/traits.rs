@@ -1,9 +1,10 @@
 //! Pluggable control-plane trait and hot-reloadable [`DynamicRouterDialer`].
 
+use crate::builder::Routing;
 use crate::json::JsonValue;
 use crate::protocol::{AgentMessage, DesiredState};
 use crate::Result;
-use rose_core::{BoxFuture, DefaultDialer, Dialer, Endpoint, MeteredTcpStream, SessionContext, TrafficHook};
+use rose_core::{BoxFuture, Dialer, Endpoint, MeteredTcpStream, SessionContext, TrafficHook};
 use rose_runtime::{RouterDialer, ShutdownSignal};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -53,33 +54,58 @@ pub trait ControlPlane: Send + Sync + 'static {
 ///
 /// Replacing the active router atomically updates ACL/routing rules for every new
 /// connection across all running nodes without restarting any listener.
-#[derive(Clone)]
+///
+/// Without panel rules it still keeps users out of private networks; see [`Routing`].
+#[derive(Clone, Default)]
 pub struct DynamicRouterDialer {
-    inner: Arc<RwLock<Arc<RouterDialer>>>,
-}
-
-impl Default for DynamicRouterDialer {
-    fn default() -> Self {
-        Self::new(RouterDialer::new(Arc::new(DefaultDialer::new(Some(
-            std::time::Duration::from_secs(15),
-        )))))
-    }
+    inner: Arc<RwLock<Arc<Routing>>>,
+    fixed_targets: bool,
 }
 
 impl DynamicRouterDialer {
-    pub fn new(router: RouterDialer) -> Self {
+    pub fn new(routing: Routing) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Arc::new(router))),
+            inner: Arc::new(RwLock::new(Arc::new(routing))),
+            fixed_targets: false,
         }
     }
 
-    pub fn replace(&self, router: RouterDialer) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(router);
+    /// The same rules, for a node whose destination the administrator chose.
+    pub fn for_fixed_targets(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            fixed_targets: true,
+        }
     }
 
-    fn current(&self) -> Arc<RouterDialer> {
-        Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
+    pub fn replace(&self, routing: Routing) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(routing);
+    }
+
+    fn current(&self) -> Current {
+        Current {
+            routing: Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner())),
+            fixed_targets: self.fixed_targets,
+        }
+    }
+}
+
+/// The router in force when a connection was made.
+struct Current {
+    routing: Arc<Routing>,
+    fixed_targets: bool,
+}
+
+impl std::ops::Deref for Current {
+    type Target = RouterDialer;
+
+    fn deref(&self) -> &RouterDialer {
+        if self.fixed_targets {
+            &self.routing.fixed
+        } else {
+            &self.routing.users
+        }
     }
 }
 

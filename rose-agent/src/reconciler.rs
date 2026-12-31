@@ -2,7 +2,7 @@
 //! performs zero-downtime `update_users`, flushes final traffic on node teardown,
 //! and atomically persists `snapshot.json` in the configured directory.
 
-use crate::builder::{build_node, build_router, extract_user_names, UserUpdater};
+use crate::builder::{build_node, build_routing, extract_user_names, has_fixed_target, UserUpdater};
 use crate::error::{Error, Result};
 use crate::json::{self, JsonValue};
 use crate::protocol::{DesiredState, NodeSpec};
@@ -69,7 +69,7 @@ impl Reconciler {
         let val = json::parse(&raw).map_err(|e| Error::Config(format!("snapshot parse error: {e}")))?;
         let state = DesiredState::from_json(&val)?;
         if let Some(routing_val) = &state.routing {
-            build_router(routing_val)?;
+            build_routing(routing_val)?;
         }
         self.apply_desired_state(state, false).await?;
         Ok(true)
@@ -77,8 +77,7 @@ impl Reconciler {
 
     /// Hot-reloads global ACL / routing rules without restarting any node.
     pub fn apply_routing(&mut self, routing_json: JsonValue) -> Result<()> {
-        let router = build_router(&routing_json)?;
-        self.router.replace(router);
+        self.router.replace(build_routing(&routing_json)?);
         self.desired.routing = Some(routing_json);
         self.persist_snapshot();
         Ok(())
@@ -100,8 +99,8 @@ impl Reconciler {
         // or snapshot. If routing is invalid, atomically reject the entire desired-state sync
         // so live nodes, routing, current_revision, and snapshot.json never diverge.
         if let Some(routing_val) = &state.routing {
-            match build_router(routing_val) {
-                Ok(router) => self.router.replace(router),
+            match build_routing(routing_val) {
+                Ok(routing) => self.router.replace(routing),
                 Err(err) => {
                     eprintln!(
                         "rose-agent: rejecting desired state rev {} due to invalid routing: {err}",
@@ -364,7 +363,11 @@ impl Reconciler {
     }
 
     async fn spawn_node(&mut self, spec: &NodeSpec) {
-        let base_dialer: Arc<dyn Dialer> = Arc::new(self.router.clone());
+        let base_dialer: Arc<dyn Dialer> = Arc::new(if has_fixed_target(spec) {
+            self.router.for_fixed_targets()
+        } else {
+            self.router.clone()
+        });
         match build_node(spec, base_dialer) {
             Ok(built) => {
                 let mut spawned_tags = Vec::new();
